@@ -1,0 +1,55 @@
+# Sub2API 运维监控
+
+轮询 Sub2API Admin API，展示上游错误、请求错误和请求日志，并可按错误次数自动隔离和恢复账号分组。页面中的静置时长统一按小时显示和编辑。
+
+自动轮换按账号和分组独立计数，上游错误和请求错误都会参与判断。同一条错误必须同时命中同一策略的状态码和错误文本关键词才会执行静置。默认策略要求状态码为 500、502 或 503，且文本包含 overloaded、Service temporarily unavailable、upstream response failed、Upstream service temporarily unavailable、Upstream response stream was interrupted、bad response status 等关键词之一。首次错误静置约 0.17 小时，24 小时内第二次静置 3 小时，第三次静置 6 小时，第四次及以后静置 24 小时。静置到期恢复后，达到最后一个配置档位的记录会清零。默认以程序首次启动时的错误记录为基线，不会把历史错误批量移出生产。
+
+自动轮换使用 Sub2API Admin API 写入账号分组，因此请保护管理员 API Key。`AUTO_ROTATION_ENABLED=false` 只设置首次运行的开关默认值；已有 `data/auto-rotation.json` 时，以页面保存的开关状态为准。要关闭现有部署的新自动静置，请在页面点击“停用自动轮换”。已有静置账号仍会在到期并探活成功后自动恢复；监控页面仍然保留。
+
+账号恢复前默认执行探活，调用 `/api/v1/admin/accounts/{id}/test`，探活成功后才恢复分组。探活模型可在“轮换调度”的折叠设置中选择 `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-6-sol` 或 `gpt-6-astra`。探活失败会继续静置并在静置日志记录失败原因。
+
+首次加载同步最近 7 天数据，之后每 30 秒分页读取上次成功轮询以来的新记录，并向前重叠 60 秒以容纳延迟写入。顶部时间轴可以切换今天、昨天、最近 1/6/12/24 小时、最近一周或自定义起止时间，筛选会同时作用于上游错误、请求错误、请求日志和统计卡。生产 API 连接失败时会自动暂停轮换写入，并在“静置日志”中记录网络暂停，网络恢复后需要手动重新启用。轮换调度页可以创建多个需要状态码和关键词同时命中的静置策略，每个策略支持一到八档静置时长，单位为小时。自动移除受生产账号 80% 上限保护，单账号场景和所有生产账号均异常时会阻止继续移除。静置恢复后，达到最后一个配置档位的计数会立即清零；其余计数在连续 24 小时没有新错误后清零。
+
+服务默认只监听 `127.0.0.1`。Docker Compose 为了让宿主机端口映射正常，会在容器内监听 `0.0.0.0`，但宿主机端口仍默认只绑定 `127.0.0.1`。若要放到公网，请在反向代理层增加认证和 HTTPS，不要直接把 8095 暴露到互联网。页面返回的数据会移除请求 ID、用户标识和原始 API Key，并对错误文本中的常见凭据格式做脱敏。
+
+写接口要求页面启动时生成的本地令牌，并检查 Host 与 Origin。通过反向代理使用时，需要把代理传给本服务的 `Host`（含端口）加入 `OPS_MONITOR_ALLOWED_HOSTS`，例如 `OPS_MONITOR_ALLOWED_HOSTS=monitor.example.com`；代理层仍需认证和 HTTPS。状态接口支持 gzip，页面首次只读取当前时间轴的数据，切换时间轴时重新读取对应范围。
+
+## 本地运行
+
+```bash
+cd sub2api-ops-monitor
+export SUB2API_BASE_URL=https://your-sub2api.example.com
+export SUB2API_ADMIN_API_KEY=your-admin-api-key
+python3 app.py
+```
+
+浏览器打开 `http://127.0.0.1:8095`。
+
+## Docker
+
+```bash
+cd sub2api-ops-monitor
+cp .env.example .env
+# 编辑 .env 填写生产地址和 Admin API Key
+docker compose up -d --build
+```
+
+Compose 会把 `./data` 挂载到容器内，保留静置状态和事件日志，重建容器不会丢失轮换计数。
+
+## 与 Sub2API 同机部署到 AWS EC2
+
+此监控可以与 `https://modelapi.link` 的 Sub2API 部署在同一台 EC2。将本仓库放在 EC2 上，复制 `.env.example` 为 `.env`，至少设置：
+
+```dotenv
+SUB2API_BASE_URL=https://modelapi.link
+SUB2API_ADMIN_API_KEY=替换为实际管理员密钥
+OPS_MONITOR_ALLOWED_HOSTS=ops.modelapi.link
+```
+
+`ops.modelapi.link` 只是独立监控子域名的示例；若使用其他域名，应改为浏览器实际访问的 Host。保护 `.env`，不要提交到 GitHub。首次部署可先设 `AUTO_ROTATION_ENABLED=false` 并确认数据同步；若复制了旧的 `data/auto-rotation.json`，轮换开关以其中保存的状态为准。
+
+运行 `docker compose up -d --build` 后，先在 EC2 上检查 `http://127.0.0.1:8095/health` 和 `/api/status`。Compose 仅将宿主机的 `127.0.0.1:8095` 映射到容器，不要在 EC2 安全组开放 8095。外网访问应使用现有 HTTPS 入口为监控配置独立子域名，把请求转发到 `http://127.0.0.1:8095`，保留原始 `Host`，并在入口对整个监控站点添加用户认证。页面里的写入令牌不等于用户登录认证。
+
+只运行一个监控实例，避免多个进程同时修改账号分组及 `data/auto-rotation.json`。将 `data/` 放在持久磁盘上并纳入备份；GitHub 仓库中的 `.gitignore` 会排除该目录。
+
+监控读取 `/api/v1/admin/ops/upstream-errors`、`/api/v1/admin/ops/request-errors` 和 `/api/v1/admin/ops/requests`。如果生产实例没有 `ops/requests` 接口，页面会用请求错误作为日志回退数据。
