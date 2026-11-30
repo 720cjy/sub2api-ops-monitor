@@ -48,8 +48,8 @@
       <label>状态 <select id="quality-state"><option value="">全部状态</option><option>疑似低质量</option><option>待观察</option><option>正常</option><option>数据不足</option></select></label>
     </div>
     <div class="quality-table-wrap"><table class="quality-table"><thead><tr>
-      <th>账号</th><th>模型 / 条件</th><th>窗口 / 请求</th><th>失败</th>
-      <th>首字耗时 P95</th><th>输出 TPS</th><th>状态与依据</th>
+      <th>账号</th><th>模型 / 条件</th><th>窗口 / 账号尝试</th><th>稳定性 / 尝试失败率</th>
+      <th>首字耗时 P95</th><th>端到端输出 TPS</th><th>速度状态与依据</th>
     </tr></thead><tbody id="quality-rows"></tbody></table></div>
   `;
   tabs.parentElement.appendChild(panel);
@@ -75,7 +75,7 @@
         <td>${escapeHtml(row.account_name)}<small>ID ${escapeHtml(row.account_id)}</small></td>
         <td>${escapeHtml(row.model)}<small>${row.model === '—' ? '无请求' : row.stream === true ? '流式' : row.stream === false ? '非流式' : '流式类型未知'} · ${escapeHtml(row.service_tier)}</small></td>
         <td>${escapeHtml(row.window)} · ${m.requests}<small>成功 ${m.successes} · 首字样本 ${m.ttft_samples} · TPS 样本 ${m.speed_samples}</small></td>
-        <td>${failures} · ${m.failure_rate_percent == null ? '—' : `${number(m.failure_rate_percent, 1)}%`}<small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
+        <td>${!latest.stability_complete ? '覆盖不完整' : failures ? '有失败' : m.requests ? '未观察到失败' : '数据不足'}<small>${failures} / ${m.requests} · ${m.failure_rate_percent == null ? '—' : `${number(m.failure_rate_percent, 1)}%`}</small><small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
         <td>${ttft}<small>同组 ${number(row.peer_ttft_p95_ms)} ms · 比值 ${ratio(row.ttft_ratio)}</small></td>
         <td>${speed}<small>同组 ${number(row.peer_speed_median_tps, 1)} tok/s · 比值 ${ratio(row.speed_ratio)}</small></td>
         <td><strong class="${stateClass}">${escapeHtml(row.state)}</strong><details><summary>查看依据</summary>${escapeHtml(reason)}<br>仅观察；不会自动摘除。</details></td>
@@ -98,7 +98,9 @@
       panel.querySelector('#quality-floor').textContent =
         `固定 TPS 底线（每档至少 ${latest.minimum_absolute_samples} 条）：${latest.absolute_tps_floors.map(item => `${item.output_tokens} token ≥ ${item.minimum_tps} tok/s`).join(' · ')}`;
       panel.querySelector('#quality-summary').innerHTML = `
-        <span>质量记录 ${coverage.request_logs}</span>
+        <span>留存窗口内已关联客户请求（最多 ${Math.min(168, latest.retention_hours)} 小时）：成功 ${latest.client_requests.successes} / ${latest.client_requests.requests} · 失败 ${latest.client_requests.failures}</span>
+        <span>缺少请求 ID 的记录 ${latest.client_requests.unlinked_records}</span>
+        <span>账号尝试 ${coverage.request_logs}</span>
         <span>输出 token 字段 ${coverage.output_tokens}</span>
         <span>可测输出 TPS ${coverage.measured_speed}</span>
         <span>疑似低质量 ${states['疑似低质量']}</span>

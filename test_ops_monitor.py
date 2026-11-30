@@ -27,6 +27,8 @@ class FakeClient:
         self.before_change_group = None
         self.detail_overrides = {}
         self.probes = []
+        self.receipts = {}
+        self.versions = {}
 
     def get(self, path, query=None):
         if path.endswith("/accounts"):
@@ -57,20 +59,44 @@ class FakeClient:
         if self.mode.startswith("timeout"):
             raise app.APIError("写入超时")
 
-    def change_group(self, account_id, group_id, member, model="", platform=""):
+    def check_rotation_support(self, probe, action="remove"):
+        return None
+
+    def change_group(self, account_id, command):
+        operation = command["operation_id"]
+        if operation in self.receipts:
+            return self.receipts[operation]
         if self.before_change_group:
             self.before_change_group()
-        account_id = int(account_id)
-        requested = set(self.groups[account_id])
+        aid, gid, member = int(account_id), command["group_id"], command["member"]
+        previous = self.versions.get((aid, gid))
+        if member and (command["restore_of"], command["expected_membership_version"]) != previous:
+            raise app.RejectedWrite("成员关系已被接管", 409)
+        if str(aid) in self.unreadable_account_ids:
+            raise app.RejectedWrite("无权限", 403)
+        groups = set(self.groups[aid])
         if member:
-            requested.add(group_id)
+            groups.add(gid)
         else:
-            requested.discard(group_id)
-        self.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": sorted(requested)})
+            groups.discard(gid)
+        try:
+            self.put(f"/accounts/{aid}", {"group_ids": sorted(groups)})
+        finally:
+            applied = self.mode not in {"timeout_no_apply", "mismatch"}
+            self.receipts[operation] = {"status": "applied" if applied else "rejected", "changed": applied, "http_status": 409,
+                                        "account_id": aid, "group_id": gid, "member": member, "operation_id": operation,
+                                        "membership_version": "v-" + operation}
+            if applied:
+                self.versions[aid, gid] = (operation, "v-" + operation)
+        return self.receipts[operation]
 
-    def probe_account(self, account_id, model):
-        self.probes.append((account_id, model))
-        return None
+    def operation_result(self, operation):
+        if self.unreadable or operation not in self.receipts:
+            raise app.APIError("操作结果待核对")
+        return self.receipts[operation]
+
+    def probe_account(self, operation, model):
+        self.probes.append((str(self.receipts[operation]["account_id"]), model))
 
     def head(self, path):
         if self.failed_source == "logs_missing" and path == app.ENDPOINTS["logs"]:
@@ -144,7 +170,7 @@ class OpsRegressionTests(unittest.TestCase):
         path.write_text(json.dumps(legacy))
         rotation = app.RotationStore()
         rotation.enabled = True
-        rotation.started_at = 0
+        rotation.started_at = 11
         event = dict(self.error, id=None, created_at="1970-01-01T00:00:10Z")
         rotation.run(self.client, [event], self.accounts, 10)
         self.assertIn(app.error_dedup_id(event), rotation.seen_error_ids)
@@ -197,7 +223,7 @@ class OpsRegressionTests(unittest.TestCase):
         handler.rfile = io.BytesIO(payload)
         for route in ("settings", "toggle"):
             handler.path = "/api/rotation/" + route
-            with patch.object(app, "store", store), patch.object(Path, "replace", side_effect=PermissionError()):
+            with patch.object(app, "store", store), patch.object(app, "Client", return_value=self.client), patch.object(Path, "replace", side_effect=PermissionError()):
                 code, _ = handler.do_POST()
             self.assertEqual(code, 503)
             self.assertTrue(rotation.storage_error)
@@ -287,6 +313,165 @@ class OpsRegressionTests(unittest.TestCase):
             self.assertTrue(any(isinstance(h, app.urllib.request.ProxyHandler) and h.proxies == {}
                                 for h in build.call_args.args))
 
+    def test_admin_removal_during_unknown_result_is_never_claimed(self):
+        def timeout_without_commit():
+            self.client.groups[1].remove(10)
+            raise app.APIError("timeout")
+        self.client.before_change_group = timeout_without_commit
+        with self.assertRaises(app.APIError):
+            self.remove()
+        fresh = app.RotationStore()
+        original = fresh.entries["1:10"]["remove_command"]
+        for t in (150, 200, 500):
+            fresh.run(self.client, [], self.accounts, t)
+        self.assertEqual(fresh.snapshot()["pending"][0]["remove_command"], original)
+        self.assertFalse(self.client.writes)
+        self.assertNotIn(10, self.client.groups[1])
+        with self.assertRaises(ValueError):
+            fresh.acknowledge_review("1:10", "not terminal", "operator", "stale")
+
+    def test_human_changes_same_membership_invalidate_restore(self):
+        self.remove()
+        self.client.groups[1].add(10)
+        self.client.groups[1].remove(10)
+        self.client.versions[1, 10] = ("administrator", "new-version")
+        self.rotation.restore_due(self.client, self.accounts, 161)
+        self.assertEqual(len(self.client.writes), 1)
+        self.assertTrue(self.rotation.snapshot()["pending"][0]["review_reason"])
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            self.rotation.acknowledge_review("1:10", "核对旧记录", "operator-a", "stale")
+        self.rotation.acknowledge_review("1:10", "管理员确认保留离组状态", "operator-a",
+                                         self.rotation.snapshot()["pending"][0]["review_id"])
+        self.assertNotIn(10, self.client.groups[1])
+        self.assertEqual(app.RotationStore().events[-1]["actor"], "operator-a")
+
+    def test_operation_scoped_restore_after_loss_of_detail_access(self):
+        self.client.groups[1] = {10}
+        self.remove()
+        self.client.unreadable = True
+        self.rotation.restore_due(self.client, {}, 161)
+        self.assertEqual(self.client.groups[1], {10})
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
+
+    def test_legacy_quarantine_never_restored_by_new_monitor(self):
+        self.remove()
+        path = app.AUTO_ROTATION_STATE_FILE
+        old = json.loads(path.read_text())
+        old["entries"]["1:10"].pop("remove_command")
+        old["entries"]["1:10"].pop("membership_version")
+        path.write_text(json.dumps(old))
+        fresh = app.RotationStore()
+        fresh.run(self.client, [], self.accounts, 161)
+        with self.assertRaisesRegex(app.APIError, "人工核对"):
+            fresh.restore_one(self.client, self.accounts, "1:10", 162)
+        self.assertTrue(fresh.snapshot()["pending"][0]["review_reason"])
+        self.assertEqual(len(self.client.writes), 1)
+
+    def test_forbidden_is_not_retried_on_overlap_or_restart(self):
+        self.rotation.enabled = True
+        self.rotation.started_at = 0
+        event = dict(self.error, created_at="1970-01-01T00:01:40Z")
+        with patch.object(self.client, "change_group", side_effect=app.RejectedWrite("权限不足", 403)) as post:
+            for t in (100, 110, 120):
+                self.rotation.run(self.client, [event], self.accounts, t)
+                self.rotation = app.RotationStore()
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(self.rotation.snapshot()["pending"][0]["rejection_status"], 403)
+
+    def test_rate_limited_restore_reuses_one_id_after_backoff(self):
+        self.remove()
+        with patch.object(self.client, "change_group", side_effect=app.RejectedWrite("限流", 429, 90)) as submit:
+            self.rotation.run(self.client, [], self.accounts, 161)
+            cmd = self.rotation.entries["1:10"]["restore_command"]
+            self.rotation = app.RotationStore()
+            self.rotation.run(self.client, [], self.accounts, 220)
+            self.assertEqual(submit.call_count, 1)
+        self.rotation.run(self.client, [], self.accounts, 251)
+        self.assertIn(cmd["operation_id"], self.client.receipts)
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
+
+    def test_unrelated_healthy_group_cannot_hide_overloaded_backups(self):
+        self.rotation.enabled = True
+        self.rotation.started_at = 90
+        self.accounts["3"] = dict(self.accounts["2"], id=3, group_ids=[20])
+        first = dict(self.error, request_id="shared", created_at="1970-01-01T00:01:40Z")
+        second = dict(first, account_id=2, id=2)
+        self.rotation.run(self.client, [first, second], self.accounts, 100)
+        self.assertFalse(self.client.writes)
+        self.assertIn(app.error_dedup_id(first), self.rotation.seen_error_ids)
+        self.assertIn(app.error_dedup_id(second), self.rotation.seen_error_ids)
+        reloaded = app.RotationStore()
+        reloaded.run(self.client, [dict(first, request_id="later")], self.accounts, 115)
+        self.assertFalse(self.client.writes)
+
+    def test_first_activation_survives_failed_first_poll_and_restart(self):
+        self.rotation.started_at = 200
+        self.rotation.enabled = True
+        self.rotation.pause_for_network("offline")
+        fresh = app.RotationStore()
+        fresh.resume_network(202)
+        old = dict(self.error, created_at="1970-01-01T00:03:19Z")
+        new = dict(self.error, id=2, created_at="1970-01-01T00:03:21Z")
+        fresh.run(self.client, [old, new], self.accounts, 202)
+        self.assertEqual(len(self.client.writes), 1)
+        self.assertEqual(fresh.events[-1]["error_id"], "2")
+
+    def test_usage_does_not_block_rotation_poll(self):
+        from threading import Event, Thread
+        entered, release = Event(), Event()
+        def slow_usage(*args):
+            entered.set()
+            release.wait(3)
+        store = app.Store()
+        store.history_done = store.usage_history_done = True
+        with patch.object(app, "Client", return_value=self.client), patch.object(self.client, "usage_window", slow_usage):
+            try:
+                first = Thread(target=store.poll)
+                first.start()
+                self.assertTrue(entered.wait(1))
+                first.join(1)
+                self.assertFalse(first.is_alive())
+                second = Thread(target=store.poll)
+                second.start()
+                second.join(1)
+                self.assertFalse(second.is_alive())
+            finally:
+                release.set()
+                first.join()
+                store.usage_history_thread.join()
+
+    def test_removal_permission_loss_still_allows_owned_recovery(self):
+        self.remove()
+        def support(probe, action):
+            if action == "remove":
+                raise app.APIError("移出权限已撤销")
+        with patch.object(self.client, "check_rotation_support", side_effect=support):
+            self.rotation.run(self.client, [], self.accounts, 161)
+        self.assertFalse(self.rotation.restore_error)
+        self.assertTrue(self.rotation.capability_error)
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+
+    def test_missing_upstream_contract_reports_write_readiness_and_keeps_monitoring(self):
+        store = app.Store()
+        store.rotation.enabled = True
+        store.history_done = store.usage_history_done = True
+        with patch.object(app, "Client", return_value=self.client), patch.object(app, "GROUP_MUTATION_PATH", ""):
+            store.poll()
+            store.usage_history_thread.join(2)
+        self.assertTrue(store.value["connected"])
+        self.assertFalse(store.health()["ok"])
+        self.assertFalse(store.health()["rotation"]["restore_ready"])
+        self.assertFalse(self.client.writes)
+
+    def test_audit_identity_requires_verified_proxy_when_configured(self):
+        handler = object.__new__(app.Handler)
+        handler.headers = {"X-Ops-Operator": "operator-a"}
+        with patch.object(app, "AUDIT_PROXY_SECRET", "x" * 32):
+            with self.assertRaises(ValueError):
+                handler.operator()
+            handler.headers["X-Ops-Proxy-Secret"] = "x" * 32
+            self.assertEqual(handler.operator(), "operator-a")
+
     def test_quality_fields_preserve_usage_tps_inputs(self):
         log = app.normalize_usage({
             "id": 7, "account_id": 1, "model": "model-a", "success": True,
@@ -315,6 +500,7 @@ class OpsRegressionTests(unittest.TestCase):
         found = []
         client.usage_window(start, end, found.extend)
         self.assertEqual([row["id"] for row in found], [2])
+        self.assertEqual(calls[0][1]["exact_total"], "false")
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(path == "/api/v1/admin/usage" for path, _ in calls))
 
@@ -349,6 +535,7 @@ class OpsRegressionTests(unittest.TestCase):
         self.client.failed_source = "usage"
         with patch.object(app, "Client", return_value=self.client):
             store.poll()
+            store.usage_history_thread.join(2)
         _, status = store.snapshot(None, None)
         quality_result = store.quality_snapshot()
         self.assertTrue(status["connected"])
@@ -397,22 +584,29 @@ class OpsRegressionTests(unittest.TestCase):
 
     def test_atomic_client_request_carries_final_capacity_guard(self):
         client = app.Client("https://example.test", "unused")
+        command = {"operation_id": "1" * 32, "group_id": 10, "member": False,
+                   "model": "gpt-6-sol", "platform": "openai", "minimum_remaining": app.MIN_GROUP_MODEL_CAPACITY}
+        with patch.object(client, "get", return_value={}), patch.object(client, "post") as post:
+            with self.assertRaises(app.APIError):
+                client.change_group("7", command)
+            post.assert_not_called()
+        client.rotation_caps = dict(protocol=app.ROTATION_PROTOCOL, lookup=True, remove=True,
+                                    conditional_restore=True, capacity_guard=True)
         with patch.object(client, "post", return_value={}) as post:
-            client.change_group("7", 10, False, "gpt-6-sol", "openai")
-        self.assertEqual(post.call_args.args[0], "/api/v1/admin/accounts/7/group-memberships")
-        self.assertEqual(post.call_args.args[1], {"group_id": 10, "member": False,
-                                                  "model": "gpt-6-sol", "platform": "openai",
-                                                  "minimum_remaining": app.MIN_GROUP_MODEL_CAPACITY})
+            client.change_group("7", command)
+            post.assert_called_once_with("/api/v1/admin/accounts/7/group-memberships", command)
         with patch.object(app, "GROUP_MUTATION_PATH", "/api/v1/admin/accounts/{account_id}"):
             with self.assertRaises(app.APIError):
-                client.change_group("7", 10, False, "gpt-6-sol", "openai")
+                client.change_group("7", command)
 
     def test_failed_restore_does_not_block_another_due_account(self):
         self.remove()
         self.rotation.entries["2:10"] = {"account_id": 2, "group_id": 10, "status": "quarantined",
                                          "restore_at": 150, "errors": [], "cooldown_seconds": 60}
+        self.rotation.entries["2:10"].update(remove_command={"operation_id": "2"*32}, membership_version="v2")
+        self.client.versions[2, 10] = ("2"*32, "v2")
         self.client.groups[2].discard(10)
-        self.client.unreadable_account_ids.add(1)
+        self.client.unreadable_account_ids.add("1")
         self.rotation.restore_due(self.client, self.accounts, 160)
         self.assertEqual(self.rotation.entries["1:10"]["status"], "quarantined")
         self.assertEqual(self.rotation.entries["2:10"]["status"], "ready")
@@ -434,6 +628,9 @@ class OpsRegressionTests(unittest.TestCase):
             "account_id": 1, "group_id": 10, "status": "quarantined",
             "restore_at": time.time() - 10, "errors": [], "cooldown_seconds": 60,
         }
+        store.rotation.entries["1:10"].update(remove_command={"operation_id": "1"*32, "group_id": 10, "member": False,
+                                                             "expires_at": 1000}, membership_version="v1")
+        self.client.versions[1, 10] = ("1"*32, "v1")
         self.client.groups[1].discard(10)
         self.client.failed_source = "accounts"
         with patch.object(app, "Client", return_value=self.client):
@@ -463,6 +660,7 @@ class OpsRegressionTests(unittest.TestCase):
         reloaded = app.RotationStore()
         self.assertTrue(reloaded.resume_after_network)
         self.assertFalse(reloaded.enabled)
+        reloaded.baseline_complete = True
         before_resume = time.time()
         reloaded.resume_network(before_resume)
         self.assertTrue(reloaded.enabled)
@@ -535,7 +733,7 @@ class OpsRegressionTests(unittest.TestCase):
     def test_reenable_does_not_process_errors_from_disabled_period(self):
         self.rotation.started_at = 100
         self.rotation.baseline_complete = True
-        with patch.object(app.time, "time", return_value=200):
+        with patch.object(app.time, "time", return_value=200), patch.object(app, "Client", return_value=self.client):
             self.assertTrue(self.rotation.toggle())
         self.assertEqual(self.rotation.started_at, 200)
         old_error = dict(self.error, created_at="1970-01-01T00:02:30+00:00")
@@ -573,7 +771,7 @@ class OpsRegressionTests(unittest.TestCase):
             self.remove()
         self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
         self.assertNotIn("pending_groups", self.rotation.entries["1:10"])
-        self.rotation.reconcile_quarantine(self.client, self.accounts)
+        self.rotation.reconcile_pending(self.client, self.accounts)
         self.rotation.restore_due(self.client, self.accounts, 161)
         self.assertEqual(self.client.groups[1], {20, 30})
         self.assertFalse(self.client.writes)
@@ -609,7 +807,7 @@ class OpsRegressionTests(unittest.TestCase):
 
     def test_timeout_no_effect_keeps_failure_and_reconciles(self):
         self.client.mode = "timeout_no_apply"
-        with self.assertRaisesRegex(app.APIError, "回读与目标不一致"):
+        with self.assertRaises(app.RejectedWrite):
             self.remove()
         self.assertEqual(self.rotation.events[-1]["action"], "verification_failed")
         self.rotation.run(self.client, [], self.accounts, 120)

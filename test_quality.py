@@ -14,6 +14,22 @@ class QualityTests(unittest.TestCase):
         }
         return row
 
+    def test_short_outputs_cannot_be_marked_slow_by_longer_peers(self):
+        logs = [dict(self.log(account, 1000 + n), output_tokens=tokens, first_token_ms=2000,
+                     duration_ms=2000 + tokens / 50 * 1000)
+                for account, tokens in (("short", 20), ("long1", 400), ("long2", 400)) for n in range(25)]
+        row = next(r for r in quality.evaluate(logs, now_ts=2000)["rows"] if r["account_id"] == "short")
+        self.assertIsNone(row["speed_ratio"])
+        self.assertEqual(row["state"], "正常")
+
+    def test_customer_request_and_failed_account_attempt_are_counted_separately(self):
+        success = dict(self.log("b", 1003), request_id="r")
+        failed = dict(self.log("a", 1000, status="error"), request_id="r", status_code=503)
+        outcomes = quality.request_outcomes([success], [failed], 0)
+        self.assertEqual((outcomes["requests"], outcomes["successes"]), (1, 1))
+        attempts = quality.account_attempts([success], [failed], [failed])
+        self.assertEqual([r["status"] for r in attempts], ["success", "error"])
+
     def test_usage_tps_needs_tokens_and_total_duration(self):
         row = self.log("1", 100)
         self.assertAlmostEqual(quality.measured_tps(row), 100)

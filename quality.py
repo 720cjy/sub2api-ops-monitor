@@ -70,6 +70,7 @@ def key_for(log: dict[str, Any]) -> tuple[str, str, bool | None, str, str] | Non
 def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
     ttft = []
     speed = []
+    by_length: dict[int, list[float]] = defaultdict(list)
     errors: dict[str, int] = defaultdict(int)
     successes = 0
     token_field_count = 0
@@ -84,6 +85,11 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
             value = measured_tps(log)
             if value is not None:
                 speed.append(value)
+                tokens = positive_number(log["output_tokens"])
+                for lower, upper, _ in TPS_FLOORS:
+                    if lower <= tokens and (upper is None or tokens < upper):
+                        by_length[lower].append(value)
+                        break
         elif log.get("status") == "error":
             code = log.get("status_code")
             category = "限流" if code == 429 else "认证或额度" if code in (401, 402, 403) else "上游错误" if isinstance(code, int) and code >= 500 else "其他错误"
@@ -97,10 +103,47 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
         "ttft_samples": len(ttft),
         "ttft_median_ms": round(statistics.median(ttft), 1) if ttft else None,
         "ttft_p95_ms": round(percentile(ttft, .95), 1) if ttft else None,
+        "tps_by_length": {k: {"samples": len(values), "median": statistics.median(values)}
+                          for k, values in by_length.items() if len(values) >= MIN_SAMPLES},
         "speed_samples": len(speed),
         "speed_median_tps": round(statistics.median(speed), 2) if speed else None,
         "output_token_samples": token_field_count,
     }
+
+
+def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> dict:
+    """One observed outcome per correlated client request. An eventual success resolves earlier errors."""
+    outcomes = {}
+    unlinked = 0
+    for source in (requests, usage):
+        for row in source:
+            if (row.get("ts") or 0) < cutoff or row.get("status") not in ("success", "error"):
+                continue
+            key = row.get("request_id")
+            if not key:
+                unlinked += 1
+                continue
+            outcomes[key] = outcomes.get(key, False) or row["status"] == "success"
+    successes = sum(outcomes.values())
+    return {"requests": len(outcomes), "successes": successes, "failures": len(outcomes) - successes,
+            "unlinked_records": unlinked}
+
+
+def account_attempts(usage: list[dict], requests: list[dict], upstream: list[dict]) -> list[dict]:
+    failures = []
+    observed = set()
+    for row in upstream:
+        if row.get("account_id"):
+            failures.append(dict(row, status="error"))
+            if row.get("request_id"):
+                observed.add((row["request_id"], str(row["account_id"])))
+    for row in requests:
+        key = row.get("request_id"), str(row.get("account_id") or "")
+        if row["status"] == "error" and key not in observed:
+            failures.append(row)
+            if key[0]:
+                observed.add(key)
+    return usage + failures
 
 
 def group_logs(logs: list[dict[str, Any]], start: float, end: float) -> dict[tuple, list[dict[str, Any]]]:
@@ -127,19 +170,21 @@ def peers_for(key: tuple, summaries: dict[tuple, dict[str, Any]], field: str, co
 def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {"speed_ratio": None, "ttft_ratio": None,
                               "degraded": False, "severe": False, "reasons": []}
-    if row["speed_samples"] >= MIN_SAMPLES:
-        peers = peers_for(key, summaries, "speed_median_tps", "speed_samples")
+    ratios = []
+    for bucket, own in row["tps_by_length"].items():
+        peers = [other["tps_by_length"][bucket]["median"] for other_key, other in summaries.items()
+                 if other_key != key and other_key[1:] == key[1:] and bucket in other["tps_by_length"]]
         if len(peers) >= MIN_PEERS:
             baseline = statistics.median(peers)
-            result["peer_speed_median_tps"] = round(baseline, 2)
-            speed_ratio = row["speed_median_tps"] / baseline if baseline > 0 else None
-            result["speed_ratio"] = round(speed_ratio, 3) if speed_ratio is not None else None
-            if speed_ratio is not None and speed_ratio < SUSPECT_SPEED_RATIO:
-                result["degraded"] = result["severe"] = True
-                result["reasons"].append("输出速度低于同组中位数的 60%")
-            elif speed_ratio is not None and speed_ratio < WATCH_SPEED_RATIO:
-                result["degraded"] = True
-                result["reasons"].append("输出速度低于同组中位数的 80%")
+            ratios.append((own["median"] / baseline, bucket, baseline))
+    if ratios:
+        speed_ratio, bucket, baseline = min(ratios)
+        result.update(speed_ratio=round(speed_ratio, 3), peer_speed_median_tps=round(baseline, 2),
+                      speed_bucket_min_tokens=bucket)
+        if speed_ratio < WATCH_SPEED_RATIO:
+            result["degraded"] = True
+            result["severe"] = speed_ratio < SUSPECT_SPEED_RATIO
+            result["reasons"].append(f"同输出长度档（起点 {bucket} token）的速度比为 {speed_ratio:.2f}")
     if row["ttft_samples"] >= MIN_SAMPLES:
         peers = peers_for(key, summaries, "ttft_p95_ms", "ttft_samples")
         if len(peers) >= MIN_PEERS:
@@ -217,6 +262,7 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
             "model": key[1], "stream": key[2], "service_tier": key[3],
             "reasoning_effort": key[4], "window": window, "metrics": display,
             "state": state, "reasons": reasons if assessment_ready else ["用量尚未完整同步，暂不判定"],
+            "speed_bucket_min_tokens": current_evidence.get("speed_bucket_min_tokens"),
             "speed_ratio": current_evidence["speed_ratio"],
             "ttft_ratio": current_evidence["ttft_ratio"],
             "peer_speed_median_tps": current_evidence.get("peer_speed_median_tps"),
