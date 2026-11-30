@@ -48,7 +48,7 @@
     </div>
     <div class="quality-table-wrap"><table class="quality-table"><thead><tr>
       <th>账号</th><th>模型 / 条件</th><th>窗口 / 请求</th><th>失败</th>
-      <th>首字耗时 P95</th><th>输出速度</th><th>状态与依据</th>
+      <th>首字耗时 P95</th><th>输出 TPS</th><th>状态与依据</th>
     </tr></thead><tbody id="quality-rows"></tbody></table></div>
   `;
   tabs.parentElement.appendChild(panel);
@@ -66,15 +66,15 @@
       const failures = Object.values(m.errors || {}).reduce((sum, count) => sum + count, 0);
       const stateClass = row.state === '疑似低质量' ? 'low' : row.state === '待观察' ? 'watch' : row.state === '正常' ? 'good' : '';
       const ttft = `${number(m.ttft_p95_ms)} ms`;
-      const speed = m.speed_median_tps == null ? '不可计算' : `${number(m.speed_median_tps, 1)} token/s`;
+      const speed = m.speed_median_tps == null ? '不可计算' : `${number(m.speed_median_tps, 1)} tok/s`;
       const reason = row.reasons.length ? row.reasons.join('；') : row.state === '数据不足' ? '有效样本或可比账号不足' : '未持续触发退化条件';
       return `<tr>
         <td>${escapeHtml(row.account_name)}<small>ID ${escapeHtml(row.account_id)}</small></td>
         <td>${escapeHtml(row.model)}<small>${row.model === '—' ? '无请求' : row.stream === true ? '流式' : row.stream === false ? '非流式' : '流式类型未知'} · ${escapeHtml(row.service_tier)}</small></td>
-        <td>${escapeHtml(row.window)} · ${m.requests}<small>成功 ${m.successes} · 首字样本 ${m.ttft_samples} · 速度样本 ${m.speed_samples}</small></td>
+        <td>${escapeHtml(row.window)} · ${m.requests}<small>成功 ${m.successes} · 首字样本 ${m.ttft_samples} · TPS 样本 ${m.speed_samples}</small></td>
         <td>${failures} · ${m.failure_rate_percent == null ? '—' : `${number(m.failure_rate_percent, 1)}%`}<small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
         <td>${ttft}<small>同组 ${number(row.peer_ttft_p95_ms)} ms · 比值 ${ratio(row.ttft_ratio)}</small></td>
-        <td>${speed}<small>同组 ${number(row.peer_speed_median_tps, 1)} token/s · 比值 ${ratio(row.speed_ratio)}</small></td>
+        <td>${speed}<small>同组 ${number(row.peer_speed_median_tps, 1)} tok/s · 比值 ${ratio(row.speed_ratio)}</small></td>
         <td><strong class="${stateClass}">${escapeHtml(row.state)}</strong><details><summary>查看依据</summary>${escapeHtml(reason)}<br>仅观察；不会自动摘除。</details></td>
       </tr>`;
     }).join('') : '<tr><td colspan="7">没有符合筛选条件的账号</td></tr>';
@@ -91,19 +91,21 @@
       const coverage = latest.coverage;
       const states = latest.states;
       panel.querySelector('#quality-message').textContent =
-        `数据源：${latest.source?.state === 'ok' ? '已同步' : '异常或不可用'} · 判定模式：${latest.mode} · 统计窗口：最近 72 小时，样本不足时显示最近 7 天`;
+        `用量数据：${latest.source?.state === 'ok' ? '已同步' : '异常或不可用'} · 判定模式：${latest.mode} · 统计窗口：最近 72 小时，样本不足时显示最近 7 天`;
       panel.querySelector('#quality-summary').innerHTML = `
-        <span>请求日志 ${coverage.request_logs}</span>
-        <span>输出 token 字段 ${coverage.completion_tokens}</span>
-        <span>可测输出速度 ${coverage.measured_speed}</span>
+        <span>质量记录 ${coverage.request_logs}</span>
+        <span>输出 token 字段 ${coverage.output_tokens}</span>
+        <span>可测输出 TPS ${coverage.measured_speed}</span>
         <span>疑似低质量 ${states['疑似低质量']}</span>
         <span>待观察 ${states['待观察']}</span>
         <span>数据不足 ${states['数据不足']}</span>`;
       const note = latest.source?.state !== 'ok' ?
-        '请求日志同步异常，暂不判定账号质量。' : !latest.assessment_ready ?
-        '历史请求日志正在加载或加载失败，暂不判定账号质量。' : coverage.request_logs === 0 ?
-        '最近 7 天没有请求日志，暂时无法判断账号质量。' : coverage.measured_speed === 0 ?
-        '当前请求日志缺少可见输出 token 数或首末文字时间，输出速度不可计算。“正常”仅表示已采集的首字耗时未触发退化条件。' : '';
+        '用量接口同步异常，暂不判定账号质量。' : !latest.assessment_ready ?
+        '历史用量正在加载或加载失败，暂不判定账号质量。' : coverage.request_logs === 0 ?
+        '最近 7 天没有用量记录，暂时无法判断账号质量。' : coverage.measured_speed === 0 ?
+        '用量记录缺少输出 token、总耗时，或输出不足 10 token，输出 TPS 不可计算。' : latest.ops_source?.state !== 'ok' ?
+        '请求错误日志同步异常，失败统计可能不完整。' : latest.ops_history?.state !== 'ok' ?
+        '请求错误历史正在加载，失败统计可能不完整。' : '';
       panel.querySelector('#quality-note').innerHTML = note ? `<div class="quality-note">${note}质量模块不会自动摘除账号。</div>` : '';
       const selected = modelSelect.value;
       const models = [...new Set(latest.rows.map(row => row.model).filter(model => model !== '—'))].sort();

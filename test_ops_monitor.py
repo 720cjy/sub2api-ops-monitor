@@ -66,6 +66,11 @@ class FakeClient:
         self.since_calls.append((path, start, end))
         return self.head(path)
 
+    def usage_window(self, start, end, on_page):
+        if self.failed_source == "usage":
+            raise app.APIError("用量接口暂时超时")
+        return None
+
     account_index = app.Client.account_index
 
 
@@ -89,17 +94,73 @@ class OpsRegressionTests(unittest.TestCase):
     def remove(self):
         self.rotation.handle_error(self.client, self.error, self.accounts, 100)
 
-    def test_quality_fields_preserve_measured_visible_output(self):
-        log = app.normalize_log({
+    def test_quality_fields_preserve_usage_tps_inputs(self):
+        log = app.normalize_usage({
             "id": 7, "account_id": 1, "model": "model-a", "success": True,
-            "stream": True, "completion_tokens": 260,
-            "visible_output_tokens": 200, "first_text_ms": 1000,
-            "last_text_ms": 3000, "service_tier": "standard",
+            "stream": False, "output_tokens": 13, "duration_ms": 14478,
+            "first_token_ms": None, "service_tier": "standard",
             "reasoning_effort": "medium", "created_at": app.now(),
         })
-        self.assertEqual(log["completion_tokens"], 260)
-        self.assertEqual(log["visible_output_tokens"], 200)
-        self.assertEqual(app.quality.measured_tps(log), 100)
+        self.assertEqual(log["output_tokens"], 13)
+        self.assertEqual(log["duration_ms"], 14478)
+        self.assertAlmostEqual(app.quality.measured_tps(log), 13 * 1000 / 14478)
+
+    def test_usage_window_pages_and_filters_exact_times(self):
+        client = object.__new__(app.Client)
+        calls = []
+        start = app.datetime(2026, 11, 30, 12, 0, tzinfo=app.timezone.utc)
+        end = start + app.timedelta(minutes=10)
+        def fake_get(path, query):
+            calls.append((path, query))
+            page = int(query["page"])
+            first = {"id": 1, "created_at": "2026-11-30T11:59:59+00:00"}
+            second = {"id": 2, "created_at": "2026-11-30T12:01:00+00:00"}
+            third = {"id": 3, "created_at": "2026-11-30T12:10:00+00:00"}
+            return {"data": {"items": [first, second] if page == 1 else [third],
+                             "page": page, "page_size": 2, "pages": 2, "total": 3}}
+        client.get = fake_get
+        found = []
+        client.usage_window(start, end, found.extend)
+        self.assertEqual([row["id"] for row in found], [2])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(path == "/api/v1/admin/usage" for path, _ in calls))
+
+    def test_quality_snapshot_uses_usage_success_and_ops_errors(self):
+        store = app.Store()
+        usage = app.normalize_usage({"id": 1, "request_id": "private-request-id",
+                                     "account_id": 7, "model": "model-a",
+                                     "stream": False, "output_tokens": 13, "duration_ms": 14478,
+                                     "created_at": app.now()})
+        error = app.normalize_log({"id": 2, "account_id": 7, "model": "model-a",
+                                   "stream": False, "status_code": 503, "created_at": app.now()})
+        with store.lock:
+            store.value["usage_logs"] = [usage]
+            store.value["request_logs"] = [error]
+            store.value["sources"]["usage"] = {"state": "ok"}
+            store.value["usage_history"] = {"state": "ok"}
+        result = store.quality_snapshot()
+        metrics = result["rows"][0]["metrics"]
+        self.assertTrue(result["assessment_ready"])
+        self.assertEqual(metrics["successes"], 1)
+        self.assertEqual(metrics["errors"]["上游错误"], 1)
+        self.assertEqual(metrics["speed_samples"], 1)
+        self.assertEqual(result["coverage"]["output_tokens"], 1)
+        _, status = store.snapshot(None, None)
+        self.assertNotIn("usage_logs", status)
+        self.assertNotIn("private-request-id", json.dumps(result))
+
+    def test_usage_failure_blocks_quality_but_not_rotation_connection(self):
+        store = app.Store()
+        store.history_done = True
+        store.usage_history_done = True
+        self.client.failed_source = "usage"
+        with patch.object(app, "Client", return_value=self.client):
+            store.poll()
+        _, status = store.snapshot(None, None)
+        quality_result = store.quality_snapshot()
+        self.assertTrue(status["connected"])
+        self.assertEqual(status["sources"]["usage"]["state"], "error")
+        self.assertFalse(quality_result["assessment_ready"])
 
     def test_strategy_requires_matching_status_and_text_on_same_error(self):
         self.assertIsNotNone(self.rotation.match_strategy(self.error))

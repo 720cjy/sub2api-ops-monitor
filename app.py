@@ -329,6 +329,35 @@ class Client:
                 break
         raise APIError(f"{path} 历史分页未读取完整")
 
+    def usage_window(self, start: datetime, end: datetime, on_page: Any) -> None:
+        """Read paginated usage rows; the API filters by local dates, so trim times locally."""
+        path = "/api/v1/admin/usage"
+        local_start, local_end = start.astimezone(), end.astimezone()
+        query = {
+            "start_date": local_start.date().isoformat(),
+            "end_date": (local_end.date() + timedelta(days=1)).isoformat(),
+            "sort_by": "id", "sort_order": "desc", "exact_total": "true",
+            "page_size": "1000",
+        }
+        for number in range(1, MAX_API_PAGES + 1):
+            raw = self.get(path, dict(query, page=str(number)))
+            batch, meta = rows(raw), page_meta(raw)
+            selected = [item for item in batch
+                        if (ts := parse_time(pick(item, "created_at"))) is not None
+                        and start.timestamp() <= ts < end.timestamp()]
+            if selected:
+                on_page(selected)
+            size = meta.get("page_size") or 1000
+            pages = meta.get("pages") or 0
+            total = meta.get("total")
+            if (pages and number >= pages) or (not pages and (
+                (total is not None and number * size >= total) or (total is None and len(batch) < size)
+            )):
+                return
+            if not batch:
+                break
+        raise APIError(f"{path} 历史分页未读取完整")
+
 
 def pick(item: dict[str, Any], *keys: str) -> Any:
     for key in keys:
@@ -379,6 +408,22 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
         "reasoning_effort": pick(item, "reasoning_effort"),
         "stream": item.get("stream"),
         "message": redact_text(str(pick(item, "message", "error", "detail", "error_message") or "")),
+    }
+
+
+def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
+    """Keep only fields needed to assess Sub2API's displayed output TPS."""
+    created = pick(item, "created_at")
+    return {
+        "id": pick(item, "id"), "request_id": pick(item, "request_id"),
+        "created_at": created, "ts": parse_time(created), "status": "success",
+        "account_id": pick(item, "account_id"),
+        "model": pick(item, "model"), "stream": item.get("stream"),
+        "service_tier": pick(item, "service_tier"),
+        "reasoning_effort": pick(item, "reasoning_effort"),
+        "first_token_ms": pick(item, "first_token_ms"),
+        "output_tokens": pick(item, "output_tokens"),
+        "duration_ms": pick(item, "duration_ms"),
     }
 
 
@@ -877,17 +922,21 @@ class Store:
         self.history_thread: threading.Thread | None = None
         self.history_done = False
         self.history_attempt = 0.0
+        self.usage_history_thread: threading.Thread | None = None
+        self.usage_history_done = False
+        self.usage_history_attempt = 0.0
         self.source_cursors: dict[str, float] = {}
         self.revision = 0
         self.value: dict[str, Any] = {
             "ready": False, "connected": False, "updated_at": "", "last_success_at": "", "last_error": "",
-            "upstream_errors": [], "request_errors": [], "request_logs": [],
+            "upstream_errors": [], "request_errors": [], "request_logs": [], "usage_logs": [],
             "account_stats": {"production": 0, "total": 0, "quarantined": 0},
             "group_stats": {"account_ids_by_group": None},
             "summary": {"upstream": 0, "request": 0, "logs": 0},
             "rotation": self.rotation.snapshot(),
             "history": {"loading": False, "label": "", "state": "waiting"},
-            "sources": {name: {"state": "waiting"} for name in ("accounts", "groups", *ENDPOINTS)},
+            "usage_history": {"loading": False, "label": "", "state": "waiting"},
+            "sources": {name: {"state": "waiting"} for name in ("accounts", "groups", *ENDPOINTS, "usage")},
             "poll_interval_seconds": POLL_SECONDS,
         }
 
@@ -911,14 +960,19 @@ class Store:
 
     def quality_snapshot(self) -> dict[str, Any]:
         with self.lock:
-            logs = list(self.value["request_logs"])
+            usage_logs = list(self.value["usage_logs"])
+            error_logs = [row for row in self.value["request_logs"] if row.get("status") == "error"]
             names = dict(self.account_names)
-            source = dict(self.value["sources"]["logs"])
-            history = dict(self.value["history"])
-        result = quality.evaluate(logs, names, assessment_ready=(
+            source = dict(self.value["sources"]["usage"])
+            history = dict(self.value["usage_history"])
+            ops_source = dict(self.value["sources"]["logs"])
+            ops_history = dict(self.value["history"])
+        result = quality.evaluate(usage_logs + error_logs, names, assessment_ready=(
             source.get("state") == "ok" and history.get("state") == "ok"))
         result["source"] = source
         result["history"] = history
+        result["ops_source"] = ops_source
+        result["ops_history"] = ops_history
         return sanitize(result)
 
     # ---------- polling ----------
@@ -944,7 +998,7 @@ class Store:
         poll_started = datetime.now(timezone.utc)
         try:
             client = Client(BASE_URL, API_KEY)
-            with ThreadPoolExecutor(max_workers=5) as executor:
+            with ThreadPoolExecutor(max_workers=6) as executor:
                 futures = {}
                 for name, path in ENDPOINTS.items():
                     cursor = self.source_cursors.get(name)
@@ -955,11 +1009,21 @@ class Store:
                         futures[name] = executor.submit(client.since, path, start, poll_started)
                 for name in ("accounts", "groups"):
                     futures[name] = executor.submit(client.get, f"/api/v1/admin/{name}")
+
+                def fetch_usage() -> list[dict[str, Any]]:
+                    fetched: list[dict[str, Any]] = []
+                    cursor = self.source_cursors.get("usage")
+                    start = (datetime.fromtimestamp(cursor - 600, timezone.utc) if cursor is not None
+                             else poll_started.astimezone().replace(hour=0, minute=0, second=0, microsecond=0))
+                    client.usage_window(start, poll_started, fetched.extend)
+                    return fetched
+
+                futures["usage"] = executor.submit(fetch_usage)
                 data = {}
                 for name, future in futures.items():
                     try:
                         data[name] = future.result()
-                        if name in ENDPOINTS:
+                        if name in ENDPOINTS or name == "usage":
                             self.source_cursors[name] = poll_started.timestamp()
                         if name == "accounts":
                             account_map = client.account_index(data[name])
@@ -970,7 +1034,7 @@ class Store:
                     except APIError as exc:
                         unavailable = name == "logs" and str(exc).startswith(f"HTTP 404 {ENDPOINTS['logs']}:")
                         sources[name] = {"state": "unavailable" if unavailable else "error", "error": friendly_error(exc)}
-                        if not unavailable:
+                        if not unavailable and name != "usage":
                             errors.append(friendly_error(exc))
 
             if sources["accounts"]["state"] == "ok":
@@ -978,6 +1042,7 @@ class Store:
             if sources["groups"]["state"] == "ok":
                 self.group_names = {str(pick(row, "id")): pick(row, "name") for row in rows(data["groups"])}
             upstream, request, logs = self._normalize(data.get("upstream", []), data.get("request", []), data.get("logs", []))
+            usage = [normalize_usage(row) for row in data.get("usage", [])]
             required = ("upstream", "request", "accounts", "groups")
             if all(sources[name]["state"] == "ok" for name in required):
                 previous_accounts = account_map.copy()
@@ -1006,8 +1071,9 @@ class Store:
                 upstream = self._merge_records(self.value["upstream_errors"], upstream, cutoff)
                 request = self._merge_records(self.value["request_errors"], request, cutoff)
                 logs = self._merge_records(self.value["request_logs"], logs, cutoff)
+                usage = self._merge_records(self.value["usage_logs"], usage, cutoff)
                 updated = dict(ready=True, connected=not errors, updated_at=stamp, last_error="；".join(dict.fromkeys(errors)),
-                               upstream_errors=upstream, request_errors=request, request_logs=logs, sources=sources,
+                               upstream_errors=upstream, request_errors=request, request_logs=logs, usage_logs=usage, sources=sources,
                                rotation=rotation, summary={"upstream": len(upstream), "request": len(request), "logs": len(logs)})
                 if memberships is not None:
                     updated.update(account_stats=account_stats, group_stats={"account_ids_by_group": memberships})
@@ -1023,6 +1089,7 @@ class Store:
                 self.value.update(ready=True, connected=False, updated_at=stamp, last_error=friendly, sources=sources, rotation=self.rotation.snapshot())
                 self.revision += 1
         self._ensure_history()
+        self._ensure_usage_history()
 
     @staticmethod
     def _merge_records(previous: list[dict[str, Any]], fresh: list[dict[str, Any]], cutoff: float) -> list[dict[str, Any]]:
@@ -1103,6 +1170,41 @@ class Store:
                               "partial" if logs_unavailable else "ok")
         except Exception as exc:  # noqa: BLE001 - keep the service alive; retried on a later poll
             self._set_history(f"历史数据加载失败，稍后自动重试：{friendly_error(exc)}", "error")
+
+    def _ensure_usage_history(self) -> None:
+        if self.usage_history_done:
+            return
+        with self.lock:
+            if self.value["sources"]["usage"]["state"] != "ok":
+                return
+            if self.usage_history_thread and self.usage_history_thread.is_alive():
+                return
+            if time.monotonic() - self.usage_history_attempt < 60:
+                return
+            self.usage_history_attempt = time.monotonic()
+            self.value["usage_history"] = {"loading": True, "label": "用量历史回填中", "state": "loading"}
+            self.usage_history_thread = threading.Thread(
+                target=self._load_usage_history, daemon=True, name="usage-history")
+            self.usage_history_thread.start()
+
+    def _load_usage_history(self) -> None:
+        try:
+            client = Client(BASE_URL, API_KEY)
+            end = datetime.now(timezone.utc)
+            cutoff = time.time() - DATA_RETENTION_HOURS * 3600
+            collected: list[dict[str, Any]] = []
+            client.usage_window(datetime.fromtimestamp(cutoff, timezone.utc), end, collected.extend)
+            usage = [normalize_usage(row) for row in collected]
+            with self.lock:
+                self.value["usage_logs"] = self._merge_records(self.value["usage_logs"], usage, cutoff)
+                self.usage_history_done = True
+                self.value["usage_history"] = {"loading": False, "label": "", "state": "ok"}
+                self.revision += 1
+        except Exception as exc:  # noqa: BLE001 - retry without interrupting the monitor
+            with self.lock:
+                self.value["usage_history"] = {
+                    "loading": False, "label": f"用量历史加载失败，稍后重试：{friendly_error(exc)}", "state": "error"}
+                self.revision += 1
 
 
 store = Store()

@@ -5,31 +5,30 @@ import quality
 
 class QualityTests(unittest.TestCase):
     def log(self, account, when, *, model="same-model", speed=100, ttft=1000,
-            visible=True, status="success"):
+            status="success"):
         row = {
             "account_id": account, "model": model, "stream": True,
             "service_tier": "standard", "reasoning_effort": "medium",
             "ts": when, "status": status, "first_token_ms": ttft,
-            "completion_tokens": 150,
+            "output_tokens": 200, "duration_ms": 200000 / speed,
         }
-        if visible:
-            row.update(visible_output_tokens=200, first_text_ms=0,
-                       last_text_ms=200000 / speed)
         return row
 
-    def test_missing_visible_fields_never_produce_speed(self):
-        row = self.log("1", 100, visible=False)
-        self.assertIsNone(quality.measured_tps(row))
-        self.assertEqual(quality.summarize([row])["completion_token_samples"], 1)
-        self.assertEqual(quality.summarize([row])["speed_samples"], 0)
-        self.assertEqual(quality.summarize([dict(row, completion_tokens=0)])["completion_token_samples"], 1)
-
-    def test_short_or_nonstreaming_output_is_excluded(self):
+    def test_usage_tps_needs_tokens_and_total_duration(self):
         row = self.log("1", 100)
         self.assertAlmostEqual(quality.measured_tps(row), 100)
-        self.assertIsNone(quality.measured_tps(dict(row, visible_output_tokens=12)))
-        self.assertIsNone(quality.measured_tps(dict(row, stream=False)))
-        self.assertIsNone(quality.measured_tps(dict(row, last_text_ms=0)))
+        self.assertEqual(quality.summarize([row])["output_token_samples"], 1)
+        self.assertEqual(quality.summarize([row])["speed_samples"], 1)
+        self.assertIsNone(quality.measured_tps(dict(row, duration_ms=None)))
+        self.assertIsNone(quality.measured_tps(dict(row, output_tokens=0)))
+
+    def test_usage_tps_matches_sub2api_display_and_includes_nonstreaming(self):
+        row = self.log("1", 100)
+        self.assertAlmostEqual(quality.measured_tps(row), 100)
+        self.assertAlmostEqual(quality.measured_tps(dict(row, output_tokens=13, duration_ms=14478,
+                                                        stream=False, first_token_ms=None)), 13 * 1000 / 14478)
+        self.assertIsNone(quality.measured_tps(dict(row, output_tokens=9)))
+        self.assertIsNone(quality.measured_tps(dict(row, duration_ms=0)))
 
     def test_two_windows_identify_slow_account_without_mixing_models(self):
         now = 1000000
@@ -70,6 +69,19 @@ class QualityTests(unittest.TestCase):
         slow = next(row for row in result["rows"] if row["account_id"] == "slow")
         self.assertEqual(slow["state"], "疑似低质量")
         self.assertFalse(slow["previous_window_degraded"])
+
+    def test_two_peer_accounts_are_enough_but_one_is_not(self):
+        now = 1000000
+        logs = [self.log(account, now - 1000 - number,
+                         speed=30 if account == "slow" else 100)
+                for account in ("slow", "a", "b")
+                for number in range(quality.MIN_SAMPLES)]
+        result = quality.evaluate(logs, now_ts=now)
+        slow = next(row for row in result["rows"] if row["account_id"] == "slow")
+        self.assertEqual(slow["state"], "疑似低质量")
+        result = quality.evaluate([row for row in logs if row["account_id"] != "b"], now_ts=now)
+        slow = next(row for row in result["rows"] if row["account_id"] == "slow")
+        self.assertEqual(slow["state"], "数据不足")
 
     def test_two_windows_moderate_degradation_becomes_suspected(self):
         now = 1000000

@@ -1,8 +1,8 @@
 """Read-only account quality analysis for the operations dashboard.
 
-Quality recommendations deliberately never change Sub2API account groups. The
-available request-log feed currently lacks the fields needed for measured
-visible output speed, so actions must remain separate from these statistics.
+Quality recommendations deliberately never change Sub2API account groups.
+The quality feed uses the same output-token / total-duration TPS shown in
+Sub2API's usage page. It is an end-to-end rate, not post-first-text speed.
 """
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ import time
 from collections import defaultdict
 from typing import Any
 
-MIN_SAMPLES = 30
-MIN_PEERS = 3
-MIN_VISIBLE_TOKENS = 128
+MIN_SAMPLES = 20
+MIN_PEERS = 2
+MIN_OUTPUT_TOKENS = 10
 WINDOW_SECONDS = 72 * 3600
 WEEK_SECONDS = 7 * 24 * 3600
 WATCH_SPEED_RATIO = .8
@@ -32,24 +32,15 @@ def positive_number(value: Any) -> float | None:
     return number if math.isfinite(number) and number > 0 else None
 
 
-def nonnegative_number(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) and number >= 0 else None
-
-
 def measured_tps(log: dict[str, Any]) -> float | None:
-    """Only use measured visible text, never total tokens or inferred duration."""
-    if log.get("status") != "success" or log.get("stream") is not True:
+    """Match the Sub2API usage page: output tokens divided by total duration."""
+    if log.get("status") != "success":
         return None
-    tokens = positive_number(log.get("visible_output_tokens"))
-    first = nonnegative_number(log.get("first_text_ms"))
-    last = positive_number(log.get("last_text_ms"))
-    if tokens is None or tokens < MIN_VISIBLE_TOKENS or first is None or last is None or last <= first:
+    tokens = positive_number(log.get("output_tokens"))
+    duration = positive_number(log.get("duration_ms"))
+    if tokens is None or tokens < MIN_OUTPUT_TOKENS or duration is None:
         return None
-    return tokens * 1000 / (last - first)
+    return tokens * 1000 / duration
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
@@ -79,7 +70,7 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
     successes = 0
     token_field_count = 0
     for log in logs:
-        if log.get("completion_tokens") not in (None, ""):
+        if log.get("output_tokens") not in (None, ""):
             token_field_count += 1
         if log.get("status") == "success":
             successes += 1
@@ -104,7 +95,7 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
         "ttft_p95_ms": round(percentile(ttft, .95), 1) if ttft else None,
         "speed_samples": len(speed),
         "speed_median_tps": round(statistics.median(speed), 2) if speed else None,
-        "completion_token_samples": token_field_count,
+        "output_token_samples": token_field_count,
     }
 
 
@@ -227,7 +218,7 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         "minimum_samples": MIN_SAMPLES,
         "minimum_peers": MIN_PEERS,
         "coverage": {"request_logs": coverage["requests"],
-                     "completion_tokens": coverage["completion_token_samples"],
+                     "output_tokens": coverage["output_token_samples"],
                      "measured_speed": coverage["speed_samples"]},
         "states": {state: sum(value == state for value in account_states.values()) for state in order},
         "rows": rows,
