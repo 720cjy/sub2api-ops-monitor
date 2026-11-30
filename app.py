@@ -899,9 +899,6 @@ class RotationStore:
                                                              float(entry.get("restore_retry_at", 0))) > current:
                 continue
             account_id, group_id = str(entry.get("account_id")), str(entry.get("group_id"))
-            account = accounts.get(account_id)
-            if not account:
-                continue
             if not atomic_group_path_ready():
                 entry["restore_retry_at"] = current + 300
                 self.events.append({"at": now(), "action": "verification_failed", "account_id": account_id,
@@ -1404,6 +1401,15 @@ class Handler(BaseHTTPRequestHandler):
                 and (not origin or origin in {f"{scheme}://{host}" for host in ALLOWED_HOSTS for scheme in ("http", "https")})
                 and secrets.compare_digest(token, WRITE_TOKEN))
 
+    def read_write_payload(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > 65536:
+            raise ValueError("请求体超过 64 KiB 上限")
+        payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return payload
+
     def send_bytes(self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -1466,8 +1472,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"enabled": enabled, "rotation": store.value["rotation"]})
         if parsed.path == "/api/rotation/settings":
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                payload = self.read_write_payload()
                 values = payload.get("cooldowns_hours")
                 if not isinstance(values, list) or not 1 <= len(values) <= 8:
                     raise ValueError("需要提供 1 到 8 个静置时长")
@@ -1525,8 +1530,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": str(exc)})
         if parsed.path == "/api/rotation/restore":
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                payload = self.read_write_payload()
                 key = str(payload.get("key") or "")
                 client = Client(BASE_URL, API_KEY)
                 with store.poll_lock:

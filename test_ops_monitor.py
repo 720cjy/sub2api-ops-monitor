@@ -250,6 +250,21 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertEqual(self.rotation.entries["1:10"]["status"], "quarantined")
         self.assertEqual(self.rotation.entries["2:10"]["status"], "ready")
 
+    def test_due_restore_reads_account_missing_from_current_list(self):
+        self.remove()
+        self.accounts.pop("1")
+        self.rotation.restore_due(self.client, self.accounts, 161)
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
+
+    def test_write_payload_rejects_oversized_body_without_reading(self):
+        handler = object.__new__(app.Handler)
+        handler.headers = {"Content-Length": "65537"}
+        handler.rfile = io.BytesIO(b"")
+        with self.assertRaisesRegex(ValueError, "64 KiB"):
+            handler.read_write_payload()
+        self.assertEqual(handler.rfile.tell(), 0)
+
     def test_admin_key_redacted_and_cross_origin_redirect_rejected(self):
         self.assertNotIn("adm_sc_example123", app.redact_text("adm_sc_example123"))
         request = app.urllib.request.Request("https://source.example/api", headers={"x-api-key": "adm_sc_example123"})
