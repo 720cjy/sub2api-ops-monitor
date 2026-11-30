@@ -72,7 +72,7 @@
         <td>${escapeHtml(row.account_name)}<small>ID ${escapeHtml(row.account_id)}</small></td>
         <td>${escapeHtml(row.model)}<small>${row.stream === true ? '流式' : row.stream === false ? '非流式' : '无请求'} · ${escapeHtml(row.service_tier)}</small></td>
         <td>${escapeHtml(row.window)} · ${m.requests}<small>成功 ${m.successes} · 首字样本 ${m.ttft_samples} · 速度样本 ${m.speed_samples}</small></td>
-        <td>${failures}<small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
+        <td>${failures} · ${m.failure_rate_percent == null ? '—' : `${number(m.failure_rate_percent, 1)}%`}<small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
         <td>${ttft}<small>同组 ${number(row.peer_ttft_p95_ms)} ms · 比值 ${ratio(row.ttft_ratio)}</small></td>
         <td>${speed}<small>同组 ${number(row.peer_speed_median_tps, 1)} token/s · 比值 ${ratio(row.speed_ratio)}</small></td>
         <td><strong class="${stateClass}">${escapeHtml(row.state)}</strong><details><summary>查看依据</summary>${escapeHtml(reason)}<br>仅观察；不会自动摘除。</details></td>
@@ -91,7 +91,7 @@
       const coverage = latest.coverage;
       const states = latest.states;
       panel.querySelector('#quality-message').textContent =
-        `数据源：${latest.source?.state === 'ok' ? '已同步' : '异常或不可用'} · 判定模式：${latest.mode} · 统计窗口：最近 24 小时，样本不足时显示最近 7 天`;
+        `数据源：${latest.source?.state === 'ok' ? '已同步' : '异常或不可用'} · 判定模式：${latest.mode} · 统计窗口：最近 72 小时，样本不足时显示最近 7 天`;
       panel.querySelector('#quality-summary').innerHTML = `
         <span>请求日志 ${coverage.request_logs}</span>
         <span>输出 token 字段 ${coverage.completion_tokens}</span>

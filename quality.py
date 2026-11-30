@@ -16,7 +16,7 @@ from typing import Any
 MIN_SAMPLES = 30
 MIN_PEERS = 3
 MIN_VISIBLE_TOKENS = 128
-WINDOW_SECONDS = 24 * 3600
+WINDOW_SECONDS = 72 * 3600
 
 
 def positive_number(value: Any) -> float | None:
@@ -91,6 +91,8 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
         "requests": len(logs),
         "successes": successes,
         "errors": dict(errors),
+        "failure_rate_percent": round(100 * sum(errors.values()) / (successes + sum(errors.values())), 2)
+        if successes + sum(errors.values()) else None,
         "ttft_samples": len(ttft),
         "ttft_median_ms": round(statistics.median(ttft), 1) if ttft else None,
         "ttft_p95_ms": round(percentile(ttft, .95), 1) if ttft else None,
@@ -146,7 +148,7 @@ def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, A
 
 def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = None,
              now_ts: float | None = None) -> dict[str, Any]:
-    """Produce explainable 24-hour and 7-day quality observations."""
+    """Produce explainable 72-hour and 7-day quality observations."""
     current = time.time() if now_ts is None else now_ts
     current_groups = group_logs(logs, current - WINDOW_SECONDS, current)
     previous_groups = group_logs(logs, current - 2 * WINDOW_SECONDS, current - WINDOW_SECONDS)
@@ -160,7 +162,7 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         current_row = recent.get(key, summarize([]))
         weekly_row = weekly.get(key, summarize([]))
         display = current_row if current_row["requests"] >= MIN_SAMPLES else weekly_row
-        window = "24h" if display is current_row else "7d"
+        window = "72h" if display is current_row else "7d"
         current_evidence = evidence(key, current_row, recent)
         prior_evidence = evidence(key, previous.get(key, summarize([])), previous)
         comparable = current_evidence["speed_ratio"] is not None or current_evidence["ttft_ratio"] is not None

@@ -32,9 +32,9 @@ class QualityTests(unittest.TestCase):
         self.assertIsNone(quality.measured_tps(dict(row, last_text_ms=0)))
 
     def test_two_windows_identify_slow_account_without_mixing_models(self):
-        now = 200000
+        now = 1000000
         logs = []
-        for offset in (1000, 90000):
+        for offset in (1000, quality.WINDOW_SECONDS + 1000):
             for account in ("slow", "a", "b", "c"):
                 for number in range(quality.MIN_SAMPLES):
                     speed = 30 if account == "slow" else 100
@@ -51,7 +51,7 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(result["states"]["疑似低质量"], 1)
 
     def test_one_window_only_waits_for_more_evidence(self):
-        now = 200000
+        now = 1000000
         logs = [self.log(account, now - 1000 - number,
                          speed=30 if account == "slow" else 100)
                 for account in ("slow", "a", "b", "c")
@@ -64,6 +64,15 @@ class QualityTests(unittest.TestCase):
         result = quality.evaluate([], {"42": "empty account"}, now_ts=200000)
         self.assertEqual(result["rows"][0]["state"], "数据不足")
         self.assertEqual(result["rows"][0]["account_name"], "empty account")
+
+    def test_failure_rate_uses_completed_requests_and_keeps_causes(self):
+        success = self.log("1", 100)
+        limited = dict(success, status="error", status_code=429)
+        server_error = dict(success, status="error", status_code=503)
+        unknown = dict(success, status="recorded")
+        result = quality.summarize([success, limited, server_error, unknown])
+        self.assertEqual(result["failure_rate_percent"], 66.67)
+        self.assertEqual(result["errors"], {"限流": 1, "上游错误": 1})
 
 
 if __name__ == "__main__":
