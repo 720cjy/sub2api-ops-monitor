@@ -50,7 +50,17 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(result["mode"], "只观察")
         self.assertEqual(result["states"]["疑似低质量"], 1)
 
-    def test_one_window_only_waits_for_more_evidence(self):
+    def test_one_window_moderate_degradation_waits_for_more_evidence(self):
+        now = 1000000
+        logs = [self.log(account, now - 1000 - number,
+                         speed=70 if account == "slow" else 100)
+                for account in ("slow", "a", "b", "c")
+                for number in range(quality.MIN_SAMPLES)]
+        result = quality.evaluate(logs, now_ts=now)
+        slow = next(row for row in result["rows"] if row["account_id"] == "slow")
+        self.assertEqual(slow["state"], "待观察")
+
+    def test_one_window_severe_degradation_is_suspected_immediately(self):
         now = 1000000
         logs = [self.log(account, now - 1000 - number,
                          speed=30 if account == "slow" else 100)
@@ -58,7 +68,21 @@ class QualityTests(unittest.TestCase):
                 for number in range(quality.MIN_SAMPLES)]
         result = quality.evaluate(logs, now_ts=now)
         slow = next(row for row in result["rows"] if row["account_id"] == "slow")
-        self.assertEqual(slow["state"], "待观察")
+        self.assertEqual(slow["state"], "疑似低质量")
+        self.assertFalse(slow["previous_window_degraded"])
+
+    def test_two_windows_moderate_degradation_becomes_suspected(self):
+        now = 1000000
+        logs = [self.log(account, now - offset - number,
+                         speed=70 if account == "slow" else 100)
+                for offset in (1000, quality.WINDOW_SECONDS + 1000)
+                for account in ("slow", "a", "b", "c")
+                for number in range(quality.MIN_SAMPLES)]
+        result = quality.evaluate(logs, now_ts=now)
+        slow = next(row for row in result["rows"] if row["account_id"] == "slow")
+        self.assertEqual(slow["state"], "疑似低质量")
+        self.assertTrue(slow["previous_window_degraded"])
+        self.assertIn("连续两个 72 小时", slow["reasons"][-1])
 
     def test_accounts_without_logs_remain_visible(self):
         result = quality.evaluate([], {"42": "empty account"}, now_ts=200000)

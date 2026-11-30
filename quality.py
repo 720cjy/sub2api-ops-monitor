@@ -18,6 +18,10 @@ MIN_PEERS = 3
 MIN_VISIBLE_TOKENS = 128
 WINDOW_SECONDS = 72 * 3600
 WEEK_SECONDS = 7 * 24 * 3600
+WATCH_SPEED_RATIO = .8
+SUSPECT_SPEED_RATIO = .6
+WATCH_TTFT_RATIO = 1.25
+SUSPECT_TTFT_RATIO = 1.5
 
 
 def positive_number(value: Any) -> float | None:
@@ -126,25 +130,34 @@ def peers_for(key: tuple, summaries: dict[tuple, dict[str, Any]], field: str, co
 
 
 def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {"speed_ratio": None, "ttft_ratio": None, "degraded": False, "reasons": []}
+    result: dict[str, Any] = {"speed_ratio": None, "ttft_ratio": None,
+                              "degraded": False, "severe": False, "reasons": []}
     if row["speed_samples"] >= MIN_SAMPLES:
         peers = peers_for(key, summaries, "speed_median_tps", "speed_samples")
         if len(peers) >= MIN_PEERS:
             baseline = statistics.median(peers)
             result["peer_speed_median_tps"] = round(baseline, 2)
-            result["speed_ratio"] = round(row["speed_median_tps"] / baseline, 3) if baseline > 0 else None
-            if result["speed_ratio"] is not None and result["speed_ratio"] < .6:
-                result["degraded"] = True
+            speed_ratio = row["speed_median_tps"] / baseline if baseline > 0 else None
+            result["speed_ratio"] = round(speed_ratio, 3) if speed_ratio is not None else None
+            if speed_ratio is not None and speed_ratio < SUSPECT_SPEED_RATIO:
+                result["degraded"] = result["severe"] = True
                 result["reasons"].append("输出速度低于同组中位数的 60%")
+            elif speed_ratio is not None and speed_ratio < WATCH_SPEED_RATIO:
+                result["degraded"] = True
+                result["reasons"].append("输出速度低于同组中位数的 80%")
     if row["ttft_samples"] >= MIN_SAMPLES:
         peers = peers_for(key, summaries, "ttft_p95_ms", "ttft_samples")
         if len(peers) >= MIN_PEERS:
             baseline = statistics.median(peers)
             result["peer_ttft_p95_ms"] = round(baseline, 1)
-            result["ttft_ratio"] = round(row["ttft_p95_ms"] / baseline, 3) if baseline > 0 else None
-            if result["ttft_ratio"] is not None and result["ttft_ratio"] > 1.5:
-                result["degraded"] = True
+            ttft_ratio = row["ttft_p95_ms"] / baseline if baseline > 0 else None
+            result["ttft_ratio"] = round(ttft_ratio, 3) if ttft_ratio is not None else None
+            if ttft_ratio is not None and ttft_ratio > SUSPECT_TTFT_RATIO:
+                result["degraded"] = result["severe"] = True
                 result["reasons"].append("首字耗时 P95 高于同组的 1.5 倍")
+            elif ttft_ratio is not None and ttft_ratio > WATCH_TTFT_RATIO:
+                result["degraded"] = True
+                result["reasons"].append("首字耗时 P95 高于同组的 1.25 倍")
     return result
 
 
@@ -169,12 +182,16 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         current_evidence = evidence(key, current_row, recent)
         prior_evidence = evidence(key, previous.get(key, summarize([])), previous)
         comparable = current_evidence["speed_ratio"] is not None or current_evidence["ttft_ratio"] is not None
-        state = "数据不足" if not assessment_ready or not comparable else "疑似低质量" if current_evidence["degraded"] and prior_evidence["degraded"] else "待观察" if current_evidence["degraded"] else "正常"
+        persistent = current_evidence["degraded"] and prior_evidence["degraded"]
+        state = "数据不足" if not assessment_ready or not comparable else "疑似低质量" if current_evidence["severe"] or persistent else "待观察" if current_evidence["degraded"] else "正常"
+        reasons = list(current_evidence["reasons"])
+        if state == "疑似低质量":
+            reasons.append("最近 72 小时严重退化" if current_evidence["severe"] else "连续两个 72 小时窗口退化")
         rows.append({
             "account_id": key[0], "account_name": accounts.get(key[0], key[0]),
             "model": key[1], "stream": key[2], "service_tier": key[3],
             "reasoning_effort": key[4], "window": window, "metrics": display,
-            "state": state, "reasons": current_evidence["reasons"] if assessment_ready else ["请求日志尚未完整同步，暂不判定"],
+            "state": state, "reasons": reasons if assessment_ready else ["请求日志尚未完整同步，暂不判定"],
             "speed_ratio": current_evidence["speed_ratio"],
             "ttft_ratio": current_evidence["ttft_ratio"],
             "peer_speed_median_tps": current_evidence.get("peer_speed_median_tps"),

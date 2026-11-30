@@ -38,7 +38,7 @@
   panel.id = 'quality-panel';
   panel.className = 'panel hidden';
   panel.innerHTML = `
-    <div class="head"><div><h2>账号质量</h2><p>按模型比较账号表现。当前只观察，不自动修改生产分组。</p></div></div>
+    <div class="head"><div><h2>账号质量</h2><p>按同条件账号比较：轻度退化先观察，严重退化立即标记疑似。当前只观察，不自动修改生产分组。</p></div></div>
     <div id="quality-message" class="quality-intro">打开后读取质量数据。</div>
     <div id="quality-summary" class="quality-summary"></div>
     <div id="quality-note"></div>
