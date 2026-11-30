@@ -112,10 +112,10 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> dict:
-    """One observed outcome per correlated client request. An eventual success resolves earlier errors."""
+    """Prefer explicit business outcomes. Use the latest observation when inferring a result."""
     outcomes = {}
     unlinked = 0
-    for source in (requests, usage):
+    for request_log, source in ((False, usage), (True, requests)):
         for row in source:
             if (row.get("ts") or 0) < cutoff or row.get("status") not in ("success", "error"):
                 continue
@@ -123,8 +123,12 @@ def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> 
             if not key:
                 unlinked += 1
                 continue
-            outcomes[key] = outcomes.get(key, False) or row["status"] == "success"
-    successes = sum(outcomes.values())
+            # At equal timestamps, prefer request logs to billing, then a reported failure.
+            rank = (request_log and row.get("explicit_outcome") is True, row.get("ts") or 0,
+                    request_log, row["status"] == "error")
+            if key not in outcomes or rank > outcomes[key][0]:
+                outcomes[key] = (rank, row["status"])
+    successes = sum(status == "success" for _, status in outcomes.values())
     return {"requests": len(outcomes), "successes": successes, "failures": len(outcomes) - successes,
             "unlinked_records": unlinked}
 

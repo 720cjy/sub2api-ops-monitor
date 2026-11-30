@@ -91,8 +91,10 @@ class FakeClient:
         return self.receipts[operation]
 
     def operation_result(self, operation):
-        if self.unreadable or operation not in self.receipts:
+        if self.unreadable:
             raise app.APIError("操作结果待核对")
+        if operation not in self.receipts:
+            raise app.OperationNotRecorded("尚无回执")
         return self.receipts[operation]
 
     def probe_account(self, operation, model):
@@ -139,9 +141,12 @@ class OpsRegressionTests(unittest.TestCase):
         self.rotation.probe_enabled = False
         self.rotation.set_settings([
             {"id": "one", "name": "过载", "platforms": ["openai"], "group_ids": [10], "status_codes": [503], "keywords": ["overloaded"], "cooldowns": [60, 120]},
-        ], False, self.rotation.probe_model)
+        ], False, self.rotation.probe_model, self.rotation.settings_revision)
         self.accounts = {"1": {"id": 1, "group_ids": [10, 20], "platform": "openai", "status": "active", "schedulable": True}, "2": {"id": 2, "group_ids": [10], "platform": "openai", "status": "active", "schedulable": True}}
         self.error = {"id": 1, "account_id": 1, "group_id": 10, "status_code": 503, "message": "overloaded", "platform": "openai", "model": "gpt-6-sol"}
+
+    def removal_id(self):
+        return self.rotation.entries["1:10"]["remove_command"]["operation_id"]
 
     def remove(self):
         self.rotation.handle_error(self.client, self.error, self.accounts, 100)
@@ -186,14 +191,14 @@ class OpsRegressionTests(unittest.TestCase):
                 path.write_bytes(damaged)
                 rotation = app.RotationStore()
                 with self.assertRaises(app.RotationStorageError):
-                    rotation.toggle()
+                    rotation.set_enabled(True)
                 with self.assertRaises(app.RotationStorageError):
                     rotation.run(self.client, [], self.accounts, 200)
                 self.assertEqual(path.read_bytes(), damaged)
                 self.assertEqual(len(self.client.writes), 1)
         path.unlink()
         with self.assertRaises(app.RotationStorageError):
-            rotation.restore_one(self.client, self.accounts, "1:10", 200)
+            rotation.restore_one(self.client, self.accounts, "1:10", 200, "old")
         self.assertFalse(path.exists())
         path.write_bytes(backup)
         rotation.run(self.client, [], self.accounts, 200)
@@ -206,7 +211,7 @@ class OpsRegressionTests(unittest.TestCase):
         path = app.AUTO_ROTATION_STATE_FILE
         path.write_bytes(b"damaged")
         with self.assertRaises(app.RotationStorageError):
-            self.rotation.restore_one(self.client, self.accounts, "1:10", 300)
+            self.rotation.restore_one(self.client, self.accounts, "1:10", 300, self.removal_id())
         self.assertEqual(path.read_bytes(), b"damaged")
         self.assertEqual(len(self.client.writes), 1)
 
@@ -218,16 +223,18 @@ class OpsRegressionTests(unittest.TestCase):
         handler = object.__new__(app.Handler)
         handler.allowed_write = lambda: True
         handler.send_json = lambda code, body: (code, body)
-        payload = json.dumps({"cooldowns_hours": [2], "strategies": [], "probe_enabled": True}).encode()
-        handler.headers = {"Content-Length": str(len(payload))}
-        handler.rfile = io.BytesIO(payload)
         for route in ("settings", "toggle"):
+            data = {"enabled": True} if route == "toggle" else {
+                "cooldowns_hours": [2], "strategies": [], "probe_enabled": True, "settings_revision": rotation.settings_revision}
+            payload = json.dumps(data).encode()
+            handler.headers = {"Content-Length": str(len(payload))}
+            handler.rfile = io.BytesIO(payload)
             handler.path = "/api/rotation/" + route
             with patch.object(app, "store", store), patch.object(app, "Client", return_value=self.client), patch.object(Path, "replace", side_effect=PermissionError()):
                 code, _ = handler.do_POST()
             self.assertEqual(code, 503)
             self.assertTrue(rotation.storage_error)
-            for key in ("enabled", "probe_enabled", "strategies", "cooldowns", "events"):
+            for key in ("enabled", "probe_enabled", "strategies", "settings_revision", "cooldowns", "events"):
                 self.assertEqual(rotation.snapshot()[key], before[key])
             self.assertEqual(app.AUTO_ROTATION_STATE_FILE.read_bytes(), original)
             rotation.ensure_storage()
@@ -247,11 +254,140 @@ class OpsRegressionTests(unittest.TestCase):
         self.remove()
         self.rotation.save()
         with patch.object(Path, "replace", side_effect=PermissionError()), self.assertRaises(app.RotationStorageError):
-            self.rotation.restore_one(self.client, self.accounts, "1:10", 110)
+            self.rotation.restore_one(self.client, self.accounts, "1:10", 110, self.removal_id())
         self.assertNotIn("restore_pending_groups", self.rotation.entries["1:10"])
         self.assertEqual(len(self.client.writes), 1)
-        self.assertTrue(self.rotation.restore_one(self.client, self.accounts, "1:10", 111))
+        self.assertTrue(self.rotation.restore_one(self.client, self.accounts, "1:10", 111, self.removal_id()))
         self.assertEqual(len(self.client.writes), 2)
+
+    def test_restart_after_restore_intent_replays_original_once(self):
+        self.remove()
+        with patch.object(self.rotation, "process_command", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.rotation.restore_due(self.client, self.accounts, 161)
+        recovered = app.RotationStore()
+        command = recovered.entries["1:10"]["restore_command"].copy()
+        recovered.probe_enabled = True
+        with patch.object(self.client, "change_group", wraps=self.client.change_group) as post:
+            recovered.run(self.client, [], self.accounts, 163)
+            app.RotationStore().run(self.client, [], self.accounts, 400)
+            post.assert_called_once_with("1", command)
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+        self.assertEqual(self.client.probes, [("1", self.error["model"])])
+        self.assertEqual(app.RotationStore().entries["1:10"]["status"], "ready")
+
+    def test_restore_replay_requires_scope_probe_and_original_membership_version(self):
+        self.remove()
+        with patch.object(self.rotation, "process_command", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.rotation.restore_due(self.client, self.accounts, 161)
+        recovered = app.RotationStore()
+        recovered.probe_enabled = True
+        with patch.object(self.client, "change_group", wraps=self.client.change_group) as post:
+            recovered.reconcile_pending(self.client, self.accounts, 162, can_restore=False)
+            with patch.object(self.client, "operation_result", side_effect=app.APIError("回查超时")):
+                recovered.reconcile_pending(self.client, self.accounts, 163)
+            with patch.object(self.client, "probe_account", side_effect=app.APIError("模型不可用")):
+                recovered.reconcile_pending(self.client, self.accounts, 164)
+            recovered.reconcile_pending(self.client, self.accounts, 200)
+            post.assert_not_called()
+            self.client.versions[1, 10] = ("human", "new-version")
+            recovered.reconcile_pending(self.client, self.accounts, 765)
+            self.assertEqual(post.call_count, 1)
+        self.assertEqual(len(self.client.writes), 1)
+        self.assertEqual(recovered.entries["1:10"]["rejection_status"], 409)
+
+    def test_lookup_missing_receipt_is_distinct_from_denial_or_mismatched_body(self):
+        client = app.Client("https://monitor.invalid", "")
+        op = "0" * 32
+        for status, expected in ((404, app.OperationNotRecorded), (403, app.APIError), (503, app.APIError)):
+            response = app.urllib.error.HTTPError(client.base_url, status, "", {}, io.BytesIO(b""))
+            with patch.object(client, "_urlopen", side_effect=response), self.assertRaises(expected) as caught:
+                client.operation_result(op)
+            self.assertIs(type(caught.exception), expected)
+        with patch.object(client, "get", return_value={"status": "not_received", "operation_id": op}):
+            with self.assertRaises(app.OperationNotRecorded):
+                client.operation_result(op)
+        other = {"status": "not_received", "operation_id": "other"}
+        with patch.object(client, "get", return_value=other):
+            self.assertEqual(client.operation_result(op), other)
+
+    def test_stale_restore_does_not_end_new_quarantine(self):
+        self.remove()
+        first = self.removal_id()
+        self.rotation.restore_due(self.client, self.accounts, 161)
+        self.rotation.handle_error(self.client, dict(self.error, id=2), self.accounts, 170)
+        second = self.removal_id()
+        self.assertNotEqual(first, second)
+        with self.assertRaises(app.RotationConflict):
+            self.rotation.restore_one(self.client, self.accounts, "1:10", 171, first)
+        self.assertNotIn(10, self.client.groups[1])
+        self.assertEqual(len(self.rotation.entries["1:10"]["errors"]), 2)
+        self.assertTrue(self.rotation.restore_one(self.client, self.accounts, "1:10", 172, second))
+
+    def test_repeated_operator_state_requests_are_idempotent(self):
+        with patch.object(app, "Client", return_value=self.client):
+            self.rotation.set_enabled(True)
+            started = self.rotation.started_at
+            self.rotation.set_enabled(True)
+            self.assertEqual(self.rotation.started_at, started)
+            self.rotation.set_enabled(False)
+            events = list(self.rotation.events)
+            self.assertFalse(self.rotation.set_enabled(False))
+            self.assertEqual(self.rotation.events, events)
+        self.assertFalse(app.RotationStore().enabled)
+
+    def test_settings_conflict_survives_reload_and_does_not_replace_new_scope(self):
+        revision = self.rotation.settings_revision
+        strategies = [dict(self.rotation.strategies[0], group_ids=[22])]
+        self.rotation.set_settings(strategies, True, self.rotation.probe_model, revision)
+        recovered = app.RotationStore()
+        new_revision = recovered.settings_revision
+        self.assertNotEqual(new_revision, revision)
+        with self.assertRaises(app.RotationConflict):
+            recovered.set_settings([], False, self.rotation.probe_model, revision)
+        self.assertEqual(recovered.strategies[0]["group_ids"], [22])
+        self.assertTrue(recovered.probe_enabled)
+        self.assertEqual(app.RotationStore().settings_revision, new_revision)
+
+    def test_overdue_probe_failure_alarms_and_clears_after_recovery(self):
+        self.remove()
+        self.rotation.probe_enabled = True
+        store = app.Store()
+        store.rotation = self.rotation
+        store.last_poll_completed = time.monotonic()
+        store.value["connected"] = True
+        with patch.object(self.client, "probe_account", side_effect=app.APIError("模型暂不可用")):
+            self.rotation.run(self.client, [], self.accounts, 161)
+        for stamp, ok in ((161, True), (1100, False)):
+            with patch.object(app.time, "time", return_value=stamp):
+                store.update_rotation_readiness()
+            health = store.health()
+            self.assertEqual(health["ok"], ok)
+            self.assertEqual(health["rotation"]["overdue_count"], 1)
+            self.assertEqual(health["rotation"]["oldest_overdue_seconds"], stamp - 160)
+            self.assertIn("模型暂不可用", health["rotation"]["last_restore_error"])
+        self.assertNotIn(10, self.client.groups[1])
+        self.rotation.run(self.client, [], self.accounts, 1101)
+        store.update_rotation_readiness()
+        self.assertTrue(store.health()["ok"])
+        self.assertEqual(store.health()["rotation"]["overdue_count"], 0)
+        self.assertEqual(store.health()["rotation"]["last_restore_error"], "")
+
+    def test_nested_credentials_removed_before_storage_and_display(self):
+        marker = "fictional test value"
+        body = {"message": "overloaded", "errors": [{"refresh_token": marker, "detail": "busy"},
+                {"internal": json.dumps({"clientSecret": marker})}, {"Authorization": marker}, {"X-Auth-Token": marker}]}
+        for raw in (body, json.dumps(body), "error body: " + json.dumps(body), json.dumps(body)[:-5]):
+            with self.subTest(raw_type=type(raw)):
+                normalized = app.normalize_error(dict(self.error, message=raw), "upstream")
+                self.assertNotIn(marker, normalized["message"])
+                log = app.normalize_log({"error": raw})
+                self.assertNotIn(marker, log["message"])
+        normalized = app.normalize_error(dict(self.error, message=body), "upstream")
+        self.assertIn("busy", normalized["message"])
+        self.rotation.handle_error(self.client, normalized, self.accounts, 100)
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "quarantined")
+        self.assertNotIn(marker, app.AUTO_ROTATION_STATE_FILE.read_text())
+        self.assertNotIn(marker, json.dumps(app.RotationStore().snapshot()))
 
     def test_checkpoint_failure_after_write_retries_without_repeating_remote_write(self):
         self.rotation.enabled = True
@@ -363,7 +499,7 @@ class OpsRegressionTests(unittest.TestCase):
         fresh = app.RotationStore()
         fresh.run(self.client, [], self.accounts, 161)
         with self.assertRaisesRegex(app.APIError, "人工核对"):
-            fresh.restore_one(self.client, self.accounts, "1:10", 162)
+            fresh.restore_one(self.client, self.accounts, "1:10", 162, "old")
         self.assertTrue(fresh.snapshot()["pending"][0]["review_reason"])
         self.assertEqual(len(self.client.writes), 1)
 
@@ -650,7 +786,7 @@ class OpsRegressionTests(unittest.TestCase):
         self.rotation.pause_for_network("上游超时")
         self.assertFalse(self.rotation.enabled)
         self.assertTrue(self.rotation.resume_after_network)
-        self.rotation.toggle()
+        self.rotation.set_enabled(False)
         self.rotation.resume_network(time.time())
         self.assertFalse(self.rotation.enabled)
 
@@ -734,7 +870,7 @@ class OpsRegressionTests(unittest.TestCase):
         self.rotation.started_at = 100
         self.rotation.baseline_complete = True
         with patch.object(app.time, "time", return_value=200), patch.object(app, "Client", return_value=self.client):
-            self.assertTrue(self.rotation.toggle())
+            self.assertTrue(self.rotation.set_enabled(True))
         self.assertEqual(self.rotation.started_at, 200)
         old_error = dict(self.error, created_at="1970-01-01T00:02:30+00:00")
         self.rotation.run(self.client, [old_error], self.accounts, 201)
@@ -831,7 +967,7 @@ class OpsRegressionTests(unittest.TestCase):
         self.remove()
         self.client.mode = "timeout_then_unreadable"
         with self.assertRaisesRegex(app.APIError, "待核对"):
-            self.rotation.restore_one(self.client, self.accounts, "1:10", 110)
+            self.rotation.restore_one(self.client, self.accounts, "1:10", 110, self.removal_id())
         self.assertEqual(self.rotation.entries["1:10"]["status"], "quarantined")
         self.client.unreadable = False
         app.RotationStore().run(self.client, [], self.accounts, 120)
@@ -914,7 +1050,7 @@ class OpsRegressionTests(unittest.TestCase):
 
     def test_saved_strategy_runs_through_quarantine_and_restore(self):
         store = app.Store()
-        payload = json.dumps({"cooldowns_hours": [1 / 60], "probe_enabled": False,
+        payload = json.dumps({"settings_revision": store.rotation.settings_revision, "cooldowns_hours": [1 / 60], "probe_enabled": False,
                               "probe_model": "gpt-6-sol", "strategies": [{
                                   "id": "safe", "name": "过载", "platforms": ["openai"],
                                   "group_ids": [10], "status_codes": [503],
@@ -928,7 +1064,10 @@ class OpsRegressionTests(unittest.TestCase):
         handler.send_json = lambda code, body: (code, body)
         with patch.object(app, "store", store):
             status, result = handler.do_POST()
+            handler.rfile = io.BytesIO(payload)
+            stale_status, _ = handler.do_POST()
         self.assertEqual(status, 200)
+        self.assertEqual(stale_status, 409)
         self.assertEqual(result["rotation"]["strategies"][0]["group_ids"], [10])
         current = time.time()
         store.rotation.enabled = True
@@ -1002,11 +1141,18 @@ class OpsRegressionTests(unittest.TestCase):
             code, status = request("GET", "/api/status")
             self.assertEqual(code, b"200")
             self.assertEqual(status["sources"]["accounts"]["state"], "waiting")
+            for missing_or_invalid in ({}, {"enabled": "false"}):
+                code, _ = request("POST", "/api/rotation/toggle", missing_or_invalid)
+                self.assertEqual(code, b"400")
+                self.assertFalse(store.rotation.enabled)
             for options in ({"token": False}, {"host": "example.test"}, {"origin": "https://example.test"}):
                 code, _ = request("POST", "/api/rotation/toggle", **options)
                 self.assertEqual(code, b"403")
                 self.assertFalse(store.rotation.enabled)
-            code, result = request("POST", "/api/rotation/restore", {"key": "1:10"})
+            for operation in ("old-operation", None):
+                code, _ = request("POST", "/api/rotation/restore", {"key": "1:10", "operation_id": operation})
+                self.assertEqual(code, b"409")
+            code, result = request("POST", "/api/rotation/restore", {"key": "1:10", "operation_id": self.removal_id()})
             self.assertEqual(code, b"200")
             self.assertFalse(result["rotation"]["active"])
             code, status = request("GET", "/api/status")

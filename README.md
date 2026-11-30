@@ -72,7 +72,7 @@ OPS_MONITOR_ALLOWED_HOSTS=ops.modelapi.link
 | --- | --- |
 | `GET /api/v1/admin/rotation/capabilities` | 以当前密钥返回 `protocol: "membership-receipts-v1"` 和布尔值 `lookup`、`conditional_restore`、`remove`、`capacity_guard`、`readonly_probe`。能力查询没有写入副作用。 |
 | `POST /api/v1/admin/accounts/{account_id}/group-memberships` | 每次使用 32 位十六进制 `operation_id`、整数 `group_id` 和布尔 `member`。摘除时携带模型、平台、`minimum_remaining`、`excluded_account_ids` 和 Unix 秒 `expires_at`。恢复时携带原摘除 ID `restore_of` 和 `expected_membership_version`。 |
-| `GET /api/v1/admin/rotation/operations/{operation_id}` | 查询同一密钥授权的操作结果，即使账号已离开唯一授权组也能查询该操作。返回与写接口相同的凭据。操作尚无确定结果时保持待核对。 |
+| `GET /api/v1/admin/rotation/operations/{operation_id}` | 以原密钥查询操作，即使账号已离开唯一授权组也能查询。已处理的操作返回原回执，已接收但尚未完成的操作返回待确认状态。尚无记录时返回 HTTP 404，或返回含原 `operation_id` 和 `status:"not_received"` 的对象。 |
 | `POST /api/v1/admin/rotation/operations/{operation_id}/probe` | 在原摘除操作的授权范围内按 `model_id` 测试连通性，保持限流、停用和调度状态。成功响应为带非空正文的 SSE 成功流，或含 `success:true` 及非空 `text` 的 JSON。 |
 
 主站应在同一事务内校验密钥、操作目标、成员关系版本及容量，修改单个成员关系并持久化操作结果。容量检查须纳入实际调度资格、近期异常候选和同组并发写入。账号已离组也应可凭原操作授权恢复原分组，撤权、跨账号或跨组操作应拒绝。该关系的任何人工增删均应递增版本，包括删除后重新建立。按主体隔离幂等键，重复提交同一内容返回原结果，同一键绑定不同内容应拒绝。结果和版本至少保留到静置、恢复与核对结束。
@@ -83,11 +83,15 @@ OPS_MONITOR_ALLOWED_HOSTS=ops.modelapi.link
 {"status":"applied","operation_id":"0123456789abcdef0123456789abcdef","account_id":123,"group_id":10,"member":false,"changed":true,"membership_version":"42"}
 ```
 
-`changed:false` 表示该操作未改变成员关系。明确拒绝可返回相应 HTTP 4xx，或查询凭据中返回 `status:"rejected"` 和 `http_status`。超时、5xx、凭据不匹配或尚未查到结果时，监控仅查询原操作。403/404 进入人工核对。429 后摘除等待退避期及新事件重新评估，恢复按同一操作 ID 重试。服务端应对幂等重放优先返回已提交结果。
+`changed:false` 表示该操作未改变成员关系。明确拒绝可返回相应 HTTP 4xx，或查询凭据中返回 `status:"rejected"` 和 `http_status`。写入遇到超时、5xx 或回执不匹配时，监控先查询原操作。恢复指令已落盘、查询显示尚无记录时，监控会核验恢复能力，按配置重新探活，再用原操作 ID、原摘除 ID 和原成员关系版本补交。查询超时或拒绝访问会继续等待。摘除操作缺少回执时仅回查。写入被 403/404 明确拒绝时进入人工核对。429 后摘除等待退避期及新事件重新评估，恢复遵循服务端退避时间。主站须对幂等重放优先返回原结果。
 
 **交接和回滚。** 在旧版界面暂停新增静置，导出在途记录并备份状态卷和旧镜像。逐条核对主站分组和人工调整。新版将缺少操作凭据的旧记录列入“当前静置”的人工核对项。现场处理后填写核对结果结案，结案只更新本地记录。超时且归属不明的请求继续等待原操作的确定结果。切换时只运行一个可写实例。回滚前先停写，核对升级以来所有变更，恢复经核对的对应版本状态，避免旧版把新记录按旧逻辑自动加回。
 
-`/health` 返回 `rotation.remove_ready`、`rotation.restore_ready` 和待核对数。启用了轮换或尚有在途记录时，相应能力缺失、旧记录待人工核对或长期等待确认均报告 HTTP 503。纯看板部署可在页面停用新增静置并清点在途记录。
+`/health` 在 `rotation` 下返回移出和恢复能力、待核对数，以及到期尚未恢复的记录数 `overdue_count`、最长逾期秒数 `oldest_overdue_seconds` 和这些记录中最近的失败原因 `last_restore_error`。逾期超过 60 秒与两个轮询周期中的较大值时返回 HTTP 503，恢复后告警解除。能力缺失、人工核对和长期等待确认也会按轮换状态报告 503。
+
+升级后刷新浏览器页面。开关接口接收布尔字段 `enabled`。提前入组提交当前静置的 `key` 和摘除 `operation_id`。保存策略提交开始编辑时的 `settings_revision`。过期的静置操作或策略草稿返回 HTTP 409；策略草稿保留在页面，可先对照修改，再放弃草稿并从最新配置重新编辑。
+
+客户请求的明确业务结果优先于 HTTP 状态和用量记录。存在多条明确结果时取最新一条，同一时间的冲突结果按失败计算。缺少明确业务结果时按最新观测推断，同一时间优先使用请求日志。
 
 多人操作时设置随机的 `OPS_AUDIT_PROXY_SECRET`（至少 32 个字符）。受信认证反向代理须剥离外部同名头、设置 `X-Ops-Operator` 为已认证人员身份、设置 `X-Ops-Proxy-Secret` 为共享值，并限制监控入口只能由该代理连接。配置后无法验证身份的写请求返回 403。未配置时显示“本机操作（未识别个人）”。策略保存、开关、人工结案和恢复记录可在静置日志查看，最近 300 条事件随状态保存。
 

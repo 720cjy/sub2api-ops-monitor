@@ -1,5 +1,6 @@
 import unittest
 
+from app import normalize_log
 import quality
 
 
@@ -29,6 +30,22 @@ class QualityTests(unittest.TestCase):
         self.assertEqual((outcomes["requests"], outcomes["successes"]), (1, 1))
         attempts = quality.account_attempts([success], [failed], [failed])
         self.assertEqual([r["status"] for r in attempts], ["success", "error"])
+
+    def test_final_stream_failure_beats_http_and_usage_regardless_of_arrival_order(self):
+        failed = normalize_log({"created_at": "1970-01-01T00:01:40Z", "request_id": "r",
+                                "kind": "stream", "status": "failed", "status_code": 200})
+        self.assertEqual(failed["status"], "error")
+        billed = dict(self.log("a", 300), request_id="r")
+        for stamp in (90, 100, 300):
+            with self.subTest(stamp=stamp):
+                outcome = quality.request_outcomes([dict(billed, ts=stamp)], [failed], 0)
+                self.assertEqual((outcome["requests"], outcome["failures"]), (1, 1))
+        later_success = dict(failed, ts=150, status="success")
+        for logs in ([later_success, failed], [failed, later_success]):
+            self.assertEqual(quality.request_outcomes([billed], logs, 0)["successes"], 1)
+        self.assertEqual(normalize_log({"success": False, "status_code": 200})["status"], "error")
+        self.assertEqual(quality.request_outcomes([dict(billed, ts=80)],
+                         [dict(failed, explicit_outcome=False)], 0)["failures"], 1)
 
     def test_usage_tps_needs_tokens_and_total_duration(self):
         row = self.log("1", 100)
