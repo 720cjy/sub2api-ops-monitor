@@ -561,6 +561,7 @@ class RotationStore:
         self.lock = threading.RLock()
         self.started_at = time.time()
         self.enabled = AUTO_ROTATION_ENABLED
+        self.resume_after_network = False
         self.cooldowns = list(COOLDOWN_SECONDS)
         self.seen_error_ids: set[str] = set()
         self.entries: dict[str, dict[str, Any]] = {}
@@ -578,6 +579,8 @@ class RotationStore:
         self.seen_error_ids = {str(item) for item in raw.get("seen_error_ids", [])}
         if isinstance(raw.get("enabled"), bool):
             self.enabled = raw["enabled"]
+        if raw.get("resume_after_network") is True:
+            self.resume_after_network = True
         if isinstance(raw.get("cooldowns"), list) and 1 <= len(raw["cooldowns"]) <= 8:
             self.cooldowns = [max(60, int(item)) for item in raw["cooldowns"]]
         self.entries = {str(key): value for key, value in (raw.get("entries") or {}).items() if isinstance(value, dict)}
@@ -598,18 +601,23 @@ class RotationStore:
         self.events = self.events[-EVENTS_LIMIT:]
         AUTO_ROTATION_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         temporary = AUTO_ROTATION_STATE_FILE.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"enabled": self.enabled, "cooldowns": self.cooldowns, "seen_error_ids": sorted(self.seen_error_ids)[-5000:], "entries": self.entries, "events": self.events, "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.write_text(json.dumps({"enabled": self.enabled, "resume_after_network": self.resume_after_network, "cooldowns": self.cooldowns, "seen_error_ids": sorted(self.seen_error_ids)[-5000:], "entries": self.entries, "events": self.events, "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(AUTO_ROTATION_STATE_FILE)
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             active = [dict(value, key=key) for key, value in self.entries.items() if value.get("status") == "quarantined"]
             active.sort(key=lambda item: float(item.get("restore_at") or 0))
-            return {"enabled": self.enabled, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "atomic_group_path_configured": atomic_group_path_ready()}
+            return {"enabled": self.enabled, "network_paused": self.resume_after_network, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "atomic_group_path_configured": atomic_group_path_ready()}
 
     def toggle(self) -> bool:
         with self.lock:
-            self.enabled = not self.enabled
+            if self.resume_after_network:
+                # The paused UI offers "disable"; cancel the pending automatic resume.
+                self.enabled = False
+                self.resume_after_network = False
+            else:
+                self.enabled = not self.enabled
             if self.enabled:
                 self.started_at = time.time()
             self.events.append({"at": now(), "action": "enabled" if self.enabled else "disabled"})
@@ -635,22 +643,33 @@ class RotationStore:
             self.cooldowns = list(self.strategies[0]["cooldowns"]) if self.strategies else list(COOLDOWN_SECONDS)
             self.save()
 
-    def probe_before_restore(self, client: Client, account_id: str, current: float) -> bool:
+    def probe_before_restore(self, client: Client, account_id: str, current: float, model: str = "") -> bool:
         if not self.probe_enabled:
             return True
+        probe_model = model or self.probe_model
         try:
-            client.probe_account(account_id, self.probe_model)
+            client.probe_account(account_id, probe_model)
         except APIError as exc:
-            self.events.append({"at": now(), "action": "probe_failed", "account_id": account_id, "reason": f"探活失败（{self.probe_model}）：{friendly_error(exc)}"})
+            self.events.append({"at": now(), "action": "probe_failed", "account_id": account_id, "reason": f"探活失败（{probe_model}）：{friendly_error(exc)}"})
             return False
-        self.events.append({"at": now(), "action": "probe_succeeded", "account_id": account_id, "reason": f"探活成功（{self.probe_model}）", "probe_model": self.probe_model})
+        self.events.append({"at": now(), "action": "probe_succeeded", "account_id": account_id, "reason": f"探活成功（{probe_model}）", "probe_model": probe_model})
         return True
 
     def pause_for_network(self, reason: str) -> None:
         with self.lock:
             if self.enabled:
                 self.enabled = False
+                self.resume_after_network = True
                 self.events.append({"at": now(), "action": "network_paused", "reason": reason})
+                self.save()
+
+    def resume_network(self, current: float) -> None:
+        with self.lock:
+            if self.resume_after_network:
+                self.resume_after_network = False
+                self.enabled = True
+                self.started_at = current
+                self.events.append({"at": now(), "action": "network_resumed", "reason": "数据源恢复，重新开始处理新错误"})
                 self.save()
 
     def key(self, account_id: Any, group_id: Any) -> str:
@@ -825,6 +844,8 @@ class RotationStore:
                 accounts[member_id] = member
                 if group_number not in group_ids_for(member):
                     continue
+                if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
+                    continue
                 if not candidate_available(member, model, current):
                     continue
                 remaining += 1
@@ -838,7 +859,7 @@ class RotationStore:
 
         expected = groups - {group_number}
         safe_message = redact_text(str(error.get("message") or ""))
-        entry.update(status="quarantine_pending", restore_at=current + duration,
+        entry.update(status="quarantine_pending", restore_at=current + duration, model=model,
                      last_error=safe_message, cooldown_seconds=duration,
                      pending_groups=sorted(expected), decision=decision)
         entry["errors"].append({"at": current, "error_id": error_id})
@@ -905,7 +926,7 @@ class RotationStore:
                 self.events.append({"at": now(), "action": "verification_failed", "account_id": account_id,
                                     "group_id": group_id, "reason": "未配置原子分组接口，无法自动恢复"})
                 continue
-            if not self.probe_before_restore(client, account_id, current):
+            if not self.probe_before_restore(client, account_id, current, str(entry.get("model") or "")):
                 entry["restore_at"] = current + 600
                 continue
             try:
@@ -987,7 +1008,7 @@ class RotationStore:
             account_id, group_id = str(entry.get("account_id")), str(entry.get("group_id"))
             if not atomic_group_path_ready():
                 raise APIError("未配置原子分组接口，无法提前入组")
-            if not self.probe_before_restore(client, account_id, current):
+            if not self.probe_before_restore(client, account_id, current, str(entry.get("model") or "")):
                 self.save()
                 raise APIError("探活失败，账号继续静置")
             self.restore_group(client, accounts, entry, current, manual=True, reason=reason)
@@ -1189,7 +1210,9 @@ class Store:
             usage = [normalize_usage(row) for row in data.get("usage", [])]
             required = ("upstream", "request", "accounts", "groups")
             sources_ready = all(sources[name]["state"] == "ok" for name in required)
-            if not sources_ready:
+            if sources_ready:
+                self.rotation.resume_network(time.time())
+            else:
                 self.rotation.pause_for_network(next(sources[name]["error"] for name in required if sources[name]["state"] != "ok"))
             previous_accounts = account_map.copy()
             try:

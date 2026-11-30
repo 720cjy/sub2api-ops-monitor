@@ -261,6 +261,7 @@ class OpsRegressionTests(unittest.TestCase):
         store = app.Store()
         store.history_done = True
         store.usage_history_done = True
+        store.rotation.enabled = True
         store.rotation.probe_enabled = False
         store.rotation.entries["1:10"] = {
             "account_id": 1, "group_id": 10, "status": "quarantined",
@@ -273,6 +274,52 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertEqual(self.client.groups[1], {10, 20, 30})
         self.assertEqual(store.rotation.entries["1:10"]["status"], "ready")
         self.assertFalse(store.rotation.enabled)
+        self.assertTrue(store.rotation.resume_after_network)
+        self.client.failed_source = ""
+        with patch.object(app, "Client", return_value=self.client):
+            store.poll()
+        self.assertTrue(store.rotation.enabled)
+        self.assertFalse(store.rotation.resume_after_network)
+
+    def test_manual_disable_cancels_network_auto_resume(self):
+        self.rotation.enabled = True
+        self.rotation.pause_for_network("上游超时")
+        self.assertFalse(self.rotation.enabled)
+        self.assertTrue(self.rotation.resume_after_network)
+        self.rotation.toggle()
+        self.rotation.resume_network(time.time())
+        self.assertFalse(self.rotation.enabled)
+
+    def test_network_pause_survives_restart_and_skips_outage_errors(self):
+        self.rotation.enabled = True
+        self.rotation.pause_for_network("上游超时")
+        reloaded = app.RotationStore()
+        self.assertTrue(reloaded.resume_after_network)
+        self.assertFalse(reloaded.enabled)
+        before_resume = time.time()
+        reloaded.resume_network(before_resume)
+        self.assertTrue(reloaded.enabled)
+        self.assertGreaterEqual(reloaded.started_at, before_resume)
+        reloaded.seen_error_ids.add("seed")
+        old_error = dict(self.error, source="upstream", created_at=app.utc_iso(
+            app.datetime.fromtimestamp(before_resume - 60, app.timezone.utc)))
+        reloaded.run(self.client, [old_error], self.accounts, before_resume + 1)
+        self.assertFalse(self.client.writes)
+
+    def test_restore_probes_the_model_that_triggered_quarantine(self):
+        self.error["model"] = "gpt-5.6-terra"
+        self.rotation.probe_enabled = True
+        self.rotation.probe_model = "gpt-6-sol"
+        self.remove()
+        self.rotation.restore_due(self.client, self.accounts, 161)
+        self.assertEqual(self.client.probes, [("1", "gpt-5.6-terra")])
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
+
+    def test_refreshed_backup_platform_must_match_error_platform(self):
+        self.client.detail_overrides[2] = {"platform": "anthropic"}
+        self.remove()
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+        self.assertFalse(self.client.writes)
 
     def test_incomplete_sources_do_not_start_new_quarantine(self):
         self.rotation.enabled = True
