@@ -1,0 +1,70 @@
+import unittest
+
+import quality
+
+
+class QualityTests(unittest.TestCase):
+    def log(self, account, when, *, model="same-model", speed=100, ttft=1000,
+            visible=True, status="success"):
+        row = {
+            "account_id": account, "model": model, "stream": True,
+            "service_tier": "standard", "reasoning_effort": "medium",
+            "ts": when, "status": status, "first_token_ms": ttft,
+            "completion_tokens": 150,
+        }
+        if visible:
+            row.update(visible_output_tokens=200, first_text_ms=0,
+                       last_text_ms=200000 / speed)
+        return row
+
+    def test_missing_visible_fields_never_produce_speed(self):
+        row = self.log("1", 100, visible=False)
+        self.assertIsNone(quality.measured_tps(row))
+        self.assertEqual(quality.summarize([row])["completion_token_samples"], 1)
+        self.assertEqual(quality.summarize([row])["speed_samples"], 0)
+        self.assertEqual(quality.summarize([dict(row, completion_tokens=0)])["completion_token_samples"], 1)
+
+    def test_short_or_nonstreaming_output_is_excluded(self):
+        row = self.log("1", 100)
+        self.assertAlmostEqual(quality.measured_tps(row), 100)
+        self.assertIsNone(quality.measured_tps(dict(row, visible_output_tokens=12)))
+        self.assertIsNone(quality.measured_tps(dict(row, stream=False)))
+        self.assertIsNone(quality.measured_tps(dict(row, last_text_ms=0)))
+
+    def test_two_windows_identify_slow_account_without_mixing_models(self):
+        now = 200000
+        logs = []
+        for offset in (1000, 90000):
+            for account in ("slow", "a", "b", "c"):
+                for number in range(quality.MIN_SAMPLES):
+                    speed = 30 if account == "slow" else 100
+                    logs.append(self.log(account, now - offset - number, speed=speed))
+        for number in range(100):
+            logs.append(self.log("other-model", now - 1000 - number,
+                                 model="other-model", speed=5))
+        result = quality.evaluate(logs, now_ts=now)
+        slow = next(row for row in result["rows"] if row["account_id"] == "slow")
+        self.assertEqual(slow["state"], "疑似低质量")
+        self.assertAlmostEqual(slow["speed_ratio"], .3)
+        self.assertTrue(slow["previous_window_degraded"])
+        self.assertEqual(result["mode"], "只观察")
+        self.assertEqual(result["states"]["疑似低质量"], 1)
+
+    def test_one_window_only_waits_for_more_evidence(self):
+        now = 200000
+        logs = [self.log(account, now - 1000 - number,
+                         speed=30 if account == "slow" else 100)
+                for account in ("slow", "a", "b", "c")
+                for number in range(quality.MIN_SAMPLES)]
+        result = quality.evaluate(logs, now_ts=now)
+        slow = next(row for row in result["rows"] if row["account_id"] == "slow")
+        self.assertEqual(slow["state"], "待观察")
+
+    def test_accounts_without_logs_remain_visible(self):
+        result = quality.evaluate([], {"42": "empty account"}, now_ts=200000)
+        self.assertEqual(result["rows"][0]["state"], "数据不足")
+        self.assertEqual(result["rows"][0]["account_name"], "empty account")
+
+
+if __name__ == "__main__":
+    unittest.main()

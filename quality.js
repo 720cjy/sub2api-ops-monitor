@@ -1,0 +1,125 @@
+(() => {
+  const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
+  const number = (value, digits = 0) => value == null ? '—' : Number(value).toFixed(digits);
+  const ratio = value => value == null ? '—' : `${Math.round(value * 100)}%`;
+  const tabs = document.querySelector('.tabs');
+  if (!tabs) return;
+
+  const style = document.createElement('style');
+  style.textContent = `
+    .quality-intro{color:var(--muted);margin:0 0 15px}
+    .quality-summary{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 16px}
+    .quality-summary span{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:8px 12px}
+    .quality-note{border:1px solid #66502b;background:#2b2417;color:#f6d79e;border-radius:8px;padding:10px 12px;margin:0 0 16px}
+    .quality-table-wrap{overflow:auto}
+    .quality-table{width:100%;border-collapse:collapse;min-width:1000px}
+    .quality-table th,.quality-table td{padding:10px 9px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+    .quality-table th{color:var(--muted);font-size:12px;white-space:nowrap}
+    .quality-table td small{display:block;color:var(--muted)}
+    .quality-table details{max-width:270px}
+    .quality-table summary{cursor:pointer}
+    .quality-table .low{color:var(--red)}
+    .quality-table .watch{color:var(--amber)}
+    .quality-table .good{color:var(--green)}
+    .quality-filters{display:flex;gap:10px;margin:0 0 14px;flex-wrap:wrap}
+    .quality-filters select{border:1px solid var(--line);border-radius:7px;background:#0d1728;color:var(--text);padding:8px}
+  `;
+  document.head.appendChild(style);
+
+  const tab = document.createElement('button');
+  tab.className = 'tab';
+  tab.textContent = '账号质量';
+  tab.dataset.tab = 'quality-panel';
+  tabs.appendChild(tab);
+
+  const panel = document.createElement('section');
+  panel.id = 'quality-panel';
+  panel.className = 'panel hidden';
+  panel.innerHTML = `
+    <div class="head"><div><h2>账号质量</h2><p>按模型比较账号表现。当前只观察，不自动修改生产分组。</p></div></div>
+    <div id="quality-message" class="quality-intro">打开后读取质量数据。</div>
+    <div id="quality-summary" class="quality-summary"></div>
+    <div id="quality-note"></div>
+    <div class="quality-filters">
+      <label>模型 <select id="quality-model"><option value="">全部模型</option></select></label>
+      <label>状态 <select id="quality-state"><option value="">全部状态</option><option>疑似低质量</option><option>待观察</option><option>正常</option><option>数据不足</option></select></label>
+    </div>
+    <div class="quality-table-wrap"><table class="quality-table"><thead><tr>
+      <th>账号</th><th>模型 / 条件</th><th>窗口 / 请求</th><th>失败</th>
+      <th>首字耗时 P95</th><th>输出速度</th><th>状态与依据</th>
+    </tr></thead><tbody id="quality-rows"></tbody></table></div>
+  `;
+  tabs.parentElement.appendChild(panel);
+
+  let latest = null;
+  const modelSelect = panel.querySelector('#quality-model');
+  const stateSelect = panel.querySelector('#quality-state');
+  const render = () => {
+    if (!latest) return;
+    const rows = latest.rows.filter(row =>
+      (!modelSelect.value || row.model === modelSelect.value) &&
+      (!stateSelect.value || row.state === stateSelect.value));
+    panel.querySelector('#quality-rows').innerHTML = rows.length ? rows.map(row => {
+      const m = row.metrics;
+      const failures = Object.values(m.errors || {}).reduce((sum, count) => sum + count, 0);
+      const stateClass = row.state === '疑似低质量' ? 'low' : row.state === '待观察' ? 'watch' : row.state === '正常' ? 'good' : '';
+      const ttft = `${number(m.ttft_p95_ms)} ms`;
+      const speed = m.speed_median_tps == null ? '不可计算' : `${number(m.speed_median_tps, 1)} token/s`;
+      const reason = row.reasons.length ? row.reasons.join('；') : row.state === '数据不足' ? '有效样本或可比账号不足' : '未持续触发退化条件';
+      return `<tr>
+        <td>${escapeHtml(row.account_name)}<small>ID ${escapeHtml(row.account_id)}</small></td>
+        <td>${escapeHtml(row.model)}<small>${row.stream === true ? '流式' : row.stream === false ? '非流式' : '无请求'} · ${escapeHtml(row.service_tier)}</small></td>
+        <td>${escapeHtml(row.window)} · ${m.requests}<small>成功 ${m.successes} · 首字样本 ${m.ttft_samples} · 速度样本 ${m.speed_samples}</small></td>
+        <td>${failures}<small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
+        <td>${ttft}<small>同组 ${number(row.peer_ttft_p95_ms)} ms · 比值 ${ratio(row.ttft_ratio)}</small></td>
+        <td>${speed}<small>同组 ${number(row.peer_speed_median_tps, 1)} token/s · 比值 ${ratio(row.speed_ratio)}</small></td>
+        <td><strong class="${stateClass}">${escapeHtml(row.state)}</strong><details><summary>查看依据</summary>${escapeHtml(reason)}<br>仅观察；不会自动摘除。</details></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="7">没有符合筛选条件的账号</td></tr>';
+  };
+  modelSelect.addEventListener('change', render);
+  stateSelect.addEventListener('change', render);
+
+  async function loadQuality() {
+    if (panel.classList.contains('hidden')) return;
+    try {
+      const response = await fetch('/api/quality', {cache: 'no-store'});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      latest = await response.json();
+      const coverage = latest.coverage;
+      const states = latest.states;
+      panel.querySelector('#quality-message').textContent =
+        `数据源：${latest.source?.state === 'ok' ? '已同步' : '异常或不可用'} · 判定模式：${latest.mode} · 统计窗口：最近 24 小时，样本不足时显示最近 7 天`;
+      panel.querySelector('#quality-summary').innerHTML = `
+        <span>请求日志 ${coverage.request_logs}</span>
+        <span>输出 token 字段 ${coverage.completion_tokens}</span>
+        <span>可测输出速度 ${coverage.measured_speed}</span>
+        <span>疑似低质量 ${states['疑似低质量']}</span>
+        <span>待观察 ${states['待观察']}</span>
+        <span>数据不足 ${states['数据不足']}</span>`;
+      const note = latest.source?.state !== 'ok' ?
+        '请求日志同步异常，质量数据可能不是最新的。' : coverage.request_logs === 0 ?
+        '最近 7 天没有请求日志，暂时无法判断账号质量。' : coverage.measured_speed === 0 ?
+        '当前请求日志缺少可见输出 token 数或首末文字时间，输出速度不可计算。首字耗时仍可查看。' : '';
+      panel.querySelector('#quality-note').innerHTML = note ? `<div class="quality-note">${note}质量模块不会自动摘除账号。</div>` : '';
+      const selected = modelSelect.value;
+      const models = [...new Set(latest.rows.map(row => row.model).filter(model => model !== '—'))].sort();
+      modelSelect.innerHTML = '<option value="">全部模型</option>' + models.map(model => `<option value="${escapeHtml(model)}">${escapeHtml(model)}</option>`).join('');
+      modelSelect.value = models.includes(selected) ? selected : '';
+      render();
+    } catch (error) {
+      panel.querySelector('#quality-message').textContent = `质量数据读取失败：${error.message}`;
+    }
+  }
+
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(item => item.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(item => item.classList.add('hidden'));
+    tab.classList.add('active');
+    panel.classList.remove('hidden');
+    loadQuality();
+  });
+  setInterval(loadQuality, 30000);
+})();

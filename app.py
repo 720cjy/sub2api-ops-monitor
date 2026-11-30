@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import quality
+
 ROOT = Path(__file__).resolve().parent
 
 # The shared local-service-hub env file also contains MONITOR_PORT=8088 for
@@ -370,6 +372,11 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
         "duration_ms": pick(item, "duration_ms", "latency_ms", "response_time_ms"),
         "first_token_ms": pick(item, "first_token_ms", "ttft_ms", "first_byte_ms"),
         "completion_tokens": pick(item, "completion_tokens", "output_tokens", "completion_token_count"),
+        "visible_output_tokens": pick(item, "visible_output_tokens"),
+        "first_text_ms": pick(item, "first_text_ms"),
+        "last_text_ms": pick(item, "last_text_ms"),
+        "service_tier": pick(item, "service_tier"),
+        "reasoning_effort": pick(item, "reasoning_effort"),
         "stream": item.get("stream"),
         "message": redact_text(str(pick(item, "message", "error", "detail", "error_message") or "")),
     }
@@ -902,6 +909,17 @@ class Store:
             tag = self._tag(start, end)
         return tag, sanitize(out)
 
+    def quality_snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            logs = list(self.value["request_logs"])
+            names = dict(self.account_names)
+            source = dict(self.value["sources"]["logs"])
+            history = dict(self.value["history"])
+        result = quality.evaluate(logs, names)
+        result["source"] = source
+        result["history"] = history
+        return sanitize(result)
+
     # ---------- polling ----------
     def poll(self) -> None:
         with self.poll_lock:
@@ -1110,7 +1128,9 @@ def poll_loop() -> None:
 
 def read_html() -> str:
     # Read per request so UI edits show up on a browser refresh without restarting.
-    return (ROOT / "index.html").read_text(encoding="utf-8").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN)
+    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    return html.replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN).replace(
+        "</body>", '<script src="/quality.js"></script></body>')
 
 
 def query_number(query: dict[str, list[str]], key: str) -> float | None:
@@ -1171,10 +1191,14 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         if parsed.path in {"/", "/index.html"}:
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
+        if parsed.path == "/quality.js":
+            return self.send_bytes(200, (ROOT / "quality.js").read_bytes(), "application/javascript; charset=utf-8")
         if parsed.path == "/health":
             return self.send_bytes(200, b'{"ok":true}', "application/json; charset=utf-8")
         if parsed.path == "/api/status":
             return self.send_status(query)
+        if parsed.path == "/api/quality":
+            return self.send_json(200, store.quality_snapshot())
         self.send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
 
     def do_POST(self) -> None:

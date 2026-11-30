@@ -89,6 +89,18 @@ class OpsRegressionTests(unittest.TestCase):
     def remove(self):
         self.rotation.handle_error(self.client, self.error, self.accounts, 100)
 
+    def test_quality_fields_preserve_measured_visible_output(self):
+        log = app.normalize_log({
+            "id": 7, "account_id": 1, "model": "model-a", "success": True,
+            "stream": True, "completion_tokens": 260,
+            "visible_output_tokens": 200, "first_text_ms": 1000,
+            "last_text_ms": 3000, "service_tier": "standard",
+            "reasoning_effort": "medium", "created_at": app.now(),
+        })
+        self.assertEqual(log["completion_tokens"], 260)
+        self.assertEqual(log["visible_output_tokens"], 200)
+        self.assertEqual(app.quality.measured_tps(log), 100)
+
     def test_strategy_requires_matching_status_and_text_on_same_error(self):
         self.assertIsNotNone(self.rotation.match_strategy(self.error))
         self.assertIsNone(self.rotation.match_strategy(dict(self.error, status_code=502)))

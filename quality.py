@@ -1,0 +1,211 @@
+"""Read-only account quality analysis for the operations dashboard.
+
+Quality recommendations deliberately never change Sub2API account groups. The
+available request-log feed currently lacks the fields needed for measured
+visible output speed, so actions must remain separate from these statistics.
+"""
+
+from __future__ import annotations
+
+import math
+import statistics
+import time
+from collections import defaultdict
+from typing import Any
+
+MIN_SAMPLES = 30
+MIN_PEERS = 3
+MIN_VISIBLE_TOKENS = 128
+WINDOW_SECONDS = 24 * 3600
+
+
+def positive_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def nonnegative_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def measured_tps(log: dict[str, Any]) -> float | None:
+    """Only use measured visible text, never total tokens or inferred duration."""
+    if log.get("status") != "success" or log.get("stream") is not True:
+        return None
+    tokens = positive_number(log.get("visible_output_tokens"))
+    first = nonnegative_number(log.get("first_text_ms"))
+    last = positive_number(log.get("last_text_ms"))
+    if tokens is None or tokens < MIN_VISIBLE_TOKENS or first is None or last is None or last <= first:
+        return None
+    return tokens * 1000 / (last - first)
+
+
+def percentile(values: list[float], fraction: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * fraction
+    low, high = math.floor(rank), math.ceil(rank)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+def key_for(log: dict[str, Any]) -> tuple[str, str, bool, str, str] | None:
+    account_id = str(log.get("account_id") or "")
+    model = str(log.get("model") or "")
+    if not account_id or not model:
+        return None
+    return (account_id, model, log.get("stream") is True,
+            str(log.get("service_tier") or "unknown"),
+            str(log.get("reasoning_effort") or "unknown"))
+
+
+def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
+    ttft = []
+    speed = []
+    errors: dict[str, int] = defaultdict(int)
+    successes = 0
+    token_field_count = 0
+    for log in logs:
+        if log.get("completion_tokens") not in (None, ""):
+            token_field_count += 1
+        if log.get("status") == "success":
+            successes += 1
+            first = positive_number(log.get("first_token_ms"))
+            if first is not None:
+                ttft.append(first)
+            value = measured_tps(log)
+            if value is not None:
+                speed.append(value)
+        elif log.get("status") == "error":
+            code = log.get("status_code")
+            category = "限流" if code == 429 else "认证或额度" if code in (401, 402, 403) else "上游错误" if isinstance(code, int) and code >= 500 else "其他错误"
+            errors[category] += 1
+    return {
+        "requests": len(logs),
+        "successes": successes,
+        "errors": dict(errors),
+        "ttft_samples": len(ttft),
+        "ttft_median_ms": round(statistics.median(ttft), 1) if ttft else None,
+        "ttft_p95_ms": round(percentile(ttft, .95), 1) if ttft else None,
+        "speed_samples": len(speed),
+        "speed_median_tps": round(statistics.median(speed), 2) if speed else None,
+        "completion_token_samples": token_field_count,
+    }
+
+
+def group_logs(logs: list[dict[str, Any]], start: float, end: float) -> dict[tuple, list[dict[str, Any]]]:
+    groups: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
+    for log in logs:
+        timestamp = log.get("ts")
+        key = key_for(log)
+        if key is not None and isinstance(timestamp, (int, float)) and start <= timestamp < end:
+            groups[key].append(log)
+    return groups
+
+
+def group_summaries(groups: dict[tuple, list[dict[str, Any]]]) -> dict[tuple, dict[str, Any]]:
+    return {key: summarize(items) for key, items in groups.items()}
+
+
+def peers_for(key: tuple, summaries: dict[tuple, dict[str, Any]], field: str, count_field: str) -> list[float]:
+    comparable = key[1:]
+    return [float(row[field]) for other, row in summaries.items()
+            if other[0] != key[0] and other[1:] == comparable
+            and row[count_field] >= MIN_SAMPLES and row[field] is not None]
+
+
+def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {"speed_ratio": None, "ttft_ratio": None, "degraded": False, "reasons": []}
+    if row["speed_samples"] >= MIN_SAMPLES:
+        peers = peers_for(key, summaries, "speed_median_tps", "speed_samples")
+        if len(peers) >= MIN_PEERS:
+            baseline = statistics.median(peers)
+            result["peer_speed_median_tps"] = round(baseline, 2)
+            result["speed_ratio"] = round(row["speed_median_tps"] / baseline, 3) if baseline > 0 else None
+            if result["speed_ratio"] is not None and result["speed_ratio"] < .6:
+                result["degraded"] = True
+                result["reasons"].append("输出速度低于同组中位数的 60%")
+    if row["ttft_samples"] >= MIN_SAMPLES:
+        peers = peers_for(key, summaries, "ttft_p95_ms", "ttft_samples")
+        if len(peers) >= MIN_PEERS:
+            baseline = statistics.median(peers)
+            result["peer_ttft_p95_ms"] = round(baseline, 1)
+            result["ttft_ratio"] = round(row["ttft_p95_ms"] / baseline, 3) if baseline > 0 else None
+            if result["ttft_ratio"] is not None and result["ttft_ratio"] > 1.5:
+                result["degraded"] = True
+                result["reasons"].append("首字耗时 P95 高于同组的 1.5 倍")
+    return result
+
+
+def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = None,
+             now_ts: float | None = None) -> dict[str, Any]:
+    """Produce explainable 24-hour and 7-day quality observations."""
+    current = time.time() if now_ts is None else now_ts
+    current_groups = group_logs(logs, current - WINDOW_SECONDS, current)
+    previous_groups = group_logs(logs, current - 2 * WINDOW_SECONDS, current - WINDOW_SECONDS)
+    weekly_groups = group_logs(logs, current - 7 * WINDOW_SECONDS, current)
+    recent = group_summaries(current_groups)
+    previous = group_summaries(previous_groups)
+    weekly = group_summaries(weekly_groups)
+    rows = []
+    accounts = {str(key): value for key, value in (account_names or {}).items()}
+    for key in sorted(set(recent) | set(weekly)):
+        current_row = recent.get(key, summarize([]))
+        weekly_row = weekly.get(key, summarize([]))
+        display = current_row if current_row["requests"] >= MIN_SAMPLES else weekly_row
+        window = "24h" if display is current_row else "7d"
+        current_evidence = evidence(key, current_row, recent)
+        prior_evidence = evidence(key, previous.get(key, summarize([])), previous)
+        comparable = current_evidence["speed_ratio"] is not None or current_evidence["ttft_ratio"] is not None
+        state = "数据不足" if not comparable else "疑似低质量" if current_evidence["degraded"] and prior_evidence["degraded"] else "待观察" if current_evidence["degraded"] else "正常"
+        rows.append({
+            "account_id": key[0], "account_name": accounts.get(key[0], key[0]),
+            "model": key[1], "stream": key[2], "service_tier": key[3],
+            "reasoning_effort": key[4], "window": window, "metrics": display,
+            "state": state, "reasons": current_evidence["reasons"],
+            "speed_ratio": current_evidence["speed_ratio"],
+            "ttft_ratio": current_evidence["ttft_ratio"],
+            "peer_speed_median_tps": current_evidence.get("peer_speed_median_tps"),
+            "peer_ttft_p95_ms": current_evidence.get("peer_ttft_p95_ms"),
+            "previous_window_degraded": prior_evidence["degraded"],
+        })
+    represented = {row["account_id"] for row in rows}
+    for account_id, name in accounts.items():
+        if account_id in represented:
+            continue
+        rows.append({
+            "account_id": account_id, "account_name": name, "model": "—",
+            "stream": None, "service_tier": "unknown", "reasoning_effort": "unknown",
+            "window": "7d", "metrics": summarize([]), "state": "数据不足",
+            "reasons": ["最近 7 天没有可评估请求"], "speed_ratio": None,
+            "ttft_ratio": None, "peer_speed_median_tps": None,
+            "peer_ttft_p95_ms": None, "previous_window_degraded": False,
+        })
+    order = {"疑似低质量": 0, "待观察": 1, "正常": 2, "数据不足": 3}
+    rows.sort(key=lambda row: (order[row["state"]], -row["metrics"]["requests"], row["account_id"], row["model"]))
+    account_states: dict[str, str] = {}
+    for row in rows:
+        account_id = row["account_id"]
+        if account_id not in account_states or order[row["state"]] < order[account_states[account_id]]:
+            account_states[account_id] = row["state"]
+    week = [item for item in logs if isinstance(item.get("ts"), (int, float))
+            and current - 7 * WINDOW_SECONDS <= item["ts"] < current]
+    coverage = summarize(week)
+    return {
+        "generated_at": current,
+        "mode": "只观察",
+        "minimum_samples": MIN_SAMPLES,
+        "minimum_peers": MIN_PEERS,
+        "coverage": {"request_logs": coverage["requests"],
+                     "completion_tokens": coverage["completion_token_samples"],
+                     "measured_speed": coverage["speed_samples"]},
+        "states": {state: sum(value == state for value in account_states.values()) for state in order},
+        "rows": rows,
+    }
