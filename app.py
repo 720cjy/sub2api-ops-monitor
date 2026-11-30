@@ -915,7 +915,8 @@ class Store:
             names = dict(self.account_names)
             source = dict(self.value["sources"]["logs"])
             history = dict(self.value["history"])
-        result = quality.evaluate(logs, names)
+        result = quality.evaluate(logs, names, assessment_ready=(
+            source.get("state") == "ok" and history.get("state") == "ok"))
         result["source"] = source
         result["history"] = history
         return sanitize(result)

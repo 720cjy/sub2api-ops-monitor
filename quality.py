@@ -17,6 +17,7 @@ MIN_SAMPLES = 30
 MIN_PEERS = 3
 MIN_VISIBLE_TOKENS = 128
 WINDOW_SECONDS = 72 * 3600
+WEEK_SECONDS = 7 * 24 * 3600
 
 
 def positive_number(value: Any) -> float | None:
@@ -56,12 +57,13 @@ def percentile(values: list[float], fraction: float) -> float | None:
     return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
 
 
-def key_for(log: dict[str, Any]) -> tuple[str, str, bool, str, str] | None:
+def key_for(log: dict[str, Any]) -> tuple[str, str, bool | None, str, str] | None:
     account_id = str(log.get("account_id") or "")
     model = str(log.get("model") or "")
     if not account_id or not model:
         return None
-    return (account_id, model, log.get("stream") is True,
+    stream = log.get("stream")
+    return (account_id, model, stream if isinstance(stream, bool) else None,
             str(log.get("service_tier") or "unknown"),
             str(log.get("reasoning_effort") or "unknown"))
 
@@ -147,18 +149,19 @@ def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, A
 
 
 def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = None,
-             now_ts: float | None = None) -> dict[str, Any]:
+             now_ts: float | None = None, assessment_ready: bool = True) -> dict[str, Any]:
     """Produce explainable 72-hour and 7-day quality observations."""
     current = time.time() if now_ts is None else now_ts
     current_groups = group_logs(logs, current - WINDOW_SECONDS, current)
     previous_groups = group_logs(logs, current - 2 * WINDOW_SECONDS, current - WINDOW_SECONDS)
-    weekly_groups = group_logs(logs, current - 7 * WINDOW_SECONDS, current)
+    weekly_groups = group_logs(logs, current - WEEK_SECONDS, current)
     recent = group_summaries(current_groups)
     previous = group_summaries(previous_groups)
     weekly = group_summaries(weekly_groups)
     rows = []
     accounts = {str(key): value for key, value in (account_names or {}).items()}
-    for key in sorted(set(recent) | set(weekly)):
+    for key in sorted(set(recent) | set(weekly),
+                      key=lambda item: (item[0], item[1], -1 if item[2] is None else int(item[2]), item[3], item[4])):
         current_row = recent.get(key, summarize([]))
         weekly_row = weekly.get(key, summarize([]))
         display = current_row if current_row["requests"] >= MIN_SAMPLES else weekly_row
@@ -166,12 +169,12 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         current_evidence = evidence(key, current_row, recent)
         prior_evidence = evidence(key, previous.get(key, summarize([])), previous)
         comparable = current_evidence["speed_ratio"] is not None or current_evidence["ttft_ratio"] is not None
-        state = "数据不足" if not comparable else "疑似低质量" if current_evidence["degraded"] and prior_evidence["degraded"] else "待观察" if current_evidence["degraded"] else "正常"
+        state = "数据不足" if not assessment_ready or not comparable else "疑似低质量" if current_evidence["degraded"] and prior_evidence["degraded"] else "待观察" if current_evidence["degraded"] else "正常"
         rows.append({
             "account_id": key[0], "account_name": accounts.get(key[0], key[0]),
             "model": key[1], "stream": key[2], "service_tier": key[3],
             "reasoning_effort": key[4], "window": window, "metrics": display,
-            "state": state, "reasons": current_evidence["reasons"],
+            "state": state, "reasons": current_evidence["reasons"] if assessment_ready else ["请求日志尚未完整同步，暂不判定"],
             "speed_ratio": current_evidence["speed_ratio"],
             "ttft_ratio": current_evidence["ttft_ratio"],
             "peer_speed_median_tps": current_evidence.get("peer_speed_median_tps"),
@@ -198,11 +201,12 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         if account_id not in account_states or order[row["state"]] < order[account_states[account_id]]:
             account_states[account_id] = row["state"]
     week = [item for item in logs if isinstance(item.get("ts"), (int, float))
-            and current - 7 * WINDOW_SECONDS <= item["ts"] < current]
+            and current - WEEK_SECONDS <= item["ts"] < current]
     coverage = summarize(week)
     return {
         "generated_at": current,
         "mode": "只观察",
+        "assessment_ready": assessment_ready,
         "minimum_samples": MIN_SAMPLES,
         "minimum_peers": MIN_PEERS,
         "coverage": {"request_logs": coverage["requests"],

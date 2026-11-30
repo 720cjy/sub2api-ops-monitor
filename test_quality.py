@@ -65,6 +65,36 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(result["rows"][0]["state"], "数据不足")
         self.assertEqual(result["rows"][0]["account_name"], "empty account")
 
+    def test_seven_day_display_and_coverage_exclude_older_logs(self):
+        now = quality.WEEK_SECONDS + 1000000
+        old = self.log("old", now - quality.WEEK_SECONDS - 1)
+        recent = self.log("recent", now - quality.WEEK_SECONDS + 1)
+        result = quality.evaluate([old, recent], now_ts=now)
+        self.assertEqual(result["coverage"]["request_logs"], 1)
+        self.assertEqual([row["account_id"] for row in result["rows"]], ["recent"])
+
+    def test_unknown_stream_is_not_compared_with_nonstreaming(self):
+        now = 1000000
+        logs = [dict(self.log("unknown", now - 1000 - n, ttft=3000), stream=None)
+                for n in range(quality.MIN_SAMPLES)]
+        logs += [dict(self.log(account, now - 1000 - n), stream=False)
+                 for account in ("unknown", "a", "b", "c") for n in range(quality.MIN_SAMPLES)]
+        result = quality.evaluate(logs, now_ts=now)
+        unknown = next(row for row in result["rows"] if row["account_id"] == "unknown" and row["stream"] is None)
+        self.assertIsNone(unknown["stream"])
+        self.assertEqual(unknown["state"], "数据不足")
+
+    def test_incomplete_history_suppresses_quality_verdict(self):
+        now = 1000000
+        logs = [self.log(account, now - 1000 - n,
+                         speed=30 if account == "slow" else 100)
+                for account in ("slow", "a", "b", "c")
+                for n in range(quality.MIN_SAMPLES)]
+        result = quality.evaluate(logs, now_ts=now, assessment_ready=False)
+        self.assertFalse(result["assessment_ready"])
+        self.assertTrue(all(row["state"] == "数据不足" for row in result["rows"]))
+        self.assertIn("尚未完整同步", result["rows"][0]["reasons"][0])
+
     def test_failure_rate_uses_completed_requests_and_keeps_causes(self):
         success = self.log("1", 100)
         limited = dict(success, status="error", status_code=429)

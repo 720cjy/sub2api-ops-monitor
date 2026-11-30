@@ -70,7 +70,7 @@
       const reason = row.reasons.length ? row.reasons.join('；') : row.state === '数据不足' ? '有效样本或可比账号不足' : '未持续触发退化条件';
       return `<tr>
         <td>${escapeHtml(row.account_name)}<small>ID ${escapeHtml(row.account_id)}</small></td>
-        <td>${escapeHtml(row.model)}<small>${row.stream === true ? '流式' : row.stream === false ? '非流式' : '无请求'} · ${escapeHtml(row.service_tier)}</small></td>
+        <td>${escapeHtml(row.model)}<small>${row.model === '—' ? '无请求' : row.stream === true ? '流式' : row.stream === false ? '非流式' : '流式类型未知'} · ${escapeHtml(row.service_tier)}</small></td>
         <td>${escapeHtml(row.window)} · ${m.requests}<small>成功 ${m.successes} · 首字样本 ${m.ttft_samples} · 速度样本 ${m.speed_samples}</small></td>
         <td>${failures} · ${m.failure_rate_percent == null ? '—' : `${number(m.failure_rate_percent, 1)}%`}<small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
         <td>${ttft}<small>同组 ${number(row.peer_ttft_p95_ms)} ms · 比值 ${ratio(row.ttft_ratio)}</small></td>
@@ -100,9 +100,10 @@
         <span>待观察 ${states['待观察']}</span>
         <span>数据不足 ${states['数据不足']}</span>`;
       const note = latest.source?.state !== 'ok' ?
-        '请求日志同步异常，质量数据可能不是最新的。' : coverage.request_logs === 0 ?
+        '请求日志同步异常，暂不判定账号质量。' : !latest.assessment_ready ?
+        '历史请求日志正在加载或加载失败，暂不判定账号质量。' : coverage.request_logs === 0 ?
         '最近 7 天没有请求日志，暂时无法判断账号质量。' : coverage.measured_speed === 0 ?
-        '当前请求日志缺少可见输出 token 数或首末文字时间，输出速度不可计算。首字耗时仍可查看。' : '';
+        '当前请求日志缺少可见输出 token 数或首末文字时间，输出速度不可计算。“正常”仅表示已采集的首字耗时未触发退化条件。' : '';
       panel.querySelector('#quality-note').innerHTML = note ? `<div class="quality-note">${note}质量模块不会自动摘除账号。</div>` : '';
       const selected = modelSelect.value;
       const models = [...new Set(latest.rows.map(row => row.model).filter(model => model !== '—'))].sort();
