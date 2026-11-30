@@ -257,6 +257,31 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertEqual(self.client.groups[1], {10, 20, 30})
         self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
 
+    def test_failed_account_feed_still_restores_due_membership(self):
+        store = app.Store()
+        store.history_done = True
+        store.usage_history_done = True
+        store.rotation.probe_enabled = False
+        store.rotation.entries["1:10"] = {
+            "account_id": 1, "group_id": 10, "status": "quarantined",
+            "restore_at": time.time() - 10, "errors": [], "cooldown_seconds": 60,
+        }
+        self.client.groups[1].discard(10)
+        self.client.failed_source = "accounts"
+        with patch.object(app, "Client", return_value=self.client):
+            store.poll()
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+        self.assertEqual(store.rotation.entries["1:10"]["status"], "ready")
+        self.assertFalse(store.rotation.enabled)
+
+    def test_incomplete_sources_do_not_start_new_quarantine(self):
+        self.rotation.enabled = True
+        self.rotation.started_at = 0
+        event = dict(self.error, source="upstream", created_at=app.now())
+        self.rotation.run(self.client, [event], self.accounts, time.time(), allow_new_rotations=False)
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+        self.assertFalse(self.client.writes)
+
     def test_write_payload_rejects_oversized_body_without_reading(self):
         handler = object.__new__(app.Handler)
         handler.headers = {"Content-Length": "65537"}

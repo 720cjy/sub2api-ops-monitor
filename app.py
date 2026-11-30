@@ -690,14 +690,15 @@ class RotationStore:
                 self.seen_error_ids.add(f"{item.get('source', 'error')}:{error_id}")
         self.save()
 
-    def run(self, client: Client, errors: list[dict[str, Any]], accounts: dict[str, dict[str, Any]], current: float) -> None:
+    def run(self, client: Client, errors: list[dict[str, Any]], accounts: dict[str, dict[str, Any]],
+            current: float, allow_new_rotations: bool = True) -> None:
         with self.lock:
             deferred: set[str] = set()
             try:
                 self.reconcile_quarantine(client, accounts)
                 self.reconcile_restores(client, accounts, current)
                 self.restore_due(client, accounts, current)
-                if not self.enabled:
+                if not self.enabled or not allow_new_rotations:
                     return
                 self.baseline(errors)
                 recent = [error for error in errors
@@ -1187,19 +1188,20 @@ class Store:
             upstream, request, logs = self._normalize(data.get("upstream", []), data.get("request", []), data.get("logs", []))
             usage = [normalize_usage(row) for row in data.get("usage", [])]
             required = ("upstream", "request", "accounts", "groups")
-            if all(sources[name]["state"] == "ok" for name in required):
-                previous_accounts = account_map.copy()
-                try:
-                    self.rotation.run(client, upstream + request, account_map, time.time())
-                except APIError as exc:
-                    errors.append(friendly_error(exc))
-                    self.rotation.pause_for_network(errors[-1])
-                if memberships is not None:
-                    for account_id, account in account_map.items():
-                        if account is not previous_accounts.get(account_id):
-                            update_memberships(memberships, account_id, account)
-            else:
+            sources_ready = all(sources[name]["state"] == "ok" for name in required)
+            if not sources_ready:
                 self.rotation.pause_for_network(next(sources[name]["error"] for name in required if sources[name]["state"] != "ok"))
+            previous_accounts = account_map.copy()
+            try:
+                # Recovery must continue when error feeds fail; only new removals need complete feeds.
+                self.rotation.run(client, upstream + request, account_map, time.time(), allow_new_rotations=sources_ready)
+            except APIError as exc:
+                errors.append(friendly_error(exc))
+                self.rotation.pause_for_network(errors[-1])
+            if memberships is not None:
+                for account_id, account in account_map.items():
+                    if account is not previous_accounts.get(account_id):
+                        update_memberships(memberships, account_id, account)
 
             self.rotation.enrich(self.account_names, self.group_names)
             rotation = self.rotation.snapshot()
