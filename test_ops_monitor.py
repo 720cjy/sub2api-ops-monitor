@@ -3,6 +3,7 @@ import io
 import os
 import socket
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -25,6 +26,7 @@ class FakeClient:
         self.unreadable_account_ids = set()
         self.before_change_group = None
         self.detail_overrides = {}
+        self.probes = []
 
     def get(self, path, query=None):
         if path.endswith("/accounts"):
@@ -67,6 +69,7 @@ class FakeClient:
         self.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": sorted(requested)})
 
     def probe_account(self, account_id, model):
+        self.probes.append((account_id, model))
         return None
 
     def head(self, path):
@@ -214,7 +217,28 @@ class OpsRegressionTests(unittest.TestCase):
         with patch.object(app, "GROUP_MUTATION_PATH", ""):
             self.remove()
         self.assertFalse(self.client.writes)
+        self.assertFalse(self.client.probes)
         self.assertEqual(self.rotation.events[-1]["guard"], "缺少原子分组接口")
+
+    def test_missing_atomic_endpoint_does_not_probe_existing_quarantine(self):
+        self.remove()
+        with patch.object(app, "GROUP_MUTATION_PATH", ""):
+            self.rotation.restore_due(self.client, self.accounts, 160)
+        self.assertFalse(self.client.probes)
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "quarantined")
+        self.assertEqual(self.rotation.entries["1:10"]["restore_retry_at"], 460)
+
+    def test_atomic_client_request_carries_final_capacity_guard(self):
+        client = app.Client("https://example.test", "unused")
+        with patch.object(client, "post", return_value={}) as post:
+            client.change_group("7", 10, False, "gpt-6-sol", "openai")
+        self.assertEqual(post.call_args.args[0], "/api/v1/admin/accounts/7/group-memberships")
+        self.assertEqual(post.call_args.args[1], {"group_id": 10, "member": False,
+                                                  "model": "gpt-6-sol", "platform": "openai",
+                                                  "minimum_remaining": app.MIN_GROUP_MODEL_CAPACITY})
+        with patch.object(app, "GROUP_MUTATION_PATH", "/api/v1/admin/accounts/{account_id}"):
+            with self.assertRaises(app.APIError):
+                client.change_group("7", 10, False, "gpt-6-sol", "openai")
 
     def test_failed_restore_does_not_block_another_due_account(self):
         self.remove()
@@ -233,6 +257,22 @@ class OpsRegressionTests(unittest.TestCase):
             app.SameOriginRedirect().redirect_request(request, None, 302, "Found", {}, "https://other.example/api")
         redirected = app.SameOriginRedirect().redirect_request(request, None, 302, "Found", {}, "https://source.example/next")
         self.assertEqual(redirected.full_url, "https://source.example/next")
+
+    def test_account_probe_accepts_only_confirmed_sse_success(self):
+        class Response(io.BytesIO):
+            headers = {"Content-Type": "text/event-stream"}
+
+        client = app.Client("https://example.test", "unused")
+        success = b'data: {"type":"test_start"}\n\ndata: {"type":"test_complete","success":true}\n\n'
+        with patch.object(client, "_urlopen", return_value=Response(success)):
+            client.probe_account("2", "gpt-6-sol")
+        failure = b'data: {"type":"test_complete","success":false,"message":"limited"}\n\n'
+        with patch.object(client, "_urlopen", return_value=Response(failure)):
+            with self.assertRaises(app.APIError):
+                client.probe_account("2", "gpt-6-sol")
+        with patch.object(client, "_urlopen", return_value=Response(b'data: {"type":"test_start"}\n\n')):
+            with self.assertRaisesRegex(app.APIError, "缺少成功结束事件"):
+                client.probe_account("2", "gpt-6-sol")
 
     def test_reenable_does_not_process_errors_from_disabled_period(self):
         self.rotation.started_at = 100
@@ -346,6 +386,13 @@ class OpsRegressionTests(unittest.TestCase):
                 client.put("/api/v1/admin/accounts/1", {"group_ids": []})
         self.assertEqual(request.call_count, 1)
 
+    def test_http_client_does_not_retry_post(self):
+        client = app.Client("https://example.test", "")
+        with patch.object(app.urllib.request.OpenerDirector, "open", side_effect=urllib.error.URLError("timeout")) as request:
+            with self.assertRaises(app.APIError):
+                client.post("/api/v1/admin/accounts/1/group-memberships", {"group_id": 10, "member": False})
+        self.assertEqual(request.call_count, 1)
+
     def test_incremental_fetch_reads_every_page(self):
         client = app.Client("https://example.test", "")
         point = app.datetime.now(app.timezone.utc)
@@ -369,6 +416,36 @@ class OpsRegressionTests(unittest.TestCase):
             code, _ = handler.do_POST()
         self.assertEqual(code, 400)
         self.assertEqual(store.rotation.snapshot()["cooldowns"], before["cooldowns"])
+
+    def test_saved_strategy_runs_through_quarantine_and_restore(self):
+        store = app.Store()
+        payload = json.dumps({"cooldowns_hours": [1 / 60], "probe_enabled": False,
+                              "probe_model": "gpt-6-sol", "strategies": [{
+                                  "id": "safe", "name": "过载", "platforms": ["openai"],
+                                  "group_ids": [10], "status_codes": [503],
+                                  "keywords": ["overloaded"], "cooldowns_hours": [1 / 60],
+                              }]}).encode()
+        handler = object.__new__(app.Handler)
+        handler.path = "/api/rotation/settings"
+        handler.headers = {"Content-Length": str(len(payload))}
+        handler.rfile = io.BytesIO(payload)
+        handler.allowed_write = lambda: True
+        handler.send_json = lambda code, body: (code, body)
+        with patch.object(app, "store", store):
+            status, result = handler.do_POST()
+        self.assertEqual(status, 200)
+        self.assertEqual(result["rotation"]["strategies"][0]["group_ids"], [10])
+        current = time.time()
+        store.rotation.enabled = True
+        store.rotation.started_at = current - 5
+        store.rotation.seen_error_ids.add("seed")
+        event = dict(self.error, id=99, created_at=app.now(), source="upstream")
+        store.rotation.run(self.client, [event], self.accounts, current)
+        self.assertEqual(self.client.groups[1], {20, 30})
+        self.assertEqual(store.rotation.entries["1:10"]["status"], "quarantined")
+        store.rotation.restore_due(self.client, self.accounts, current + 61)
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+        self.assertEqual(store.rotation.entries["1:10"]["status"], "ready")
 
     def test_sync_keeps_previous_accounts_and_separately_reports_log_failure(self):
         store = app.Store()

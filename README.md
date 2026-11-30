@@ -71,6 +71,6 @@ POST /api/v1/admin/accounts/{account_id}/group-memberships
 
 `member=false` 表示仅移除目标分组，`member=true` 表示仅加入目标分组。接口必须在数据库事务中原子化增删**目标账号的目标分组**，保留其他分组；移出时还必须使用 Sub2API 自身的调度判断，按指定平台、分组和模型核验操作后至少有 `minimum_remaining` 个可用账号。容量不足或无法核验时返回非 2xx，不能修改分组。实现并验证后设置 `SUB2API_ATOMIC_GROUP_PATH=/api/v1/admin/accounts/{account_id}/group-memberships`。不要将该变量指向现有的整列表更新接口。
 
-旧策略没有平台和分组范围，升级后不会匹配新错误。到“轮换调度”编辑每条策略，填写平台和允许的分组 ID 后保存。每次移出前，监控也会检查同分组、同平台、同模型的备用账号，排除限流、过载、到期和临时停用账号，并对备用账号探活；服务端原子接口负责最终核验。`MIN_GROUP_MODEL_CAPACITY` 是移出后至少保留的备用账号数，默认 1。无法确认备用容量时拒绝移出。单个账号恢复失败会记录事件，五分钟后重试，不妨碍其他到期账号恢复。
+旧策略没有平台和分组范围，升级后不会匹配新错误。到“轮换调度”编辑每条策略，填写平台和允许的分组 ID 后保存。每次移出前，监控会只读检查同分组、同平台备用账号，排除已知的限流、过载、到期和临时停用状态；服务端原子接口必须按实际模型调度资格做最终容量核验。`MIN_GROUP_MODEL_CAPACITY` 是移出后至少保留的可用账号数，默认 1。无法确认备用容量时拒绝移出。单个账号恢复失败会记录事件，五分钟后重试，不妨碍其他到期账号恢复。
 
 监控读取 `/api/v1/admin/ops/upstream-errors`、`/api/v1/admin/ops/request-errors` 和 `/api/v1/admin/ops/requests`。如果生产实例没有 `ops/requests` 接口，页面会用请求错误作为日志回退数据。

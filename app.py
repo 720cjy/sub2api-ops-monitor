@@ -64,6 +64,13 @@ MAX_QUARANTINE_RATIO = 0.8
 MIN_GROUP_MODEL_CAPACITY = max(1, int(os.getenv("MIN_GROUP_MODEL_CAPACITY", "1")))
 GROUP_MUTATION_PATH = os.getenv("SUB2API_ATOMIC_GROUP_PATH", "").strip()
 
+
+def atomic_group_path_ready() -> bool:
+    return (GROUP_MUTATION_PATH.startswith("/api/v1/admin/accounts/{account_id}/")
+            and GROUP_MUTATION_PATH.count("{account_id}") == 1
+            and GROUP_MUTATION_PATH.count("{") == 1 and GROUP_MUTATION_PATH.count("}") == 1
+            and "?" not in GROUP_MUTATION_PATH and "#" not in GROUP_MUTATION_PATH)
+
 SENSITIVE_KEYS = {"api_key", "user_id", "user_email", "request_id", "trace_id"}
 ENDPOINTS = {
     "upstream": "/api/v1/admin/ops/upstream-errors",
@@ -204,7 +211,7 @@ class Client:
                 last_error = exc
                 detail = str(getattr(exc, "reason", exc)).lower()
                 transient = any(token in detail for token in ("ssl", "eof", "timeout", "timed out", "connection reset", "unexpected"))
-                if attempt == 0 and transient and request.get_method() != "PUT":
+                if attempt == 0 and transient and request.get_method() in {"GET", "HEAD"}:
                     time.sleep(0.25)
                     continue
                 raise
@@ -275,7 +282,7 @@ class Client:
     def change_group(self, account_id: str, group_id: int, member: bool,
                      model: str = "", platform: str = "") -> None:
         """Requires an upstream endpoint that changes one membership atomically."""
-        if not GROUP_MUTATION_PATH.startswith("/api/v1/admin/accounts/{account_id}/"):
+        if not atomic_group_path_ready():
             raise APIError("未配置原子分组接口，已拒绝覆盖整份分组列表")
         if not member and (not model or not platform):
             raise APIError("移出分组前必须指定模型和平台")
@@ -286,16 +293,56 @@ class Client:
     def probe_account(self, account_id: str, model: str) -> None:
         if not model:
             raise APIError("未选择探活模型")
-        result = self.post(f"/api/v1/admin/accounts/{account_id}/test", {"model_id": model})
-        # Sub2API versions differ in their response envelope. Treat explicit
-        # failure fields as a failed probe while accepting a normal 2xx body.
-        body = unwrap(result)
-        if isinstance(body, dict):
-            success = body.get("success")
-            status = str(body.get("status") or "").lower()
-            if success is False or status in {"error", "failed", "failure"} or body.get("error"):
-                detail = body.get("error") or body.get("message") or "探活返回失败"
-                raise APIError(redact_text(str(detail)))
+        path = f"/api/v1/admin/accounts/{account_id}/test"
+        request = urllib.request.Request(
+            f"{self.base_url}{path}", data=json.dumps({"model_id": model}).encode("utf-8"),
+            headers={"Accept": "text/event-stream, application/json", "Content-Type": "application/json",
+                     "User-Agent": "sub2api-ops-monitor/1.0", **({"x-api-key": self.api_key} if self.api_key else {})},
+            method="POST",
+        )
+        try:
+            with self._urlopen(request) as response:
+                content_type = response.headers.get("Content-Type", "")
+                raw = response.read(8 * 1024 * 1024 + 1)
+        except urllib.error.HTTPError as exc:
+            detail = redact_text(exc.read(500).decode("utf-8", "replace"))
+            raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise APIError(f"探活连接失败 {path}: {friendly_error(getattr(exc, 'reason', exc))}") from None
+        if len(raw) > 8 * 1024 * 1024:
+            raise APIError("探活响应过大，未确认结果")
+        try:
+            body = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise APIError("探活响应编码无效") from None
+        if "text/event-stream" in content_type.lower() or body.lstrip().startswith(("data:", "event:")):
+            event_type = ""
+            for line in body.splitlines():
+                if line.startswith("event:"):
+                    event_type = line[6:].strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                kind = str(event.get("type") or event_type).lower()
+                if kind == "error" or event.get("success") is False:
+                    raise APIError(redact_text(str(event.get("error") or event.get("message") or "探活失败")))
+                if kind == "test_complete":
+                    if event.get("success") is True:
+                        return
+                    raise APIError("探活未确认成功")
+            raise APIError("探活响应缺少成功结束事件")
+        try:
+            result = unwrap(json.loads(body))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise APIError("探活返回了无效 JSON") from None
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise APIError(redact_text(str(result.get("error") or result.get("message") or "探活未确认成功"))
+                           if isinstance(result, dict) else "探活未确认成功")
 
     def page(self, path: str, start: datetime, end: datetime, number: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
         raw = self.get(path, {"page": str(number), "start_time": utc_iso(start), "end_time": utc_iso(end)})
@@ -558,7 +605,7 @@ class RotationStore:
         with self.lock:
             active = [dict(value, key=key) for key, value in self.entries.items() if value.get("status") == "quarantined"]
             active.sort(key=lambda item: float(item.get("restore_at") or 0))
-            return {"enabled": self.enabled, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "atomic_group_updates_ready": bool(GROUP_MUTATION_PATH)}
+            return {"enabled": self.enabled, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "atomic_group_path_configured": atomic_group_path_ready()}
 
     def toggle(self) -> bool:
         with self.lock:
@@ -749,6 +796,9 @@ class RotationStore:
         if group_number not in groups:
             self.events.append(dict(decision, at=now(), action="ignored", reason="账号已不在目标分组"))
             return
+        if not atomic_group_path_ready():
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="缺少原子分组接口"))
+            return
 
         uncertain_members = {
             (str(item["account_id"]), int(item["group_id"])) for item in self.entries.values()
@@ -776,10 +826,6 @@ class RotationStore:
                     continue
                 if not candidate_available(member, model, current):
                     continue
-                try:
-                    client.probe_account(member_id, model)
-                except APIError:
-                    continue
                 remaining += 1
                 if remaining >= MIN_GROUP_MODEL_CAPACITY:
                     break
@@ -791,9 +837,6 @@ class RotationStore:
 
         expected = groups - {group_number}
         safe_message = redact_text(str(error.get("message") or ""))
-        if not GROUP_MUTATION_PATH:
-            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="缺少原子分组接口"))
-            return
         entry.update(status="quarantine_pending", restore_at=current + duration,
                      last_error=safe_message, cooldown_seconds=duration,
                      pending_groups=sorted(expected), decision=decision)
@@ -858,6 +901,11 @@ class RotationStore:
             account_id, group_id = str(entry.get("account_id")), str(entry.get("group_id"))
             account = accounts.get(account_id)
             if not account:
+                continue
+            if not atomic_group_path_ready():
+                entry["restore_retry_at"] = current + 300
+                self.events.append({"at": now(), "action": "verification_failed", "account_id": account_id,
+                                    "group_id": group_id, "reason": "未配置原子分组接口，无法自动恢复"})
                 continue
             if not self.probe_before_restore(client, account_id, current):
                 entry["restore_at"] = current + 600
@@ -939,6 +987,8 @@ class RotationStore:
             if not entry or entry.get("status") != "quarantined":
                 return False
             account_id, group_id = str(entry.get("account_id")), str(entry.get("group_id"))
+            if not atomic_group_path_ready():
+                raise APIError("未配置原子分组接口，无法提前入组")
             if not self.probe_before_restore(client, account_id, current):
                 self.save()
                 raise APIError("探活失败，账号继续静置")
