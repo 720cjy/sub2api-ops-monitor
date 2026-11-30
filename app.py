@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import gzip
+import hashlib
 import secrets
 import ssl
 import threading
@@ -171,6 +172,10 @@ class APIError(RuntimeError):
     pass
 
 
+class RejectedWrite(APIError):
+    """A 4xx response confirms the atomic mutation was rejected."""
+
+
 class AccountNotFound(APIError):
     pass
 
@@ -270,7 +275,8 @@ class Client:
                 body = response.read(8 * 1024 * 1024)
         except urllib.error.HTTPError as exc:
             detail = redact_text(exc.read(500).decode("utf-8", "replace"))
-            raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
+            error = f"HTTP {exc.code} {path}: {detail}"
+            raise (RejectedWrite(error) if 400 <= exc.code < 500 else APIError(error)) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise APIError(f"请求失败 {path}: {reason}") from None
@@ -451,6 +457,19 @@ def normalize_error(item: dict[str, Any], source: str) -> dict[str, Any]:
     created = pick(item, "created_at", "occurred_at", "timestamp", "time")
     message = str(pick(item, "message", "error", "detail", "response_body") or "")
     return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
+
+
+def error_dedup_id(error: dict[str, Any]) -> str:
+    request_id = str(error.get("request_id") or "")
+    if request_id:
+        return f"request:{request_id}"
+    error_id = str(error.get("id") or "")
+    if error_id:
+        return f"{error.get('source', 'error')}:{error_id}"
+    fields = ("source", "created_at", "account_id", "group_id", "model", "status_code", "message")
+    fingerprint = hashlib.sha256(json.dumps([error.get(key) for key in fields], ensure_ascii=False,
+                                           default=str).encode("utf-8")).hexdigest()
+    return f"fingerprint:{fingerprint}"
 
 
 def candidate_available(account: dict[str, Any], model: str, current: float) -> bool:
@@ -745,6 +764,7 @@ class RotationStore:
                     try:
                         self.handle_error(client, error, accounts, current, abnormal_accounts)
                     except APIError:
+                        self.seen_error_ids.discard(error_dedup_id(error))
                         deferred.add(account_id)
             finally:
                 self.save()
@@ -769,9 +789,8 @@ class RotationStore:
         strategy = self.match_strategy(error)
         if not strategy:
             return
-        request_id = str(error.get("request_id") or "")
         error_id = str(error.get("id") or "")
-        dedup_id = f"request:{request_id}" if request_id else f"{error.get('source', 'error')}:{error_id}"
+        dedup_id = error_dedup_id(error)
         account_id = str(error.get("account_id") or "")
         group_id = str(error.get("group_id") or "")
         if not account_id or not group_id or dedup_id in self.seen_error_ids:
@@ -874,6 +893,14 @@ class RotationStore:
         try:
             accounts[account_id] = write_group_verified(client, account_id, group_number, False, model,
                                                         str(error.get("platform") or ""))
+        except RejectedWrite as exc:
+            entry.pop("pending_groups", None)
+            entry.pop("decision", None)
+            entry["errors"].pop()
+            entry["status"] = "ready"
+            self.events.append(dict(decision, at=now(), action="verification_failed", reason=f"分组写入被拒绝：{friendly_error(exc)}"))
+            self.save()
+            raise
         except APIError as exc:
             self.events.append(dict(decision, at=now(), action="verification_failed", reason=friendly_error(exc)))
             raise
@@ -1043,6 +1070,8 @@ def write_group_verified(client: Client, account_id: str, group_id: int, member:
     write_error = None
     try:
         client.change_group(account_id, group_id, member, model, platform)
+    except RejectedWrite:
+        raise
     except APIError as exc:
         write_error = friendly_error(exc)
     try:
@@ -1447,6 +1476,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()

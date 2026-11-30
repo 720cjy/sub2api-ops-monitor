@@ -384,6 +384,45 @@ class OpsRegressionTests(unittest.TestCase):
         self.rotation.run(self.client, [dict(self.error, created_at="invalid")], self.accounts, 200)
         self.assertFalse(self.client.writes)
 
+    def test_transient_account_read_failure_retries_same_error(self):
+        self.rotation.enabled = True
+        self.rotation.started_at = 0
+        self.rotation.seen_error_ids.add("seed")
+        event = dict(self.error, source="upstream", created_at=app.now())
+        self.client.unreadable_account_ids.add(1)
+        self.rotation.run(self.client, [event], self.accounts, time.time())
+        self.assertNotIn(app.error_dedup_id(event), self.rotation.seen_error_ids)
+        self.client.unreadable_account_ids.clear()
+        self.rotation.run(self.client, [event], self.accounts, time.time())
+        self.assertEqual(self.client.groups[1], {20, 30})
+
+    def test_rejected_write_does_not_claim_admin_removal(self):
+        def admin_removes_and_server_rejects():
+            self.client.groups[1].discard(10)
+            raise app.RejectedWrite("HTTP 409 分组已被管理员调整")
+
+        self.client.before_change_group = admin_removes_and_server_rejects
+        with self.assertRaises(app.RejectedWrite):
+            self.remove()
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
+        self.assertNotIn("pending_groups", self.rotation.entries["1:10"])
+        self.rotation.reconcile_quarantine(self.client, self.accounts)
+        self.rotation.restore_due(self.client, self.accounts, 161)
+        self.assertEqual(self.client.groups[1], {20, 30})
+        self.assertFalse(self.client.writes)
+
+    def test_http_4xx_write_is_definite_rejection(self):
+        client = app.Client("https://example.test", "unused")
+        rejected = urllib.error.HTTPError("https://example.test/path", 409, "Conflict", {}, io.BytesIO(b"conflict"))
+        with patch.object(client, "_urlopen", side_effect=rejected):
+            with self.assertRaises(app.RejectedWrite):
+                client.post("/path", {})
+
+    def test_idless_errors_have_distinct_dedup_keys(self):
+        first = dict(self.error, id="", request_id="", source="upstream", created_at=app.now())
+        second = dict(first, model="gpt-5.6-terra")
+        self.assertNotEqual(app.error_dedup_id(first), app.error_dedup_id(second))
+
     def test_normal_write_preserves_fresh_unrelated_groups_and_logs_decision(self):
         self.remove()
         self.assertEqual(self.client.writes, [(1, {20, 30})])
