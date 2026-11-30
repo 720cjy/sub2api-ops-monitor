@@ -317,6 +317,7 @@ class Client:
             raise APIError("探活响应编码无效") from None
         if "text/event-stream" in content_type.lower() or body.lstrip().startswith(("data:", "event:")):
             event_type = ""
+            saw_content = False
             for line in body.splitlines():
                 if line.startswith("event:"):
                     event_type = line[6:].strip()
@@ -331,8 +332,14 @@ class Client:
                 kind = str(event.get("type") or event_type).lower()
                 if kind == "error" or event.get("success") is False:
                     raise APIError(redact_text(str(event.get("error") or event.get("message") or "探活失败")))
+                if kind == "content":
+                    content = str(event.get("text") or event.get("content") or "").strip()
+                    if content and content != "(empty response)":
+                        saw_content = True
                 if kind == "test_complete":
                     if event.get("success") is True:
+                        if not saw_content:
+                            raise APIError("探活没有返回有效内容")
                         return
                     raise APIError("探活未确认成功")
             raise APIError("探活响应缺少成功结束事件")

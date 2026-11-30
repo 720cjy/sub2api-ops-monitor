@@ -350,9 +350,13 @@ class OpsRegressionTests(unittest.TestCase):
             headers = {"Content-Type": "text/event-stream"}
 
         client = app.Client("https://example.test", "unused")
-        success = b'data: {"type":"test_start"}\n\ndata: {"type":"test_complete","success":true}\n\n'
+        success = b'data: {"type":"test_start"}\n\ndata: {"type":"content","text":"ok"}\n\ndata: {"type":"test_complete","success":true}\n\n'
         with patch.object(client, "_urlopen", return_value=Response(success)):
             client.probe_account("2", "gpt-6-sol")
+        empty_success = b'data: {"type":"test_start"}\n\ndata: {"type":"test_complete","success":true}\n\n'
+        with patch.object(client, "_urlopen", return_value=Response(empty_success)):
+            with self.assertRaisesRegex(app.APIError, "没有返回有效内容"):
+                client.probe_account("2", "gpt-6-sol")
         failure = b'data: {"type":"test_complete","success":false,"message":"limited"}\n\n'
         with patch.object(client, "_urlopen", return_value=Response(failure)):
             with self.assertRaises(app.APIError):
