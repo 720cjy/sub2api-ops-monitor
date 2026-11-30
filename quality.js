@@ -38,8 +38,9 @@
   panel.id = 'quality-panel';
   panel.className = 'panel hidden';
   panel.innerHTML = `
-    <div class="head"><div><h2>账号质量</h2><p>按同条件账号比较：轻度退化先观察，严重退化立即标记疑似。当前只观察，不自动修改生产分组。</p></div></div>
+    <div class="head"><div><h2>账号质量</h2><p>同时检查同条件账号对比和固定 TPS 底线；所有账号一起变慢也会提示。当前只观察，不自动修改生产分组。</p></div></div>
     <div id="quality-message" class="quality-intro">打开后读取质量数据。</div>
+    <div id="quality-floor" class="quality-intro"></div>
     <div id="quality-summary" class="quality-summary"></div>
     <div id="quality-note"></div>
     <div class="quality-filters">
@@ -67,7 +68,9 @@
       const stateClass = row.state === '疑似低质量' ? 'low' : row.state === '待观察' ? 'watch' : row.state === '正常' ? 'good' : '';
       const ttft = `${number(m.ttft_p95_ms)} ms`;
       const speed = m.speed_median_tps == null ? '不可计算' : `${number(m.speed_median_tps, 1)} tok/s`;
-      const reason = row.reasons.length ? row.reasons.join('；') : row.state === '数据不足' ? '有效样本或可比账号不足' : '未持续触发退化条件';
+      const reason = row.reasons.length ? row.reasons.join('；') : row.state === '数据不足' ?
+        '有效样本或可比账号不足' : row.absolute_tps_checked && row.speed_ratio == null && row.ttft_ratio == null ?
+        '固定 TPS 底线达标；同组对比样本不足' : '未持续触发退化条件';
       return `<tr>
         <td>${escapeHtml(row.account_name)}<small>ID ${escapeHtml(row.account_id)}</small></td>
         <td>${escapeHtml(row.model)}<small>${row.model === '—' ? '无请求' : row.stream === true ? '流式' : row.stream === false ? '非流式' : '流式类型未知'} · ${escapeHtml(row.service_tier)}</small></td>
@@ -92,6 +95,8 @@
       const states = latest.states;
       panel.querySelector('#quality-message').textContent =
         `用量数据：${latest.source?.state === 'ok' ? '已同步' : '异常或不可用'} · 判定模式：${latest.mode} · 统计窗口：最近 72 小时，样本不足时显示最近 7 天`;
+      panel.querySelector('#quality-floor').textContent =
+        `固定 TPS 底线（每档至少 ${latest.minimum_absolute_samples} 条）：${latest.absolute_tps_floors.map(item => `${item.output_tokens} token ≥ ${item.minimum_tps} tok/s`).join(' · ')}`;
       panel.querySelector('#quality-summary').innerHTML = `
         <span>质量记录 ${coverage.request_logs}</span>
         <span>输出 token 字段 ${coverage.output_tokens}</span>

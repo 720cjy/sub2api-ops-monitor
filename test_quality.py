@@ -40,7 +40,7 @@ class QualityTests(unittest.TestCase):
                     logs.append(self.log(account, now - offset - number, speed=speed))
         for number in range(100):
             logs.append(self.log("other-model", now - 1000 - number,
-                                 model="other-model", speed=5))
+                                 model="other-model", speed=30))
         result = quality.evaluate(logs, now_ts=now)
         slow = next(row for row in result["rows"] if row["account_id"] == "slow")
         self.assertEqual(slow["state"], "疑似低质量")
@@ -81,7 +81,30 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(slow["state"], "疑似低质量")
         result = quality.evaluate([row for row in logs if row["account_id"] != "b"], now_ts=now)
         slow = next(row for row in result["rows"] if row["account_id"] == "slow")
-        self.assertEqual(slow["state"], "数据不足")
+        self.assertIsNone(slow["speed_ratio"])
+        self.assertEqual(slow["state"], "正常")
+
+    def test_fixed_floor_flags_all_accounts_when_everyone_is_slow(self):
+        now = 1000000
+        logs = [dict(self.log(account, now - 1000 - number, speed=.9), output_tokens=13,
+                     duration_ms=13000 / .9, first_token_ms=None)
+                for account in ("a", "b", "c")
+                for number in range(quality.MIN_ABSOLUTE_SAMPLES)]
+        result = quality.evaluate(logs, now_ts=now)
+        self.assertEqual(result["states"]["疑似低质量"], 3)
+        self.assertTrue(all(row["absolute_tps_checked"] for row in result["rows"]))
+        self.assertTrue(all(row["speed_ratio"] is None for row in result["rows"]))
+        self.assertTrue(all("固定底线" in row["reasons"][0] for row in result["rows"]))
+
+    def test_fixed_floor_uses_output_length_buckets_and_minimum_samples(self):
+        now = 1000000
+        short = [dict(self.log("short", now - 1000 - number, speed=1.5), output_tokens=13,
+                      duration_ms=13000 / 1.5, first_token_ms=None)
+                 for number in range(quality.MIN_ABSOLUTE_SAMPLES)]
+        result = quality.evaluate(short, now_ts=now)
+        self.assertEqual(result["rows"][0]["state"], "待观察")
+        result = quality.evaluate(short[:-1], now_ts=now)
+        self.assertEqual(result["rows"][0]["state"], "数据不足")
 
     def test_two_windows_moderate_degradation_becomes_suspected(self):
         now = 1000000
@@ -118,7 +141,8 @@ class QualityTests(unittest.TestCase):
         result = quality.evaluate(logs, now_ts=now)
         unknown = next(row for row in result["rows"] if row["account_id"] == "unknown" and row["stream"] is None)
         self.assertIsNone(unknown["stream"])
-        self.assertEqual(unknown["state"], "数据不足")
+        self.assertIsNone(unknown["speed_ratio"])
+        self.assertEqual(unknown["state"], "正常")
 
     def test_incomplete_history_suppresses_quality_verdict(self):
         now = 1000000

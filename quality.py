@@ -22,6 +22,10 @@ WATCH_SPEED_RATIO = .8
 SUSPECT_SPEED_RATIO = .6
 WATCH_TTFT_RATIO = 1.25
 SUSPECT_TTFT_RATIO = 1.5
+MIN_ABSOLUTE_SAMPLES = 10
+# Fixed pilot floors, independent of the currently available account pool.
+# Bucket by output length because total-duration TPS is much lower for short replies.
+TPS_FLOORS = ((10, 32, 2.0), (32, 128, 8.0), (128, 512, 18.0), (512, None, 28.0))
 
 
 def positive_number(value: Any) -> float | None:
@@ -152,6 +156,29 @@ def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, A
     return result
 
 
+def absolute_tps_evidence(logs: list[dict[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {"checked": False, "degraded": False, "severe": False, "reasons": []}
+    for lower, upper, floor in TPS_FLOORS:
+        values = []
+        for log in logs:
+            tokens = positive_number(log.get("output_tokens"))
+            tps = measured_tps(log)
+            if tokens is not None and tps is not None and lower <= tokens and (upper is None or tokens < upper):
+                values.append(tps)
+        if len(values) < MIN_ABSOLUTE_SAMPLES:
+            continue
+        result["checked"] = True
+        median = statistics.median(values)
+        label = f"{lower}–{upper - 1}" if upper is not None else f"{lower}+"
+        if median < floor * SUSPECT_SPEED_RATIO:
+            result["degraded"] = result["severe"] = True
+            result["reasons"].append(f"{label} token 请求的 TPS 中位数 {median:.1f}，低于固定底线 {floor:g} 的 60%")
+        elif median < floor:
+            result["degraded"] = True
+            result["reasons"].append(f"{label} token 请求的 TPS 中位数 {median:.1f}，低于固定底线 {floor:g}")
+    return result
+
+
 def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = None,
              now_ts: float | None = None, assessment_ready: bool = True) -> dict[str, Any]:
     """Produce explainable 72-hour and 7-day quality observations."""
@@ -172,7 +199,14 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         window = "72h" if display is current_row else "7d"
         current_evidence = evidence(key, current_row, recent)
         prior_evidence = evidence(key, previous.get(key, summarize([])), previous)
-        comparable = current_evidence["speed_ratio"] is not None or current_evidence["ttft_ratio"] is not None
+        absolute_current = absolute_tps_evidence(current_groups.get(key, []))
+        absolute_prior = absolute_tps_evidence(previous_groups.get(key, []))
+        for combined, absolute in ((current_evidence, absolute_current), (prior_evidence, absolute_prior)):
+            combined["degraded"] |= absolute["degraded"]
+            combined["severe"] |= absolute["severe"]
+            combined["reasons"].extend(absolute["reasons"])
+        comparable = (current_evidence["speed_ratio"] is not None or
+                      current_evidence["ttft_ratio"] is not None or absolute_current["checked"])
         persistent = current_evidence["degraded"] and prior_evidence["degraded"]
         state = "数据不足" if not assessment_ready or not comparable else "疑似低质量" if current_evidence["severe"] or persistent else "待观察" if current_evidence["degraded"] else "正常"
         reasons = list(current_evidence["reasons"])
@@ -182,12 +216,13 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
             "account_id": key[0], "account_name": accounts.get(key[0], key[0]),
             "model": key[1], "stream": key[2], "service_tier": key[3],
             "reasoning_effort": key[4], "window": window, "metrics": display,
-            "state": state, "reasons": reasons if assessment_ready else ["请求日志尚未完整同步，暂不判定"],
+            "state": state, "reasons": reasons if assessment_ready else ["用量尚未完整同步，暂不判定"],
             "speed_ratio": current_evidence["speed_ratio"],
             "ttft_ratio": current_evidence["ttft_ratio"],
             "peer_speed_median_tps": current_evidence.get("peer_speed_median_tps"),
             "peer_ttft_p95_ms": current_evidence.get("peer_ttft_p95_ms"),
             "previous_window_degraded": prior_evidence["degraded"],
+            "absolute_tps_checked": absolute_current["checked"],
         })
     represented = {row["account_id"] for row in rows}
     for account_id, name in accounts.items():
@@ -200,6 +235,7 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
             "reasons": ["最近 7 天没有可评估请求"], "speed_ratio": None,
             "ttft_ratio": None, "peer_speed_median_tps": None,
             "peer_ttft_p95_ms": None, "previous_window_degraded": False,
+            "absolute_tps_checked": False,
         })
     order = {"疑似低质量": 0, "待观察": 1, "正常": 2, "数据不足": 3}
     rows.sort(key=lambda row: (order[row["state"]], -row["metrics"]["requests"], row["account_id"], row["model"]))
@@ -217,6 +253,11 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         "assessment_ready": assessment_ready,
         "minimum_samples": MIN_SAMPLES,
         "minimum_peers": MIN_PEERS,
+        "minimum_absolute_samples": MIN_ABSOLUTE_SAMPLES,
+        "absolute_tps_floors": [
+            {"output_tokens": f"{lower}–{upper - 1}" if upper is not None else f"{lower}+",
+             "minimum_tps": floor}
+            for lower, upper, floor in TPS_FLOORS],
         "coverage": {"request_logs": coverage["requests"],
                      "output_tokens": coverage["output_token_samples"],
                      "measured_speed": coverage["speed_samples"]},
