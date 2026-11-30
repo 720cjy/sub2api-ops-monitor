@@ -22,6 +22,9 @@ class FakeClient:
         self.failed_source = ""
         self.history_starts = []
         self.since_calls = []
+        self.unreadable_account_ids = set()
+        self.before_change_group = None
+        self.detail_overrides = {}
 
     def get(self, path, query=None):
         if path.endswith("/accounts"):
@@ -33,7 +36,10 @@ class FakeClient:
         if self.unreadable:
             raise app.APIError("回读超时")
         account_id = int(path.rsplit("/", 1)[1])
-        account = {"id": account_id, "platform": "openai", "type": "oauth"}
+        if account_id in self.unreadable_account_ids:
+            raise app.APIError("账号详情读取失败")
+        account = {"id": account_id, "platform": "openai", "type": "oauth", "status": "active", "schedulable": True}
+        account.update(self.detail_overrides.get(account_id, {}))
         if self.groups[account_id]:
             account["groups"] = [{"id": g} for g in self.groups[account_id]]
         return {"data": account}
@@ -48,6 +54,20 @@ class FakeClient:
             self.unreadable = True
         if self.mode.startswith("timeout"):
             raise app.APIError("写入超时")
+
+    def change_group(self, account_id, group_id, member, model="", platform=""):
+        if self.before_change_group:
+            self.before_change_group()
+        account_id = int(account_id)
+        requested = set(self.groups[account_id])
+        if member:
+            requested.add(group_id)
+        else:
+            requested.discard(group_id)
+        self.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": sorted(requested)})
+
+    def probe_account(self, account_id, model):
+        return None
 
     def head(self, path):
         if self.failed_source == "logs_missing" and path == app.ENDPOINTS["logs"]:
@@ -81,15 +101,18 @@ class OpsRegressionTests(unittest.TestCase):
         override = patch.object(app, "AUTO_ROTATION_STATE_FILE", Path(directory.name) / "state.json")
         override.start()
         self.addCleanup(override.stop)
+        mutation_path = patch.object(app, "GROUP_MUTATION_PATH", "/api/v1/admin/accounts/{account_id}/group-memberships")
+        mutation_path.start()
+        self.addCleanup(mutation_path.stop)
         self.client = FakeClient()
         self.rotation = app.RotationStore()
         self.rotation.enabled = False
         self.rotation.probe_enabled = False
         self.rotation.set_strategies([
-            {"id": "one", "name": "过载", "status_codes": [503], "keywords": ["overloaded"], "cooldowns": [60, 120]},
+            {"id": "one", "name": "过载", "platforms": ["openai"], "group_ids": [10], "status_codes": [503], "keywords": ["overloaded"], "cooldowns": [60, 120]},
         ])
-        self.accounts = {"1": {"id": 1, "group_ids": [10, 20]}, "2": {"id": 2, "group_ids": [10]}}
-        self.error = {"id": 1, "account_id": 1, "group_id": 10, "status_code": 503, "message": "overloaded"}
+        self.accounts = {"1": {"id": 1, "group_ids": [10, 20], "platform": "openai", "status": "active", "schedulable": True}, "2": {"id": 2, "group_ids": [10], "platform": "openai", "status": "active", "schedulable": True}}
+        self.error = {"id": 1, "account_id": 1, "group_id": 10, "status_code": 503, "message": "overloaded", "platform": "openai", "model": "gpt-6-sol"}
 
     def remove(self):
         self.rotation.handle_error(self.client, self.error, self.accounts, 100)
@@ -172,6 +195,45 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertFalse(self.client.writes)
         self.assertFalse(self.rotation.entries)
 
+    def test_strategy_restricts_platform_and_group(self):
+        self.assertIsNone(self.rotation.match_strategy(dict(self.error, platform="anthropic")))
+        self.assertIsNone(self.rotation.match_strategy(dict(self.error, group_id=20)))
+
+    def test_rate_limited_backup_does_not_allow_last_usable_account_removal(self):
+        self.client.detail_overrides[2] = {"rate_limit_reset_at": "2099-01-01T00:00:00+00:00"}
+        self.remove()
+        self.assertFalse(self.client.writes)
+        self.assertEqual(self.rotation.events[-1]["guard"], "目标分组可用容量不足")
+
+    def test_atomic_membership_contract_preserves_concurrent_admin_group(self):
+        self.client.before_change_group = lambda: self.client.groups[1].add(40)
+        self.remove()
+        self.assertEqual(self.client.groups[1], {20, 30, 40})
+
+    def test_missing_atomic_endpoint_blocks_mutation(self):
+        with patch.object(app, "GROUP_MUTATION_PATH", ""):
+            self.remove()
+        self.assertFalse(self.client.writes)
+        self.assertEqual(self.rotation.events[-1]["guard"], "缺少原子分组接口")
+
+    def test_failed_restore_does_not_block_another_due_account(self):
+        self.remove()
+        self.rotation.entries["2:10"] = {"account_id": 2, "group_id": 10, "status": "quarantined",
+                                         "restore_at": 150, "errors": [], "cooldown_seconds": 60}
+        self.client.groups[2].discard(10)
+        self.client.unreadable_account_ids.add(1)
+        self.rotation.restore_due(self.client, self.accounts, 160)
+        self.assertEqual(self.rotation.entries["1:10"]["status"], "quarantined")
+        self.assertEqual(self.rotation.entries["2:10"]["status"], "ready")
+
+    def test_admin_key_redacted_and_cross_origin_redirect_rejected(self):
+        self.assertNotIn("adm_sc_example123", app.redact_text("adm_sc_example123"))
+        request = app.urllib.request.Request("https://source.example/api", headers={"x-api-key": "adm_sc_example123"})
+        with self.assertRaises(app.urllib.error.HTTPError):
+            app.SameOriginRedirect().redirect_request(request, None, 302, "Found", {}, "https://other.example/api")
+        redirected = app.SameOriginRedirect().redirect_request(request, None, 302, "Found", {}, "https://source.example/next")
+        self.assertEqual(redirected.full_url, "https://source.example/next")
+
     def test_reenable_does_not_process_errors_from_disabled_period(self):
         self.rotation.started_at = 100
         self.rotation.seen_error_ids.add("seed")
@@ -247,8 +309,7 @@ class OpsRegressionTests(unittest.TestCase):
     def test_failed_restore_does_not_mark_recovered(self):
         self.remove()
         self.client.mode = "mismatch"
-        with self.assertRaises(app.APIError):
-            self.rotation.restore_due(self.client, self.accounts, 160)
+        self.rotation.restore_due(self.client, self.accounts, 160)
         self.assertEqual(self.rotation.entries["1:10"]["status"], "quarantined")
         self.assertEqual(self.rotation.events[-1]["action"], "verification_failed")
 
@@ -280,7 +341,7 @@ class OpsRegressionTests(unittest.TestCase):
 
     def test_http_client_does_not_retry_put_before_readback(self):
         client = app.Client("https://example.test", "")
-        with patch.object(app.urllib.request, "urlopen", side_effect=urllib.error.URLError("timeout")) as request:
+        with patch.object(app.urllib.request.OpenerDirector, "open", side_effect=urllib.error.URLError("timeout")) as request:
             with self.assertRaises(app.APIError):
                 client.put("/api/v1/admin/accounts/1", {"group_ids": []})
         self.assertEqual(request.call_count, 1)

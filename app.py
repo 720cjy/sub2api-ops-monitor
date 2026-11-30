@@ -61,6 +61,8 @@ ROTATION_ERROR_PATTERNS = (
 )
 DEFAULT_STRATEGY_ID = "default-upstream"
 MAX_QUARANTINE_RATIO = 0.8
+MIN_GROUP_MODEL_CAPACITY = max(1, int(os.getenv("MIN_GROUP_MODEL_CAPACITY", "1")))
+GROUP_MUTATION_PATH = os.getenv("SUB2API_ATOMIC_GROUP_PATH", "").strip()
 
 SENSITIVE_KEYS = {"api_key", "user_id", "user_email", "request_id", "trace_id"}
 ENDPOINTS = {
@@ -82,6 +84,7 @@ def redact_text(value: str) -> str:
     text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", value)
     text = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "sk-[REDACTED]", text)
     text = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "AKIA[REDACTED]", text)
+    text = re.sub(r"\badm_sc_[A-Za-z0-9_-]+\b", "adm_sc_[REDACTED]", text)
     text = re.sub(r"(?i)(api[_ -]?key|access[_ -]?token|token|secret|password)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", text)
     return text
 
@@ -165,6 +168,17 @@ class AccountNotFound(APIError):
     pass
 
 
+class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward a management key to a different origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        original = urllib.parse.urlsplit(req.full_url)
+        if (target.scheme, target.netloc) != (original.scheme, original.netloc):
+            raise urllib.error.HTTPError(req.full_url, code, "跨来源跳转已拒绝", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Client:
     def __init__(self, base_url: str, api_key: str) -> None:
         if not base_url:
@@ -178,10 +192,12 @@ class Client:
         return {"Accept": "application/json", "User-Agent": "sub2api-ops-monitor/1.0", **({"x-api-key": self.api_key} if self.api_key else {})}
 
     def _urlopen(self, request: urllib.request.Request):
+        # urllib otherwise copies x-api-key when following a redirect.
+        opener = urllib.request.build_opener(SameOriginRedirect, urllib.request.HTTPSHandler(context=SSL_CONTEXT))
         last_error = None
         for attempt in range(2):
             try:
-                return urllib.request.urlopen(request, timeout=TIMEOUT, context=SSL_CONTEXT)
+                return opener.open(request, timeout=TIMEOUT)
             except urllib.error.HTTPError:
                 raise
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -255,6 +271,17 @@ class Client:
             return json.loads(body.decode("utf-8")) if body else None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise APIError(f"{path} 返回了无效 JSON: {exc}") from None
+
+    def change_group(self, account_id: str, group_id: int, member: bool,
+                     model: str = "", platform: str = "") -> None:
+        """Requires an upstream endpoint that changes one membership atomically."""
+        if not GROUP_MUTATION_PATH.startswith("/api/v1/admin/accounts/{account_id}/"):
+            raise APIError("未配置原子分组接口，已拒绝覆盖整份分组列表")
+        if not member and (not model or not platform):
+            raise APIError("移出分组前必须指定模型和平台")
+        path = GROUP_MUTATION_PATH.format(account_id=account_id)
+        self.post(path, {"group_id": group_id, "member": member, "model": model,
+                         "platform": platform, "minimum_remaining": MIN_GROUP_MODEL_CAPACITY if not member else 0})
 
     def probe_account(self, account_id: str, model: str) -> None:
         if not model:
@@ -372,6 +399,28 @@ def normalize_error(item: dict[str, Any], source: str) -> dict[str, Any]:
     return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
 
 
+def candidate_available(account: dict[str, Any], model: str, current: float) -> bool:
+    """Conservative subset of Sub2API's account scheduling checks."""
+    if account.get("schedulable") is not True or str(account.get("status") or "").lower() != "active":
+        return False
+    for field in ("rate_limit_reset_at", "overload_until", "temp_unschedulable_until"):
+        value = account.get(field)
+        if value:
+            parsed = parse_time(value)
+            if parsed is None or parsed > current:
+                return False
+    if account.get("auto_pause_on_expired") is True:
+        expiry = parse_time(account.get("expires_at"))
+        if expiry is None or expiry <= current:
+            return False
+    blocked = account.get("model_rate_limits") or {}
+    if isinstance(blocked, dict) and model in blocked:
+        until = parse_time(blocked[model])
+        if until is None or until > current:
+            return False
+    return True
+
+
 def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
     raw_code = pick(item, "status_code", "code", "http_status")
     try:
@@ -471,7 +520,7 @@ class RotationStore:
         self.events: list[dict[str, Any]] = []
         self.probe_enabled = PROBE_ENABLED
         self.probe_model = PROBE_MODEL if PROBE_MODEL in PROBE_MODELS else PROBE_MODELS[0]
-        self.strategies = [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS), "cooldowns": list(COOLDOWN_SECONDS)}]
+        self.strategies = [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "platforms": ["openai"], "group_ids": [], "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS), "cooldowns": list(COOLDOWN_SECONDS)}]
         self.load()
 
     def load(self) -> None:
@@ -509,7 +558,7 @@ class RotationStore:
         with self.lock:
             active = [dict(value, key=key) for key, value in self.entries.items() if value.get("status") == "quarantined"]
             active.sort(key=lambda item: float(item.get("restore_at") or 0))
-            return {"enabled": self.enabled, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies}
+            return {"enabled": self.enabled, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "atomic_group_updates_ready": bool(GROUP_MUTATION_PATH)}
 
     def toggle(self) -> bool:
         with self.lock:
@@ -562,11 +611,17 @@ class RotationStore:
 
     def match_strategy(self, error: dict[str, Any]) -> dict[str, Any] | None:
         message = str(error.get("message") or "").lower()
+        platform = str(error.get("platform") or "").lower()
+        group_id = str(error.get("group_id") or "")
         try:
             status_code = int(error.get("status_code"))
         except (TypeError, ValueError):
             status_code = None
         for strategy in self.strategies:
+            platforms = {str(value).lower() for value in strategy.get("platforms", [])}
+            group_ids = {str(value) for value in strategy.get("group_ids", [])}
+            if not platforms or platform not in platforms or not group_ids or group_id not in group_ids:
+                continue
             codes = {int(code) for code in strategy.get("status_codes", []) if str(code).strip().isdigit()}
             keywords = [str(word).strip().lower() for word in strategy.get("keywords", []) if str(word).strip()]
             if status_code is not None and status_code in codes and any(word in message for word in keywords):
@@ -687,6 +742,9 @@ class RotationStore:
             self.events.append(dict(decision, at=now(), action="verification_failed", reason=f"写入前核对：{friendly_error(exc)}"))
             raise
         accounts[account_id] = account
+        if str(account.get("platform") or "").lower() != str(error.get("platform") or "").lower():
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="平台不一致"))
+            return
         groups = set(group_ids_for(account))
         if group_number not in groups:
             self.events.append(dict(decision, at=now(), action="ignored", reason="账号已不在目标分组"))
@@ -701,28 +759,49 @@ class RotationStore:
         production_total = len(production | quarantined)
         all_abnormal = bool(production) and production <= (abnormal_accounts or set())
         cap_reached = account_id not in quarantined and len(quarantined) >= int(production_total * MAX_QUARANTINE_RATIO)
-        remaining = any(
-            member_id != account_id and group_number in group_ids_for(member)
-            and (member_id, group_number) not in uncertain_members
-            and member.get("schedulable") is not False
-            and str(member.get("status") or "active").lower() == "active"
-            for member_id, member in accounts.items()
-        )
-        if all_abnormal or cap_reached or not remaining:
-            guard = "全账号异常" if all_abnormal else "目标分组无其他可用账号" if not remaining else "80% 静置上限"
+        model = str(error.get("model") or "")
+        remaining = 0
+        if model:
+            for member_id, member in accounts.items():
+                if member_id == account_id or group_number not in group_ids_for(member) or (member_id, group_number) in uncertain_members:
+                    continue
+                if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
+                    continue
+                try:
+                    member = read_account(client, member_id)
+                except APIError:
+                    continue
+                accounts[member_id] = member
+                if group_number not in group_ids_for(member):
+                    continue
+                if not candidate_available(member, model, current):
+                    continue
+                try:
+                    client.probe_account(member_id, model)
+                except APIError:
+                    continue
+                remaining += 1
+                if remaining >= MIN_GROUP_MODEL_CAPACITY:
+                    break
+        if all_abnormal or cap_reached or remaining < MIN_GROUP_MODEL_CAPACITY:
+            guard = "全账号异常" if all_abnormal else "80% 静置上限" if cap_reached else "目标分组可用容量不足"
             self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
                                     reason=f"{guard}，已静置 {len(quarantined)}/{production_total} 个账号"))
             return
 
         expected = groups - {group_number}
         safe_message = redact_text(str(error.get("message") or ""))
+        if not GROUP_MUTATION_PATH:
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="缺少原子分组接口"))
+            return
         entry.update(status="quarantine_pending", restore_at=current + duration,
                      last_error=safe_message, cooldown_seconds=duration,
                      pending_groups=sorted(expected), decision=decision)
         entry["errors"].append({"at": current, "error_id": error_id})
         self.save()
         try:
-            accounts[account_id] = write_groups_verified(client, account_id, expected)
+            accounts[account_id] = write_group_verified(client, account_id, group_number, False, model,
+                                                        str(error.get("platform") or ""))
         except APIError as exc:
             self.events.append(dict(decision, at=now(), action="verification_failed", reason=friendly_error(exc)))
             raise
@@ -742,7 +821,12 @@ class RotationStore:
             if entry.get("status") != "quarantine_pending":
                 continue
             account_id = str(entry["account_id"])
-            account = read_account(client, account_id)
+            try:
+                account = read_account(client, account_id)
+            except APIError as exc:
+                self.events.append({"at": now(), "action": "verification_failed", "account_id": account_id,
+                                    "group_id": entry.get("group_id"), "reason": f"移出分组核对：{friendly_error(exc)}"})
+                continue
             if account_id in accounts:
                 accounts[account_id] = account
             groups = set(group_ids_for(account))
@@ -768,7 +852,8 @@ class RotationStore:
                 if previous_count and not entry.get("errors"):
                     self.events.append({"at": now(), "action": "counter_cleared", "account_id": entry.get("account_id"), "group_id": entry.get("group_id"), "account_name": entry.get("account_name", ""), "group_name": entry.get("group_name", ""), "reason": "24 小时内没有新错误，错误计数已清零"})
                 continue
-            if entry.get("status") != "quarantined" or float(entry.get("restore_at", 0)) > current:
+            if entry.get("status") != "quarantined" or max(float(entry.get("restore_at", 0)),
+                                                             float(entry.get("restore_retry_at", 0))) > current:
                 continue
             account_id, group_id = str(entry.get("account_id")), str(entry.get("group_id"))
             account = accounts.get(account_id)
@@ -777,7 +862,12 @@ class RotationStore:
             if not self.probe_before_restore(client, account_id, current):
                 entry["restore_at"] = current + 600
                 continue
-            self.restore_group(client, accounts, entry, current, manual=False)
+            try:
+                self.restore_group(client, accounts, entry, current, manual=False)
+            except APIError:
+                # The failed account remains quarantined; later accounts still recover.
+                entry["restore_retry_at"] = current + 300
+                continue
 
     def restore_group(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
                       current: float, manual: bool, reason: str = "到期恢复") -> None:
@@ -795,7 +885,7 @@ class RotationStore:
                 entry["restore_pending_groups"] = sorted(expected)
                 entry["restore_pending_manual"] = manual
                 self.save()
-                account = write_groups_verified(client, account_id, expected)
+                account = write_group_verified(client, account_id, group_id, True)
         except APIError as exc:
             self.events.append(dict(event, at=now(), action="verification_failed", reason=f"恢复分组：{friendly_error(exc)}"))
             self.save()
@@ -807,6 +897,7 @@ class RotationStore:
                        manual: bool, reason: str, drift: bool) -> None:
         entry.pop("restore_pending_groups", None)
         entry.pop("restore_pending_manual", None)
+        entry.pop("restore_retry_at", None)
         cleared = manual or event["error_count"] >= int(entry.get("cooldown_levels") or len(self.cooldowns))
         if cleared:
             entry["errors"] = []
@@ -824,7 +915,12 @@ class RotationStore:
             if entry.get("status") != "quarantined" or expected is None:
                 continue
             account_id = str(entry["account_id"])
-            account = read_account(client, account_id)
+            try:
+                account = read_account(client, account_id)
+            except APIError as exc:
+                self.events.append({"at": now(), "action": "verification_failed", "account_id": account_id,
+                                    "group_id": entry.get("group_id"), "reason": f"恢复分组核对：{friendly_error(exc)}"})
+                continue
             groups = set(group_ids_for(account))
             if int(entry["group_id"]) not in groups:
                 continue
@@ -866,11 +962,11 @@ def read_account(client: Client, account_id: str) -> dict[str, Any]:
     return account
 
 
-def write_groups_verified(client: Client, account_id: str, expected: set[int]) -> dict[str, Any]:
-    path = f"/api/v1/admin/accounts/{account_id}"
+def write_group_verified(client: Client, account_id: str, group_id: int, member: bool,
+                         model: str = "", platform: str = "") -> dict[str, Any]:
     write_error = None
     try:
-        client.put(path, {"group_ids": sorted(expected)})
+        client.change_group(account_id, group_id, member, model, platform)
     except APIError as exc:
         write_error = friendly_error(exc)
     try:
@@ -878,9 +974,9 @@ def write_groups_verified(client: Client, account_id: str, expected: set[int]) -
     except APIError as exc:
         detail = f"{write_error}；" if write_error else ""
         raise APIError(f"{detail}分组写入结果待核对：{friendly_error(exc)}") from exc
-    if set(group_ids_for(account)) != expected:
+    if (group_id in group_ids_for(account)) != member:
         detail = f"{write_error}；" if write_error else ""
-        raise APIError(f"{detail}分组回读与目标不一致")
+        raise APIError(f"{detail}目标分组回读与目标不一致")
     return account
 
 
@@ -1354,11 +1450,20 @@ class Handler(BaseHTTPRequestHandler):
                         cooldown_values = [float(value) for value in item.get("cooldowns_hours", item.get("cooldowns", []))]
                         if not cooldown_values or any(value <= 0 or value > 24 * 30 for value in cooldown_values):
                             raise ValueError("每个静置策略都需要有效的静置时长")
-                        strategies.append({"id": strategy_id, "name": name, "status_codes": sorted(set(codes)), "keywords": keywords, "cooldowns": [max(60, round(value * 3600)) for value in cooldown_values]})
+                        platforms = [str(value).strip().lower() for value in item.get("platforms", []) if str(value).strip()]
+                        group_ids = []
+                        for value in item.get("group_ids", []):
+                            parsed_group = int(value)
+                            if parsed_group <= 0:
+                                raise ValueError("分组 ID 必须为正整数")
+                            group_ids.append(parsed_group)
+                        if not platforms or not group_ids:
+                            raise ValueError("每个策略都需要明确的平台和分组 ID")
+                        strategies.append({"id": strategy_id, "name": name, "platforms": sorted(set(platforms)), "group_ids": sorted(set(group_ids)), "status_codes": sorted(set(codes)), "keywords": keywords, "cooldowns": [max(60, round(value * 3600)) for value in cooldown_values]})
                     if raw_strategies and not strategies:
                         raise ValueError("静置策略格式无效")
                 if raw_strategies is None:
-                    strategies = [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS), "cooldowns": [max(60, round(value * 3600)) for value in hours]}]
+                    strategies = [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "platforms": ["openai"], "group_ids": [], "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS), "cooldowns": [max(60, round(value * 3600)) for value in hours]}]
                 store.rotation.set_cooldowns([max(60, round(value * 3600)) for value in hours])
                 store.rotation.set_probe(probe_enabled, probe_model)
                 store.rotation.set_strategies(strategies)

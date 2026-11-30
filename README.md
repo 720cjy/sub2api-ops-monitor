@@ -60,4 +60,17 @@ OPS_MONITOR_ALLOWED_HOSTS=ops.modelapi.link
 
 只运行一个监控实例，避免多个进程同时修改账号分组及 `data/auto-rotation.json`。将 `data/` 放在持久磁盘上并纳入备份；GitHub 仓库中的 `.gitignore` 会排除该目录。
 
+### 自动轮换安全条件
+
+自动分组写入现在要求 Sub2API 提供**原子化单分组变更接口**。现有 `PUT /api/v1/admin/accounts/:id` 会覆盖完整 `group_ids`，无法防止管理员并发调整被旧列表覆盖。上游尚未提供这样的接口时，保持 `SUB2API_ATOMIC_GROUP_PATH` 为空；监控会拒绝自动移出和恢复写入并记录原因。上线此版本前，先人工核对并恢复已有静置账号，或先在上游实现以下接口：
+
+```text
+POST /api/v1/admin/accounts/{account_id}/group-memberships
+{"group_id": 123, "member": false, "model": "gpt-6-sol", "platform": "openai", "minimum_remaining": 1}
+```
+
+`member=false` 表示仅移除目标分组，`member=true` 表示仅加入目标分组。接口必须在数据库事务中原子化增删**目标账号的目标分组**，保留其他分组；移出时还必须使用 Sub2API 自身的调度判断，按指定平台、分组和模型核验操作后至少有 `minimum_remaining` 个可用账号。容量不足或无法核验时返回非 2xx，不能修改分组。实现并验证后设置 `SUB2API_ATOMIC_GROUP_PATH=/api/v1/admin/accounts/{account_id}/group-memberships`。不要将该变量指向现有的整列表更新接口。
+
+旧策略没有平台和分组范围，升级后不会匹配新错误。到“轮换调度”编辑每条策略，填写平台和允许的分组 ID 后保存。每次移出前，监控也会检查同分组、同平台、同模型的备用账号，排除限流、过载、到期和临时停用账号，并对备用账号探活；服务端原子接口负责最终核验。`MIN_GROUP_MODEL_CAPACITY` 是移出后至少保留的备用账号数，默认 1。无法确认备用容量时拒绝移出。单个账号恢复失败会记录事件，五分钟后重试，不妨碍其他到期账号恢复。
+
 监控读取 `/api/v1/admin/ops/upstream-errors`、`/api/v1/admin/ops/request-errors` 和 `/api/v1/admin/ops/requests`。如果生产实例没有 `ops/requests` 接口，页面会用请求错误作为日志回退数据。
