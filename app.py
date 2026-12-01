@@ -45,6 +45,8 @@ PAGE_SIZE = max(10, min(500, int(os.getenv("OPS_PAGE_SIZE", "500"))))
 DATA_RETENTION_HOURS = max(24, int(os.getenv("OPS_DATA_RETENTION_HOURS", "168")))
 MAX_API_PAGES = max(1, int(os.getenv("OPS_MAX_API_PAGES", "300")))
 TIMEOUT = max(3, int(os.getenv("HTTP_TIMEOUT_SECONDS", "15")))
+ROTATION_CAPABILITY_CACHE_SECONDS = max(5, int(os.getenv("ROTATION_CAPABILITY_CACHE_SECONDS", "60")))
+ROTATION_CAPABILITY_RETRY_SECONDS = max(5, int(os.getenv("ROTATION_CAPABILITY_RETRY_SECONDS", "30")))
 # Upper bound of rows sent to the browser per list for the selected time range.
 MAX_WINDOW_ROWS = max(100, int(os.getenv("OPS_MAX_WINDOW_ROWS", "1000000")))
 HISTORY_DAYS = max(1, DATA_RETENTION_HOURS // 24)
@@ -280,6 +282,8 @@ class Client:
                 raise APIError("携带管理密钥访问远程 Sub2API 必须使用 HTTPS")
         self.rotation_caps_error = ""
         self.rotation_caps = None
+        self.rotation_caps_checked_at = 0.0
+        self.rotation_caps_retry_at = 0.0
         self.base_url, self.api_key = base_url, api_key
 
     def _headers(self) -> dict[str, str]:
@@ -381,14 +385,22 @@ class Client:
     def check_rotation_support(self, probe: bool, action: str = "remove") -> None:
         if not atomic_group_path_ready():
             raise APIError("缺少原子分组接口")
-        if self.rotation_caps_error:
+        checked_at = time.monotonic()
+        if self.rotation_caps_error and checked_at < self.rotation_caps_retry_at:
             raise APIError(self.rotation_caps_error)
-        if self.rotation_caps is None:
+        cached = self.rotation_caps is not None and (
+            self.rotation_caps_checked_at == 0
+            or checked_at - self.rotation_caps_checked_at < ROTATION_CAPABILITY_CACHE_SECONDS
+        )
+        if not cached:
             try:
                 self.rotation_caps = unwrap(self.get(f"{ROTATION_API}/capabilities"))
             except APIError as exc:
                 self.rotation_caps_error = friendly_error(exc)
+                self.rotation_caps_retry_at = checked_at + ROTATION_CAPABILITY_RETRY_SECONDS
                 raise
+            self.rotation_caps_checked_at = checked_at
+            self.rotation_caps_error = ""
         caps = self.rotation_caps
         required = ["lookup"]
         if action != "lookup":
@@ -453,12 +465,14 @@ class Client:
                 kind = str(event.get("type") or event_type).lower()
                 if kind == "error" or event.get("success") is False:
                     raise APIError(redact_text(str(event.get("error") or event.get("message") or "探活失败")))
-                if kind == "content":
-                    content = str(event.get("text") or event.get("content") or "").strip()
+                if kind in {"content", "content_block_delta", "message_delta", "text"}:
+                    delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
+                    content = str(event.get("text") or event.get("content") or delta.get("text")
+                                  or delta.get("content") or "").strip()
                     if content and content != "(empty response)":
                         saw_content = True
-                if kind == "test_complete":
-                    if event.get("success") is True:
+                if kind in {"test_complete", "complete", "done", "message_stop"}:
+                    if event.get("success") is True or ("success" not in event and saw_content):
                         if not saw_content:
                             raise APIError("探活没有返回有效内容")
                         return
@@ -468,10 +482,12 @@ class Client:
             result = unwrap(json.loads(body))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise APIError("探活返回了无效 JSON") from None
-        if (not isinstance(result, dict) or result.get("success") is not True
-                or not isinstance(result.get("text"), str) or not result["text"].strip()):
+        if not isinstance(result, dict) or result.get("success") is not True:
             raise APIError(redact_text(str(result.get("error") or result.get("message") or "探活未确认成功"))
                            if isinstance(result, dict) else "探活未确认成功")
+        content = result.get("text") or result.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise APIError("探活没有返回有效内容")
 
     def page(self, path: str, start: datetime, end: datetime, number: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
         raw = self.get(path, {"page": str(number), "start_time": utc_iso(start), "end_time": utc_iso(end)})
@@ -2036,6 +2052,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             return self.handle_post()
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return self.send_json(400, {"error": redact_text(str(exc))})
         except RotationConflict as exc:
             return self.send_json(409, {"error": str(exc)})
         except RotationStorageError as exc:

@@ -735,6 +735,28 @@ class OpsRegressionTests(unittest.TestCase):
             with self.assertRaises(app.APIError):
                 client.change_group("7", command)
 
+    def test_capability_probe_retries_after_transient_failure(self):
+        client = app.Client("https://example.test", "unused")
+        capabilities = {"protocol": app.ROTATION_PROTOCOL, "lookup": True,
+                        "remove": True, "conditional_restore": True,
+                        "capacity_guard": True}
+        with (patch.object(client, "get", side_effect=[app.APIError("连接超时"), capabilities]) as get,
+              patch.object(app.time, "monotonic", side_effect=[100, 110, 131])):
+            with self.assertRaisesRegex(app.APIError, "连接超时"):
+                client.check_rotation_support(False)
+            with self.assertRaisesRegex(app.APIError, "连接超时"):
+                client.check_rotation_support(False)
+            client.check_rotation_support(False)
+        self.assertEqual(get.call_count, 2)
+
+    def test_json_write_error_returns_bad_request(self):
+        handler = object.__new__(app.Handler)
+        handler.handle_post = lambda: handler.read_write_payload()
+        handler.send_json = lambda code, body: (code, body)
+        handler.headers = {"Content-Length": "8"}
+        handler.rfile = io.BytesIO(b"{broken}")
+        self.assertEqual(handler.do_POST()[0], 400)
+
     def test_failed_restore_does_not_block_another_due_account(self):
         self.remove()
         self.rotation.entries["2:10"] = {"account_id": 2, "group_id": 10, "status": "quarantined",
@@ -865,6 +887,14 @@ class OpsRegressionTests(unittest.TestCase):
         with patch.object(client, "_urlopen", return_value=Response(b'data: {"type":"test_start"}\n\n')):
             with self.assertRaisesRegex(app.APIError, "缺少成功结束事件"):
                 client.probe_account("2", "gpt-6-sol")
+        compatible = b'data: {"type":"content_block_delta","delta":{"text":"ok"}}\n\ndata: {"type":"done"}\n\n'
+        with patch.object(client, "_urlopen", return_value=Response(compatible)):
+            client.probe_account("2", "gpt-6-sol")
+
+        response = Response(b'{"success":true,"content":"ok"}')
+        response.headers = {"Content-Type": "application/json"}
+        with patch.object(client, "_urlopen", return_value=response):
+            client.probe_account("2", "gpt-6-sol")
 
     def test_reenable_does_not_process_errors_from_disabled_period(self):
         self.rotation.started_at = 100

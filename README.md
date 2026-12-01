@@ -68,6 +68,8 @@ OPS_MONITOR_ALLOWED_HOSTS=ops.modelapi.link
 
 监控端实现了 `membership-receipts-v1` 协议。Sub2API v0.2.26 官方版没有这些配套接口。未集成协议的部署可以使用监控看板。启用分组写入前，主站维护者需要完成下表中的实现，并在专用测试分组联测。确认后设置 `SUB2API_ATOMIC_GROUP_PATH=/api/v1/admin/accounts/{account_id}/group-memberships`。
 
+能力查询默认缓存 60 秒，临时连接失败默认 30 秒后重试。可通过 `ROTATION_CAPABILITY_CACHE_SECONDS` 和 `ROTATION_CAPABILITY_RETRY_SECONDS` 调整，协议不匹配和明确权限拒绝仍会阻止分组写入。
+
 | 主站接口 | 约定 |
 | --- | --- |
 | `GET /api/v1/admin/rotation/capabilities` | 以当前密钥返回 `protocol: "membership-receipts-v1"` 和布尔值 `lookup`、`conditional_restore`、`remove`、`capacity_guard`、`readonly_probe`。能力查询没有写入副作用。 |
