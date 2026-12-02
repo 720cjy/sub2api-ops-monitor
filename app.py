@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import fcntl
 import ipaddress
 import math
 import tempfile
@@ -52,6 +53,7 @@ MAX_WINDOW_ROWS = max(100, int(os.getenv("OPS_MAX_WINDOW_ROWS", "1000000")))
 HISTORY_DAYS = max(1, DATA_RETENTION_HOURS // 24)
 EVENTS_LIMIT = 300
 AUTO_ROTATION_ENABLED = os.getenv("AUTO_ROTATION_ENABLED", "true").lower() == "true"
+ROTATION_REMOVALS_BLOCKED = os.getenv("AUTO_ROTATION_ENABLED", "").strip().lower() == "false"
 AUTO_ROTATION_STATE_FILE = Path(os.getenv("AUTO_ROTATION_STATE_FILE", "./data/auto-rotation.json"))
 AUTO_ROTATION_BOOTSTRAP = os.getenv("AUTO_ROTATION_BOOTSTRAP", "baseline").lower()
 PROBE_ENABLED = os.getenv("ROTATION_PROBE_ENABLED", "true").lower() == "true"
@@ -72,6 +74,19 @@ DEFAULT_STRATEGY_ID = "default-upstream"
 MAX_QUARANTINE_RATIO = 0.8
 MIN_GROUP_MODEL_CAPACITY = max(1, int(os.getenv("MIN_GROUP_MODEL_CAPACITY", "1")))
 GROUP_MUTATION_PATH = os.getenv("SUB2API_ATOMIC_GROUP_PATH", "").strip()
+
+
+def is_loopback_bind(host: str) -> bool:
+    normalized = host.strip().lower().strip("[]")
+    if normalized in {"localhost", "localhost."}:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+REMOTE_BIND_REQUIRES_OPERATOR = not is_loopback_bind(BIND_HOST)
 
 
 def atomic_group_path_ready() -> bool:
@@ -239,10 +254,12 @@ class RotationStorageError(RuntimeError):
 class RejectedWrite(APIError):
     """A terminal rejection, or an explicit server backoff for this operation."""
 
-    def __init__(self, message: str, status: int = 409, retry_after: float = 0) -> None:
+    def __init__(self, message: str, status: int = 409, retry_after: float = 0, *,
+                 recorded: bool = False) -> None:
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.recorded = recorded
 
 
 class AccountNotFound(APIError):
@@ -261,7 +278,10 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self, base_url: str, api_key: str) -> None:
+    _capability_cache_lock = threading.Lock()
+    _capability_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def __init__(self, base_url: str, api_key: str, *, shared_cache: bool = False) -> None:
         if not base_url:
             raise APIError("未配置 SUB2API_BASE_URL")
         try:
@@ -284,7 +304,11 @@ class Client:
         self.rotation_caps = None
         self.rotation_caps_checked_at = 0.0
         self.rotation_caps_retry_at = 0.0
+        self.shared_cache = shared_cache
         self.base_url, self.api_key = base_url, api_key
+
+    def _capability_cache_key(self) -> tuple[str, str]:
+        return self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest()
 
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/json", "User-Agent": "sub2api-ops-monitor/1.0", **({"x-api-key": self.api_key} if self.api_key else {})}
@@ -320,9 +344,16 @@ class Client:
             with self._urlopen(request) as response:
                 body = response.read(8 * 1024 * 1024)
         except urllib.error.HTTPError as exc:
-            detail = redact_text(exc.read(500).decode("utf-8", "replace"))
+            raw_error = exc.read(500).decode("utf-8", "replace")
             if exc.code == 404 and path.startswith(f"{ROTATION_API}/operations/"):
-                raise OperationNotRecorded("主站尚无此操作的回执") from None
+                try:
+                    result = unwrap(json.loads(raw_error))
+                except json.JSONDecodeError:
+                    result = None
+                if (isinstance(result, dict) and result.get("status") == "not_received"
+                        and result.get("operation_id") == path.rsplit("/", 1)[1]):
+                    raise OperationNotRecorded("主站尚无此操作的回执") from None
+            detail = redact_text(raw_error)
             raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
@@ -386,21 +417,35 @@ class Client:
         if not atomic_group_path_ready():
             raise APIError("缺少原子分组接口")
         checked_at = time.monotonic()
+        cache_key = self._capability_cache_key()
+        cached_value = None
+        if self.shared_cache:
+            with self._capability_cache_lock:
+                cached_value = self._capability_cache.get(cache_key)
+        if cached_value:
+            self.rotation_caps = cached_value.get("caps")
+            self.rotation_caps_checked_at = float(cached_value.get("checked_at", 0))
+            self.rotation_caps_error = str(cached_value.get("error") or "")
+            self.rotation_caps_retry_at = float(cached_value.get("retry_at", 0))
         if self.rotation_caps_error and checked_at < self.rotation_caps_retry_at:
             raise APIError(self.rotation_caps_error)
-        cached = self.rotation_caps is not None and (
-            self.rotation_caps_checked_at == 0
-            or checked_at - self.rotation_caps_checked_at < ROTATION_CAPABILITY_CACHE_SECONDS
-        )
+        cached = self.rotation_caps is not None and checked_at - self.rotation_caps_checked_at < ROTATION_CAPABILITY_CACHE_SECONDS
         if not cached:
             try:
                 self.rotation_caps = unwrap(self.get(f"{ROTATION_API}/capabilities"))
             except APIError as exc:
                 self.rotation_caps_error = friendly_error(exc)
                 self.rotation_caps_retry_at = checked_at + ROTATION_CAPABILITY_RETRY_SECONDS
+                if self.shared_cache:
+                    with self._capability_cache_lock:
+                        self._capability_cache[cache_key] = {"caps": None, "checked_at": 0, "error": self.rotation_caps_error, "retry_at": self.rotation_caps_retry_at}
                 raise
             self.rotation_caps_checked_at = checked_at
             self.rotation_caps_error = ""
+            self.rotation_caps_retry_at = 0
+            if self.shared_cache:
+                with self._capability_cache_lock:
+                    self._capability_cache[cache_key] = {"caps": self.rotation_caps, "checked_at": checked_at, "error": "", "retry_at": 0}
         caps = self.rotation_caps
         required = ["lookup"]
         if action != "lookup":
@@ -452,6 +497,9 @@ class Client:
             event_type = ""
             saw_content = False
             for line in body.splitlines():
+                if not line:
+                    event_type = ""
+                    continue
                 if line.startswith("event:"):
                     event_type = line[6:].strip()
                 if not line.startswith("data:"):
@@ -467,9 +515,8 @@ class Client:
                     raise APIError(redact_text(str(event.get("error") or event.get("message") or "探活失败")))
                 if kind in {"content", "content_block_delta", "message_delta", "text"}:
                     delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
-                    content = str(event.get("text") or event.get("content") or delta.get("text")
-                                  or delta.get("content") or "").strip()
-                    if content and content != "(empty response)":
+                    content = event.get("text") or event.get("content") or delta.get("text") or delta.get("content")
+                    if isinstance(content, str) and content.strip() not in {"", "(empty response)"}:
                         saw_content = True
                 if kind in {"test_complete", "complete", "done", "message_stop"}:
                     if event.get("success") is True or ("success" not in event and saw_content):
@@ -486,7 +533,7 @@ class Client:
             raise APIError(redact_text(str(result.get("error") or result.get("message") or "探活未确认成功"))
                            if isinstance(result, dict) else "探活未确认成功")
         content = result.get("text") or result.get("content")
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str) or content.strip() in {"", "(empty response)"}:
             raise APIError("探活没有返回有效内容")
 
     def page(self, path: str, start: datetime, end: datetime, number: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -660,6 +707,7 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
         "group_name": pick(item, "group_name", "group", "group_id"),
         "account_id": pick(item, "account_id"),
         "group_id": pick(item, "group_id"),
+        "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"),
         "request_id": pick(item, "request_id", "trace_id"),
         "user_id": pick(item, "user_id"),
         "duration_ms": pick(item, "duration_ms", "latency_ms", "response_time_ms"),
@@ -770,8 +818,8 @@ class RotationStore:
         seen = raw.get("seen_error_ids", {})
         self.seen_error_ids = seen if isinstance(seen, dict) else dict.fromkeys(map(str, seen), time.time())
         self.baseline_complete = raw.get("baseline_complete", bool(self.seen_error_ids))
-        self.enabled = raw.get("enabled", AUTO_ROTATION_ENABLED)
-        self.resume_after_network = raw.get("resume_after_network", False)
+        self.enabled = not ROTATION_REMOVALS_BLOCKED and raw.get("enabled", AUTO_ROTATION_ENABLED)
+        self.resume_after_network = not ROTATION_REMOVALS_BLOCKED and raw.get("resume_after_network", False)
         self.cooldowns = raw.get("cooldowns", list(COOLDOWN_SECONDS))
         self.started_at = raw.get("enabled_since", self.started_at)
         self.file_signature = signature
@@ -905,6 +953,16 @@ class RotationStore:
             self.verify_file()
             temporary.replace(path)
             self.file_signature = signature
+            try:
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                # A rename occurred, so callers must not continue with a rolled-back memory copy.
+                self.reload_required = True
+                raise
         except OSError as exc:
             self.storage_error = "轮换状态保存失败，请检查数据目录的权限和剩余空间"
             raise RotationStorageError(self.storage_error) from exc
@@ -946,10 +1004,12 @@ class RotationStore:
             self.ensure_storage()
             if type(enabled) is not bool:
                 raise ValueError("请刷新页面并明确选择启用或停用")
+            if enabled and ROTATION_REMOVALS_BLOCKED:
+                raise APIError("部署配置 AUTO_ROTATION_ENABLED=false 已禁止新增静置")
             if self.enabled == enabled and not self.resume_after_network:
                 return self.enabled
             if enabled:
-                self.check_support(Client(BASE_URL, API_KEY))
+                self.check_support(Client(BASE_URL, API_KEY, shared_cache=True))
             previous = self.enabled, self.resume_after_network, self.started_at, self.events
             self.enabled = enabled
             self.resume_after_network = False
@@ -1053,41 +1113,44 @@ class RotationStore:
                                         if (parse_time(item.get("created_at")) or 0) < self.started_at})
             self.baseline_complete = True
 
+    def recover(self, client: Client, accounts: dict[str, dict[str, Any]], current: float) -> None:
+        available = set()
+        for action in ("lookup", "restore"):
+            try:
+                self.check_support(client, action)
+                available.add(action)
+            except APIError:
+                continue
+        if "lookup" in available:
+            self.reconcile_pending(client, accounts, current, can_restore="restore" in available)
+        if "restore" in available:
+            self.restore_due(client, accounts, current)
+
     def run(self, client: Client, errors: list[dict[str, Any]], accounts: dict[str, dict[str, Any]],
-            current: float, allow_new_rotations: bool = True) -> None:
+            current: float, allow_new_rotations: bool = True, *, recover: bool = True) -> None:
         with self.lock:
             self.ensure_storage()
             deferred: set[str] = set()
             try:
-                available = set()
-                for action in ("lookup", "restore", "remove"):
-                    try:
-                        self.check_support(client, action)
-                        available.add(action)
-                    except APIError:
-                        continue
-                if "lookup" in available:
-                    self.reconcile_pending(client, accounts, current, can_restore="restore" in available)
-                if "restore" in available:
-                    self.restore_due(client, accounts, current)
+                if recover:
+                    self.recover(client, accounts, current)
+                if ROTATION_REMOVALS_BLOCKED:
+                    self.capability_error = "部署配置已禁止新增静置"
+                    return
+                try:
+                    self.check_support(client)
+                except APIError:
+                    return
                 if not allow_new_rotations:
                     return
                 self.seen_error_ids = {key: ts for key, ts in self.seen_error_ids.items()
                                        if ts >= current - ERROR_LOOKBACK_SECONDS - 2}
                 self.baseline(errors)
-                if not self.enabled or "remove" not in available:
+                if not self.enabled:
                     return
                 recent = [error for error in errors
                           if (created := parse_time(error.get("created_at"))) is not None
                           and max(self.started_at, current - ERROR_LOOKBACK_SECONDS) <= created <= current + 1]
-                abnormal_accounts = {
-                    str(error.get("account_id"))
-                    for error in recent
-                    if str(error.get("group_id")) in {
-                        str(group_id) for group_id in group_ids_for(accounts.get(str(error.get("account_id")), {}))
-                    }
-                    and self.match_strategy(error)
-                }
                 for scope, failures in list(self.recent_failures.items()):
                     fresh = {key: ts for key, ts in failures.items() if ts >= max(self.started_at, current - ERROR_LOOKBACK_SECONDS)}
                     if fresh:
@@ -1120,7 +1183,7 @@ class RotationStore:
                         scope = [str(error.get(k) or "") for k in ("platform", "group_id", "model")]
                         excluded = set(self.recent_failures.get(json.dumps(scope), {}))
                         excluded.update(self.recent_failures.get(json.dumps([*scope[:2], ""]), {}))
-                        self.handle_error(client, error, accounts, current, abnormal_accounts, excluded)
+                        self.handle_error(client, error, accounts, current, excluded)
                         if alias and error_dedup_id(error) in self.seen_error_ids:
                             if error.get("attempt_id"):
                                 self.seen_error_ids[alias] = current
@@ -1152,11 +1215,10 @@ class RotationStore:
         error: dict[str, Any],
         accounts: dict[str, dict[str, Any]],
         current: float,
-        abnormal_accounts: set[str] | None = None,
         excluded_accounts: set[str] | None = None,
     ) -> None:
         strategy = self.match_strategy(error)
-        if not strategy:
+        if not strategy or ROTATION_REMOVALS_BLOCKED:
             return
         error_id = str(error.get("id") or "")
         dedup_id = error_dedup_id(error)
@@ -1224,10 +1286,19 @@ class RotationStore:
             (str(item["account_id"]), int(item["group_id"])) for item in self.entries.values()
             if item.get("status") in {"quarantine_pending", "quarantined"}
         }
-        quarantined = {member_id for member_id, _ in uncertain_members if member_id in accounts}
-        production = {member_id for member_id, member in accounts.items() if group_ids_for(member)}
+        # Capacity protection is scoped to the target group. Counting accounts
+        # from unrelated groups can dilute the threshold and allow this group
+        # to lose nearly all of its usable accounts.
+        quarantined = {
+            member_id for member_id, gid in uncertain_members
+            if gid == group_number
+        }
+        production = {
+            member_id for member_id, member in accounts.items()
+            if group_number in group_ids_for(member)
+        }
         production_total = len(production | quarantined)
-        all_abnormal = bool(production) and production <= (abnormal_accounts or set())
+        all_abnormal = bool(production) and production <= (excluded_accounts or set())
         cap_reached = account_id not in quarantined and len(quarantined) >= int(production_total * MAX_QUARANTINE_RATIO)
         model = str(error.get("model") or "")
         excluded = set(excluded_accounts or ())
@@ -1310,7 +1381,7 @@ class RotationStore:
                 http_status = receipt.get("http_status")
                 if type(http_status) is not int or not 400 <= http_status < 500 or http_status == 408:
                     raise APIError("拒绝凭据缺少明确的结果码")
-                raise RejectedWrite("主站已确认拒绝本次变更", http_status)
+                raise RejectedWrite("主站已确认拒绝本次变更", http_status, recorded=True)
             if receipt.get("status") == "applied" and receipt.get("changed") is False:
                 raise RejectedWrite("主站确认本操作未改变目标成员关系", 409)
             version = receipt.get("membership_version")
@@ -1321,7 +1392,7 @@ class RotationStore:
             reason = friendly_error(exc)
             if member:
                 entry.update(last_restore_failure_at=current, last_restore_error=reason)
-            if exc.status == 429 and member:
+            if exc.status == 429 and member and not exc.recorded:
                 entry["retry_at"] = current + max(1, exc.retry_after or 60)
             elif member or exc.status in (401, 403, 404):
                 entry["review_reason"] = reason
@@ -1390,15 +1461,13 @@ class RotationStore:
             if retry_at is not None and float(retry_at) > current:
                 continue
             try:
-                if retry_at is None:
-                    try:
-                        self.process_command(client, accounts, entry, command, current, submit=False)
+                try:
+                    self.process_command(client, accounts, entry, command, current, submit=False)
+                    continue
+                except OperationNotRecorded:
+                    # Only the original version-bound restoration may be resubmitted.
+                    if not command["member"] or (retry_at is None and current < float(entry.get("restore_retry_at", 0))):
                         continue
-                    except OperationNotRecorded:
-                        # Never replay a removal based on absence. Only the original version-bound
-                        # restoration is safe to submit, with the same persisted idempotency key.
-                        if not command["member"] or current < float(entry.get("restore_retry_at", 0)):
-                            continue
                 if not can_restore:
                     continue
                 entry.pop("retry_at", None)
@@ -1633,6 +1702,32 @@ class Store:
         return sanitize(result)
 
     # ---------- polling ----------
+    def recover_rotation(self) -> None:
+        # Receipts authorize recovery independently of current list visibility.
+        with self.rotation.lock:
+            try:
+                self.rotation.ensure_storage()
+                client = Client(BASE_URL, API_KEY, shared_cache=True)
+                accounts: dict[str, dict[str, Any]] = {}
+                previous_event = self.rotation.events[-1] if self.rotation.events else None
+                self.rotation.recover(client, accounts, time.time())
+                if self.rotation.events and self.rotation.events[-1] is not previous_event:
+                    self.rotation.save()
+                    with self.lock:
+                        memberships = self.value["group_stats"]["account_ids_by_group"]
+                        if memberships is not None and accounts:
+                            updated = {group: ids.copy() for group, ids in memberships.items()}
+                            for account_id, account in accounts.items():
+                                update_memberships(updated, account_id, account)
+                            self.value["group_stats"] = {"account_ids_by_group": updated}
+                        self.revision += 1
+            except RotationStorageError:
+                pass
+            except Exception as exc:
+                self.rotation.restore_error = friendly_error(exc)
+            finally:
+                self.update_rotation_readiness()
+
     def poll(self) -> None:
         with self.poll_lock:
             try:
@@ -1719,7 +1814,7 @@ class Store:
         stamp = now()
         poll_started = datetime.now(timezone.utc)
         try:
-            client = Client(BASE_URL, API_KEY)
+            client = Client(BASE_URL, API_KEY, shared_cache=True)
             with ThreadPoolExecutor(max_workers=6) as executor:
                 futures = {}
                 for name, path in ENDPOINTS.items():
@@ -1767,8 +1862,8 @@ class Store:
                         self.rotation.resume_network(time.time())
                     else:
                         self.rotation.pause_for_network(next(sources[name]["error"] for name in required if sources[name]["state"] != "ok"))
-                    # Existing quarantines can recover even when an error feed is unavailable.
-                    self.rotation.run(client, upstream + request, account_map, time.time(), allow_new_rotations=sources_ready)
+                    self.rotation.run(client, upstream + request, account_map, time.time(),
+                                      allow_new_rotations=sources_ready, recover=False)
             except RotationStorageError:
                 pass  # Keep upstream monitoring live and expose the storage fault separately.
             except APIError as exc:
@@ -1847,7 +1942,7 @@ class Store:
     def _load_history(self) -> None:
         """Backfill the whole retention window day by day without blocking the 30s fast poll."""
         try:
-            client = Client(BASE_URL, API_KEY)
+            client = Client(BASE_URL, API_KEY, shared_cache=True)
             local_now = datetime.now().astimezone()
             midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
@@ -1916,7 +2011,7 @@ class Store:
                 self.value["usage_logs"] = merged
 
         try:
-            client = Client(BASE_URL, API_KEY)
+            client = Client(BASE_URL, API_KEY, shared_cache=True)
             fetch_window(client, start, end)
         except Exception as exc:
             with self.lock:
@@ -1961,6 +2056,13 @@ def poll_loop() -> None:
         time.sleep(delay)
 
 
+def recovery_loop() -> None:
+    while True:
+        started = time.monotonic()
+        store.recover_rotation()
+        time.sleep(max(2, POLL_SECONDS - (time.monotonic() - started)))
+
+
 def read_html() -> str:
     # Read per request so UI edits show up on a browser refresh without restarting.
     html = (ROOT / "index.html").read_text(encoding="utf-8")
@@ -1974,7 +2076,7 @@ def query_number(query: dict[str, list[str]], key: str) -> float | None:
         value = float(query.get(key, [""])[0])
     except ValueError:
         return None
-    return value / 1000 if value else None
+    return value / 1000 if math.isfinite(value) else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1988,7 +2090,7 @@ class Handler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Ops-Token", "")
         return (self.allowed_host()
                 and (not origin or origin in {f"{scheme}://{host}" for host in ALLOWED_HOSTS for scheme in ("http", "https")})
-                and secrets.compare_digest(token, WRITE_TOKEN))
+                and secrets.compare_digest(token.encode(), WRITE_TOKEN.encode()))
 
     def read_write_payload(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
@@ -2036,6 +2138,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(403, {"error": "仅允许已配置的本机地址"})
         parsed = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(parsed.query)
+        local_healthcheck = parsed.path == "/health" and is_loopback_bind(self.client_address[0])
+        if not local_healthcheck and (REMOTE_BIND_REQUIRES_OPERATOR or AUDIT_PROXY_SECRET):
+            try:
+                self.operator()
+            except ValueError as exc:
+                return self.send_json(403, {"error": str(exc)})
         if parsed.path in {"/", "/index.html"}:
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
         if parsed.path == "/quality.js":
@@ -2066,6 +2174,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def operator(self) -> str:
         if not AUDIT_PROXY_SECRET:
+            if REMOTE_BIND_REQUIRES_OPERATOR:
+                raise ValueError("远程监听必须配置反向代理身份校验")
             return "本机操作（未识别个人）"
         supplied = self.headers.get("X-Ops-Proxy-Secret", "")
         actor = self.headers.get("X-Ops-Operator", "").strip()
@@ -2169,7 +2279,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = self.read_write_payload()
                 key = str(payload.get("key") or "")
-                client = Client(BASE_URL, API_KEY)
+                client = Client(BASE_URL, API_KEY, shared_cache=True)
                 with store.poll_lock:
                     verified: dict[str, dict[str, Any]] = {}
                     restored = store.rotation.restore_one(client, verified, key, time.time(), payload.get("operation_id"), actor)
@@ -2202,6 +2312,15 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=poll_loop, daemon=True).start()
-    print(f"Sub2API ops monitor listening on {BIND_HOST}:{PORT}", flush=True)
-    Server((BIND_HOST, PORT), Handler).serve_forever()
+    state_path = AUTO_ROTATION_STATE_FILE.resolve()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_name(state_path.name + ".lock").open("a") as state_lock:
+        try:
+            fcntl.flock(state_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("轮换状态已被另一监控进程使用，请停掉旧实例后重试") from None
+        with Server((BIND_HOST, PORT), Handler) as server:
+            threading.Thread(target=recovery_loop, daemon=True, name="rotation-recovery").start()
+            threading.Thread(target=poll_loop, daemon=True).start()
+            print(f"Sub2API ops monitor listening on {BIND_HOST}:{PORT}", flush=True)
+            server.serve_forever()

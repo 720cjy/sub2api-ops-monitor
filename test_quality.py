@@ -196,6 +196,23 @@ class QualityTests(unittest.TestCase):
         result = quality.summarize([success, limited, server_error, unknown])
         self.assertEqual(result["failure_rate_percent"], 66.67)
         self.assertEqual(result["errors"], {"限流": 1, "上游错误": 1})
+        self.assertEqual(result["attempts_with_outcome"], 3)
+        self.assertFalse(result["high_failure_rate"])
+
+    def test_high_failure_rate_is_flagged_independently_of_speed(self):
+        success = self.log("1", 100)
+        failed = dict(success, status="error", status_code=503)
+        result = quality.evaluate([success] * 20 + [failed] * 80, now_ts=200)["rows"][0]
+        self.assertEqual(result["state"], "正常")
+        self.assertTrue(result["metrics"]["high_failure_rate"])
+        self.assertEqual(result["metrics"]["failure_rate_percent"], 80)
+
+    def test_duplicate_feed_reports_do_not_hide_distinct_attempts(self):
+        row = dict(self.log("a", 100, status="error"), request_id="r", group_id=10, attempt_id="a")
+        later = dict(row, attempt_id="b")
+        other_group = dict(row, group_id=20)
+        attempts = quality.account_attempts([], [row, later, other_group], [row, row])
+        self.assertEqual([(r["group_id"], r["attempt_id"]) for r in attempts], [(10, "a"), (10, "b"), (20, "a")])
 
 
 if __name__ == "__main__":

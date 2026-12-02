@@ -23,6 +23,7 @@ SUSPECT_SPEED_RATIO = .6
 WATCH_TTFT_RATIO = 1.25
 SUSPECT_TTFT_RATIO = 1.5
 MIN_ABSOLUTE_SAMPLES = 10
+HIGH_FAILURE_RATE_PERCENT = 20
 # Fixed pilot floors, independent of the currently available account pool.
 # Bucket by output length because total-duration TPS is much lower for short replies.
 TPS_FLOORS = ((10, 32, 2.0), (32, 128, 8.0), (128, 512, 18.0), (512, None, 28.0))
@@ -94,12 +95,16 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
             code = log.get("status_code")
             category = "限流" if code == 429 else "认证或额度" if code in (401, 402, 403) else "上游错误" if isinstance(code, int) and code >= 500 else "其他错误"
             errors[category] += 1
+    failures = sum(errors.values())
+    completed = successes + failures
+    failure_rate = 100 * failures / completed if completed else None
     return {
         "requests": len(logs),
         "successes": successes,
         "errors": dict(errors),
-        "failure_rate_percent": round(100 * sum(errors.values()) / (successes + sum(errors.values())), 2)
-        if successes + sum(errors.values()) else None,
+        "attempts_with_outcome": completed,
+        "failure_rate_percent": round(failure_rate, 2) if failure_rate is not None else None,
+        "high_failure_rate": completed >= MIN_SAMPLES and failure_rate >= HIGH_FAILURE_RATE_PERCENT,
         "ttft_samples": len(ttft),
         "ttft_median_ms": round(statistics.median(ttft), 1) if ttft else None,
         "ttft_p95_ms": round(percentile(ttft, .95), 1) if ttft else None,
@@ -135,18 +140,39 @@ def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> 
 
 def account_attempts(usage: list[dict], requests: list[dict], upstream: list[dict]) -> list[dict]:
     failures = []
-    observed = set()
+    upstream_by_request: dict[tuple, set[tuple]] = defaultdict(set)
+    identified = set()
+
+    def keys(row: dict) -> tuple[tuple, tuple]:
+        scope = str(row.get("request_id") or ""), str(row.get("account_id") or "")
+        detail = str(row.get("group_id") or ""), str(row.get("attempt_id") or "")
+        return scope, detail
+
     for row in upstream:
         if row.get("account_id"):
+            scope, detail = keys(row)
+            if scope[0] and detail[1] and (scope, detail) in identified:
+                continue
             failures.append(dict(row, status="error"))
-            if row.get("request_id"):
-                observed.add((row["request_id"], str(row["account_id"])))
+            if scope[0]:
+                upstream_by_request[scope].add(detail)
+                if detail[1]:
+                    identified.add((scope, detail))
+    request_only = set()
     for row in requests:
-        key = row.get("request_id"), str(row.get("account_id") or "")
-        if row["status"] == "error" and key not in observed:
-            failures.append(row)
-            if key[0]:
-                observed.add(key)
+        if row["status"] != "error" or not row.get("account_id"):
+            continue
+        scope, detail = keys(row)
+        group, attempt = detail
+        if scope[0] and any((not group or not known_group or group == known_group)
+                            and (not attempt or not known_attempt or attempt == known_attempt)
+                            for known_group, known_attempt in upstream_by_request.get(scope, ())):
+            continue
+        if scope[0]:
+            if (scope, detail) in request_only:
+                continue
+            request_only.add((scope, detail))
+        failures.append(row)
     return usage + failures
 
 

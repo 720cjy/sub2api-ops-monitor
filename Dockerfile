@@ -1,7 +1,13 @@
-FROM python:3.13-slim
+FROM python:3.13.5-slim-bookworm
 WORKDIR /app
-RUN pip install --no-cache-dir certifi
+RUN pip install --no-cache-dir --disable-pip-version-check certifi==2024.8.30 \
+    && addgroup --system --gid 10001 monitor \
+    && adduser --system --uid 10001 --gid 10001 --home /app --no-create-home monitor \
+    && mkdir -p /app/data \
+    && chown -R 10001:10001 /app
 COPY app.py quality.py index.html quality.js ./
 ENV OPS_MONITOR_PORT=8095
 EXPOSE 8095
+USER 10001:10001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/health', timeout=4)"
 CMD ["python", "app.py"]

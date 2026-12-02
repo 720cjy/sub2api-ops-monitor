@@ -75,7 +75,7 @@
         <td>${escapeHtml(row.account_name)}<small>ID ${escapeHtml(row.account_id)}</small></td>
         <td>${escapeHtml(row.model)}<small>${row.model === '—' ? '无请求' : row.stream === true ? '流式' : row.stream === false ? '非流式' : '流式类型未知'} · ${escapeHtml(row.service_tier)}</small></td>
         <td>${escapeHtml(row.window)} · ${m.requests}<small>成功 ${m.successes} · 首字样本 ${m.ttft_samples} · TPS 样本 ${m.speed_samples}</small></td>
-        <td>${!latest.stability_complete ? '覆盖不完整' : failures ? '有失败' : m.requests ? '未观察到失败' : '数据不足'}<small>${failures} / ${m.requests} · ${m.failure_rate_percent == null ? '—' : `${number(m.failure_rate_percent, 1)}%`}</small><small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
+        <td>${!latest.stability_complete ? '覆盖不完整' : m.high_failure_rate ? '<strong class="low">高失败率</strong>' : failures ? '有失败' : m.attempts_with_outcome ? '未观察到失败' : '数据不足'}<small>${failures} / ${m.attempts_with_outcome} · ${m.failure_rate_percent == null ? '—' : `${number(m.failure_rate_percent, 1)}%`}</small><small>${escapeHtml(Object.entries(m.errors || {}).map(([key, value]) => `${key} ${value}`).join(' · ') || '—')}</small></td>
         <td>${ttft}<small>同组 ${number(row.peer_ttft_p95_ms)} ms · 比值 ${ratio(row.ttft_ratio)}</small></td>
         <td>${speed}<small>同组 ${number(row.peer_speed_median_tps, 1)} tok/s · 比值 ${ratio(row.speed_ratio)}</small></td>
         <td><strong class="${stateClass}">${escapeHtml(row.state)}</strong><details><summary>查看依据</summary>${escapeHtml(reason)}<br>仅观察；不会自动摘除。</details></td>

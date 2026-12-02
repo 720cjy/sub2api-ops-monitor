@@ -3,6 +3,7 @@ import io
 import os
 import socket
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -298,15 +299,19 @@ class OpsRegressionTests(unittest.TestCase):
     def test_lookup_missing_receipt_is_distinct_from_denial_or_mismatched_body(self):
         client = app.Client("https://monitor.invalid", "")
         op = "0" * 32
-        for status, expected in ((404, app.OperationNotRecorded), (403, app.APIError), (503, app.APIError)):
-            response = app.urllib.error.HTTPError(client.base_url, status, "", {}, io.BytesIO(b""))
+        absent = {"status": "not_received", "operation_id": op}
+        other = dict(absent, operation_id="other")
+        for status, payload, expected in (
+            (404, {}, app.APIError), (404, other, app.APIError),
+            (404, absent, app.OperationNotRecorded), (403, absent, app.APIError), (503, {}, app.APIError),
+        ):
+            response = app.urllib.error.HTTPError(client.base_url, status, "", {}, io.BytesIO(json.dumps(payload).encode()))
             with patch.object(client, "_urlopen", side_effect=response), self.assertRaises(expected) as caught:
                 client.operation_result(op)
             self.assertIs(type(caught.exception), expected)
-        with patch.object(client, "get", return_value={"status": "not_received", "operation_id": op}):
+        with patch.object(client, "get", return_value=absent):
             with self.assertRaises(app.OperationNotRecorded):
                 client.operation_result(op)
-        other = {"status": "not_received", "operation_id": "other"}
         with patch.object(client, "get", return_value=other):
             self.assertEqual(client.operation_result(op), other)
 
@@ -526,6 +531,18 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertIn(cmd["operation_id"], self.client.receipts)
         self.assertEqual(self.rotation.entries["1:10"]["status"], "ready")
 
+    def test_recorded_rate_limit_rejection_does_not_replay_restore(self):
+        self.remove()
+        with patch.object(self.client, "change_group", side_effect=app.RejectedWrite("限流", 429, 90)):
+            self.rotation.run(self.client, [], self.accounts, 161)
+        command = self.rotation.entries["1:10"]["restore_command"]
+        self.client.receipts[command["operation_id"]] = dict(command, account_id=1, status="rejected", http_status=429)
+        with patch.object(self.client, "change_group", wraps=self.client.change_group) as submit:
+            self.rotation.run(self.client, [], self.accounts, 251)
+            self.rotation.run(self.client, [], self.accounts, 400)
+            submit.assert_not_called()
+        self.assertEqual(self.rotation.snapshot()["pending"][0]["rejection_status"], 429)
+
     def test_unrelated_healthy_group_cannot_hide_overloaded_backups(self):
         self.rotation.enabled = True
         self.rotation.started_at = 90
@@ -698,6 +715,33 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertFalse(self.client.writes)
         self.assertEqual(self.rotation.events[-1]["guard"], "目标分组可用容量不足")
 
+    def test_quarantine_cap_is_scoped_to_target_group(self):
+        # Five of seven accounts in group 10 are already quarantined. A large
+        # unrelated group must not raise group 10's 80% removal threshold.
+        accounts = {}
+        for account_id in range(1, 8):
+            accounts[str(account_id)] = {
+                "id": account_id, "group_ids": [10], "platform": "openai",
+                "status": "active", "schedulable": True,
+            }
+            self.client.groups[account_id] = {10}
+        for account_id in range(8, 21):
+            accounts[str(account_id)] = {
+                "id": account_id, "group_ids": [20], "platform": "openai",
+                "status": "active", "schedulable": True,
+            }
+            self.client.groups[account_id] = {20}
+        for account_id in range(1, 6):
+            self.rotation.entries[f"{account_id}:10"] = {
+                "account_id": account_id, "group_id": 10,
+                "status": "quarantined", "errors": [], "restore_at": 1000,
+                "remove_command": {"operation_id": f"{account_id:032x}", "group_id": 10, "member": False},
+            }
+        event = dict(self.error, id=6, account_id=6)
+        self.rotation.handle_error(self.client, event, accounts, 100)
+        self.assertFalse(self.client.writes)
+        self.assertEqual(self.rotation.events[-1]["guard"], "80% 静置上限")
+
     def test_atomic_membership_contract_preserves_concurrent_admin_group(self):
         self.client.before_change_group = lambda: self.client.groups[1].add(40)
         self.remove()
@@ -749,6 +793,22 @@ class OpsRegressionTests(unittest.TestCase):
             client.check_rotation_support(False)
         self.assertEqual(get.call_count, 2)
 
+    def test_shared_capability_cache_survives_new_poll_client(self):
+        capabilities = {"protocol": app.ROTATION_PROTOCOL, "lookup": True,
+                        "remove": True, "conditional_restore": True,
+                        "capacity_guard": True}
+        key = ("https://cache.example", app.hashlib.sha256(b"unused").hexdigest())
+        app.Client._capability_cache.pop(key, None)
+        first = app.Client("https://cache.example", "unused", shared_cache=True)
+        second = app.Client("https://cache.example", "unused", shared_cache=True)
+        with patch.object(first, "get", return_value=capabilities) as first_get, \
+             patch.object(second, "get", return_value=capabilities) as second_get:
+            first.check_rotation_support(False)
+            second.check_rotation_support(False)
+        self.assertEqual(first_get.call_count, 1)
+        self.assertEqual(second_get.call_count, 0)
+        app.Client._capability_cache.pop(key, None)
+
     def test_json_write_error_returns_bad_request(self):
         handler = object.__new__(app.Handler)
         handler.handle_post = lambda: handler.read_write_payload()
@@ -792,6 +852,7 @@ class OpsRegressionTests(unittest.TestCase):
         self.client.groups[1].discard(10)
         self.client.failed_source = "accounts"
         with patch.object(app, "Client", return_value=self.client):
+            store.recover_rotation()
             store.poll()
         self.assertEqual(self.client.groups[1], {10, 20, 30})
         self.assertEqual(store.rotation.entries["1:10"]["status"], "ready")
@@ -802,6 +863,61 @@ class OpsRegressionTests(unittest.TestCase):
             store.poll()
         self.assertTrue(store.rotation.enabled)
         self.assertFalse(store.rotation.resume_after_network)
+
+    def test_recovery_completes_while_account_list_is_blocked(self):
+        self.remove()
+        store = app.Store()
+        store.history_done = True
+        entered = threading.Event()
+        release = threading.Event()
+        get = self.client.get
+
+        def blocked_list(path, query=None):
+            if path == "/api/v1/admin/accounts":
+                entered.set()
+                if not release.wait(2):
+                    raise app.APIError("账号列表读取超时")
+            return get(path, query)
+
+        with patch.object(app, "Client", return_value=self.client), patch.object(self.client, "get", blocked_list):
+            poll = threading.Thread(target=store.poll)
+            poll.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                store.recover_rotation()
+                self.assertIn(10, self.client.groups[1])
+                self.assertTrue(poll.is_alive())
+            finally:
+                release.set()
+                poll.join(2)
+                if store.usage_history_thread:
+                    store.usage_history_thread.join(2)
+
+    def test_deployment_pause_blocks_persisted_and_manual_enable_but_allows_restore(self):
+        self.remove()
+        self.rotation.enabled = True
+        self.rotation.resume_after_network = True
+        self.rotation.save()
+        with patch.object(app, "ROTATION_REMOVALS_BLOCKED", True):
+            loaded = app.RotationStore()
+            self.assertFalse(loaded.enabled)
+            self.assertFalse(loaded.resume_after_network)
+            with self.assertRaisesRegex(app.APIError, "AUTO_ROTATION_ENABLED=false"):
+                loaded.set_enabled(True)
+            loaded.run(self.client, [], self.accounts, 161)
+            self.assertIn(10, self.client.groups[1])
+
+    def test_overload_from_other_group_does_not_block_healthy_target_group(self):
+        self.rotation.enabled = True
+        self.rotation.started_at = 0
+        strategies = [dict(self.rotation.strategies[0], group_ids=[10, 20])]
+        self.rotation.set_settings(strategies, False, self.rotation.probe_model, self.rotation.settings_revision)
+        self.client.groups[2].add(20)
+        self.accounts["2"]["group_ids"] = [10, 20]
+        first = dict(self.error, account_id=2, group_id=20, id=2, created_at="1970-01-01T00:01:38Z")
+        second = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        self.rotation.run(self.client, [first, second], self.accounts, 100)
+        self.assertNotIn(10, self.client.groups[1])
 
     def test_manual_disable_cancels_network_auto_resume(self):
         self.rotation.enabled = True
@@ -1187,6 +1303,30 @@ class OpsRegressionTests(unittest.TestCase):
             self.assertFalse(result["rotation"]["active"])
             code, status = request("GET", "/api/status")
             self.assertEqual(status["group_stats"]["account_ids_by_group"]["10"], ["1"])
+
+    def test_remote_bind_requires_verified_operator_identity(self):
+        handler = object.__new__(app.Handler)
+        handler.headers = {}
+        with patch.object(app, "REMOTE_BIND_REQUIRES_OPERATOR", True), \
+             patch.object(app, "AUDIT_PROXY_SECRET", ""):
+            with self.assertRaisesRegex(ValueError, "远程监听必须配置"):
+                handler.operator()
+
+    def test_remote_reads_require_verified_proxy_but_local_healthcheck_works(self):
+        handler = object.__new__(app.Handler)
+        handler.headers = {"Host": "localhost:8095"}
+        handler.client_address = ("127.0.0.1", 12345)
+        with patch.object(app, "REMOTE_BIND_REQUIRES_OPERATOR", True), \
+             patch.object(app, "AUDIT_PROXY_SECRET", "x" * 32), \
+             patch.object(handler, "send_json", side_effect=lambda status, *args: status), \
+             patch.object(handler, "send_status", return_value=200):
+            handler.path = "/api/status"
+            self.assertEqual(handler.do_GET(), 403)
+            handler.path = "/health"
+            self.assertEqual(handler.do_GET(), 503)
+            handler.path = "/api/status"
+            handler.headers.update({"X-Ops-Operator": "operator-a", "X-Ops-Proxy-Secret": "x" * 32})
+            self.assertEqual(handler.do_GET(), 200)
 
 
 if __name__ == "__main__":
