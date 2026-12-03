@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'monitor-v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,6 +15,7 @@ defaults:
 
 jobs:
   release:
+    if: startsWith(github.ref, 'refs/tags/monitor-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
