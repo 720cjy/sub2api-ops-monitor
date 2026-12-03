@@ -3,6 +3,14 @@ services:
     build: .
     container_name: sub2api-ops-monitor
     restart: unless-stopped
+    user: "${OPS_MONITOR_UID:-10001}:${OPS_MONITOR_GID:-10001}"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     volumes:
       - ./data:/app/data
     ports:
@@ -12,6 +20,7 @@ services:
       SUB2API_ADMIN_API_KEY: ${SUB2API_ADMIN_API_KEY:?set SUB2API_ADMIN_API_KEY}
       OPS_MONITOR_PORT: 8095
       OPS_MONITOR_BIND_HOST: 0.0.0.0
+      OPS_AUDIT_PROXY_SECRET: ${OPS_AUDIT_PROXY_SECRET:?set a random proxy secret for remote container binding}
       OPS_MONITOR_ALLOWED_HOSTS: ${OPS_MONITOR_ALLOWED_HOSTS:-}
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-30}
       OPS_PAGE_SIZE: ${OPS_PAGE_SIZE:-500}
@@ -19,8 +28,19 @@ services:
       OPS_MAX_API_PAGES: ${OPS_MAX_API_PAGES:-300}
       OPS_MAX_WINDOW_ROWS: ${OPS_MAX_WINDOW_ROWS:-1000000}
       HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-15}
-      AUTO_ROTATION_ENABLED: ${AUTO_ROTATION_ENABLED:-true}
+      ROTATION_CAPABILITY_CACHE_SECONDS: ${ROTATION_CAPABILITY_CACHE_SECONDS:-60}
+      ROTATION_CAPABILITY_RETRY_SECONDS: ${ROTATION_CAPABILITY_RETRY_SECONDS:-30}
+      AUTO_ROTATION_ENABLED: ${AUTO_ROTATION_ENABLED:-false}
       AUTO_ROTATION_BOOTSTRAP: ${AUTO_ROTATION_BOOTSTRAP:-baseline}
       AUTO_ROTATION_STATE_FILE: ${AUTO_ROTATION_STATE_FILE:-./data/auto-rotation.json}
+      SUB2API_ROTATION_MODE: ${SUB2API_ROTATION_MODE:-receipts}
+      SUB2API_ATOMIC_GROUP_PATH: ${SUB2API_ATOMIC_GROUP_PATH:-}
+      MIN_GROUP_MODEL_CAPACITY: ${MIN_GROUP_MODEL_CAPACITY:-1}
       ROTATION_PROBE_ENABLED: ${ROTATION_PROBE_ENABLED:-true}
       ROTATION_PROBE_MODEL: ${ROTATION_PROBE_MODEL:-gpt-6-sol}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

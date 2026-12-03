@@ -4,8 +4,14 @@
 from __future__ import annotations
 
 import json
+import fcntl
+import ipaddress
+import math
+import tempfile
 import os
+import re
 import gzip
+import hashlib
 import secrets
 import ssl
 import threading
@@ -15,9 +21,12 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+import quality
 
 ROOT = Path(__file__).resolve().parent
 
@@ -29,6 +38,7 @@ BIND_HOST = os.getenv("OPS_MONITOR_BIND_HOST", "127.0.0.1")
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_HOSTS.update(host.strip() for host in os.getenv("OPS_MONITOR_ALLOWED_HOSTS", "").split(",") if host.strip())
 WRITE_TOKEN = secrets.token_urlsafe(32)
+AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
 POLL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "30")))
@@ -36,11 +46,14 @@ PAGE_SIZE = max(10, min(500, int(os.getenv("OPS_PAGE_SIZE", "500"))))
 DATA_RETENTION_HOURS = max(24, int(os.getenv("OPS_DATA_RETENTION_HOURS", "168")))
 MAX_API_PAGES = max(1, int(os.getenv("OPS_MAX_API_PAGES", "300")))
 TIMEOUT = max(3, int(os.getenv("HTTP_TIMEOUT_SECONDS", "15")))
+ROTATION_CAPABILITY_CACHE_SECONDS = max(5, int(os.getenv("ROTATION_CAPABILITY_CACHE_SECONDS", "60")))
+ROTATION_CAPABILITY_RETRY_SECONDS = max(5, int(os.getenv("ROTATION_CAPABILITY_RETRY_SECONDS", "30")))
 # Upper bound of rows sent to the browser per list for the selected time range.
 MAX_WINDOW_ROWS = max(100, int(os.getenv("OPS_MAX_WINDOW_ROWS", "1000000")))
 HISTORY_DAYS = max(1, DATA_RETENTION_HOURS // 24)
 EVENTS_LIMIT = 300
 AUTO_ROTATION_ENABLED = os.getenv("AUTO_ROTATION_ENABLED", "true").lower() == "true"
+ROTATION_REMOVALS_BLOCKED = os.getenv("AUTO_ROTATION_ENABLED", "").strip().lower() == "false"
 AUTO_ROTATION_STATE_FILE = Path(os.getenv("AUTO_ROTATION_STATE_FILE", "./data/auto-rotation.json"))
 AUTO_ROTATION_BOOTSTRAP = os.getenv("AUTO_ROTATION_BOOTSTRAP", "baseline").lower()
 PROBE_ENABLED = os.getenv("ROTATION_PROBE_ENABLED", "true").lower() == "true"
@@ -59,8 +72,43 @@ ROTATION_ERROR_PATTERNS = (
 )
 DEFAULT_STRATEGY_ID = "default-upstream"
 MAX_QUARANTINE_RATIO = 0.8
+MIN_GROUP_MODEL_CAPACITY = max(1, int(os.getenv("MIN_GROUP_MODEL_CAPACITY", "1")))
+GROUP_MUTATION_PATH = os.getenv("SUB2API_ATOMIC_GROUP_PATH", "").strip()
+STOCK_ROTATION = os.getenv("SUB2API_ROTATION_MODE", "receipts") == "stock"
+
+
+def is_loopback_bind(host: str) -> bool:
+    normalized = host.strip().lower().strip("[]")
+    if normalized in {"localhost", "localhost."}:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+REMOTE_BIND_REQUIRES_OPERATOR = not is_loopback_bind(BIND_HOST)
+
+
+def atomic_group_path_ready() -> bool:
+    return GROUP_MUTATION_PATH == "/api/v1/admin/accounts/{account_id}/group-memberships"
+
+
+ROTATION_API = "/api/v1/admin/rotation"
+ROTATION_PROTOCOL = "membership-receipts-v1"
+ERROR_LOOKBACK_SECONDS = 600
+
 
 SENSITIVE_KEYS = {"api_key", "user_id", "user_email", "request_id", "trace_id"}
+CREDENTIAL_FIELD = re.compile(
+    r"(?:(?:x|admin|sub2api[-_ ]?admin)[-_ ]?)?api[-_ ]?key|"
+    r"(?:x[-_ ]?)?(?:access|refresh|id|auth|ops|session|bearer)?[-_ ]?token|"
+    r"(?:client[-_ ]?)?secret|(?:proxy[-_ ]?)?authorization|(?:set[-_ ]?)?cookie|"
+    r"password|passwd|credentials?|private[-_ ]?key|(?:aws[-_ ]?)?secret[-_ ]?(?:access[-_ ]?)?key|"
+    r"x[-_ ]?ops[-_ ]?proxy[-_ ]?secret", re.I)
+CREDENTIAL_ASSIGNMENT = re.compile(
+    r"""(?<![\w])(?:["']?)(?:""" + CREDENTIAL_FIELD.pattern + r""")(?:\\?["'])?\s*[:=]\s*""", re.I)
+STRUCTURED_BODY = re.compile(r"""\{\s*["'}]|\[\s*["'{\[]""")
 ENDPOINTS = {
     "upstream": "/api/v1/admin/ops/upstream-errors",
     "request": "/api/v1/admin/ops/request-errors",
@@ -69,18 +117,49 @@ ENDPOINTS = {
 LIST_FIELDS = {"upstream": "upstream_errors", "request": "request_errors", "logs": "request_logs"}
 META_FIELDS = (
     "ready", "connected", "updated_at", "last_success_at", "last_error",
-    "account_stats", "group_stats", "summary", "history", "sources", "poll_interval_seconds",
+    "account_stats", "group_stats", "summary", "history", "sources", "poll_interval_seconds", "retention_hours",
 )
 
 
-def redact_text(value: str) -> str:
-    """Remove common credential forms before text reaches the dashboard."""
-    import re
+def redact_text(value: Any, depth: int = 0) -> str:
+    """Scrub structured error bodies before serializing them or persisting their text."""
+    if depth > 24:
+        return "[REDACTED]"
+    if isinstance(value, (dict, list)):
+        return json.dumps(sanitize(value, depth=depth), ensure_ascii=False)
+    text = str(value)
+    parts = []
+    offset = 0
+    body = STRUCTURED_BODY.search(text) if "{" in text or "[" in text else None
+    while body:
+        prefix = text[offset:body.start()]
+        parts.append(redact_plain_text(prefix))
+        if CREDENTIAL_ASSIGNMENT.search(prefix):
+            return "".join(parts)
+        try:
+            parsed, offset = json.JSONDecoder().raw_decode(text, body.start())
+        except (ValueError, RecursionError):
+            # A truncated body may end inside an arbitrarily long credential value.
+            parts.append("[REDACTED]")
+            return "".join(parts)
+        parts.append(json.dumps(sanitize(parsed, depth + 1), ensure_ascii=False))
+        body = STRUCTURED_BODY.search(text, offset)
+    parts.append(redact_plain_text(text[offset:]))
+    return "".join(parts)
 
-    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", value)
+
+def redact_plain_text(text: str) -> str:
+    for secret in (API_KEY, AUDIT_PROXY_SECRET):
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    match = CREDENTIAL_ASSIGNMENT.search(text)
+    if match:
+        # Free-form fields have no reliable end-of-value delimiter.
+        text = text[:match.end()] + "[REDACTED]"
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", text)
     text = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "sk-[REDACTED]", text)
     text = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "AKIA[REDACTED]", text)
-    text = re.sub(r"(?i)(api[_ -]?key|access[_ -]?token|token|secret|password)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", text)
+    text = re.sub(r"\badm_sc_[A-Za-z0-9_-]+\b", "adm_sc_[REDACTED]", text)
     return text
 
 
@@ -97,17 +176,19 @@ def friendly_error(value: Any) -> str:
     return message
 
 
-def sanitize(value: Any, key: str = "") -> Any:
+def sanitize(value: Any, depth: int = 0) -> Any:
+    if depth > 24:
+        return "[REDACTED]"
     if isinstance(value, dict):
         return {
-            name: sanitize(item, name)
+            name: sanitize(item, depth + 1)
             for name, item in value.items()
-            if name.lower() not in SENSITIVE_KEYS
+            if str(name).lower() not in SENSITIVE_KEYS and not CREDENTIAL_FIELD.fullmatch(str(name))
         }
     if isinstance(value, list):
-        return [sanitize(item, key) for item in value]
+        return [sanitize(item, depth + 1) for item in value]
     if isinstance(value, str):
-        return redact_text(value)
+        return redact_text(value, depth)
     return value
 
 
@@ -159,34 +240,97 @@ class APIError(RuntimeError):
     pass
 
 
+class OperationNotRecorded(APIError):
+    """Lookup found no receipt. This alone cannot establish the outcome of a write."""
+
+
+class RotationConflict(RuntimeError):
+    """The submitted operation refers to an older version of the dashboard state."""
+
+
+class RotationStorageError(RuntimeError):
+    """Rotation decisions cannot currently be persisted safely."""
+
+
+class RejectedWrite(APIError):
+    """A terminal rejection, or an explicit server backoff for this operation."""
+
+    def __init__(self, message: str, status: int = 409, retry_after: float = 0, *,
+                 recorded: bool = False) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.recorded = recorded
+
+
 class AccountNotFound(APIError):
     pass
 
 
+class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward a management key to a different origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        original = urllib.parse.urlsplit(req.full_url)
+        if (target.scheme, target.netloc) != (original.scheme, original.netloc):
+            raise urllib.error.HTTPError(req.full_url, code, "跨来源跳转已拒绝", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Client:
-    def __init__(self, base_url: str, api_key: str) -> None:
+    _capability_cache_lock = threading.Lock()
+    _capability_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def __init__(self, base_url: str, api_key: str, *, shared_cache: bool = False) -> None:
         if not base_url:
             raise APIError("未配置 SUB2API_BASE_URL")
-        parsed = urllib.parse.urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise APIError("SUB2API_BASE_URL 必须是完整的 http(s) 地址")
+        try:
+            parsed = urllib.parse.urlsplit(base_url)
+            host = parsed.hostname
+            parsed.port  # Validate the port before opening any request.
+        except ValueError:
+            raise APIError("SUB2API_BASE_URL 格式无效") from None
+        if parsed.scheme not in {"http", "https"} or not host or parsed.username is not None or parsed.query or parsed.fragment:
+            raise APIError("SUB2API_BASE_URL 必须是完整的 http(s) 服务地址")
+        self.keyed_http = bool(api_key and parsed.scheme == "http")
+        if self.keyed_http:
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = host.lower() in {"localhost", "localhost."}
+            if not loopback:
+                raise APIError("携带管理密钥访问远程 Sub2API 必须使用 HTTPS")
+        self.rotation_caps_error = ""
+        self.rotation_caps = None
+        self.rotation_caps_checked_at = 0.0
+        self.rotation_caps_retry_at = 0.0
+        self.shared_cache = shared_cache
         self.base_url, self.api_key = base_url, api_key
+
+    def _capability_cache_key(self) -> tuple[str, str]:
+        return self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest()
 
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/json", "User-Agent": "sub2api-ops-monitor/1.0", **({"x-api-key": self.api_key} if self.api_key else {})}
 
     def _urlopen(self, request: urllib.request.Request):
+        # urllib otherwise copies x-api-key when following a redirect.
+        handlers = [SameOriginRedirect, urllib.request.HTTPSHandler(context=SSL_CONTEXT)]
+        if self.keyed_http:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         last_error = None
         for attempt in range(2):
             try:
-                return urllib.request.urlopen(request, timeout=TIMEOUT, context=SSL_CONTEXT)
+                return opener.open(request, timeout=TIMEOUT)
             except urllib.error.HTTPError:
                 raise
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 detail = str(getattr(exc, "reason", exc)).lower()
                 transient = any(token in detail for token in ("ssl", "eof", "timeout", "timed out", "connection reset", "unexpected"))
-                if attempt == 0 and transient and request.get_method() != "PUT":
+                if attempt == 0 and transient and request.get_method() in {"GET", "HEAD"}:
                     time.sleep(0.25)
                     continue
                 raise
@@ -198,11 +342,19 @@ class Client:
             query_values.update(extra_query)
         request = urllib.request.Request(f"{self.base_url}{path}?{urllib.parse.urlencode(query_values)}", headers=self._headers(), method="GET")
         try:
-            # Use the system proxy configuration instead of disabling it.
             with self._urlopen(request) as response:
                 body = response.read(8 * 1024 * 1024)
         except urllib.error.HTTPError as exc:
-            detail = redact_text(exc.read(500).decode("utf-8", "replace"))
+            raw_error = exc.read(500).decode("utf-8", "replace")
+            if exc.code == 404 and path.startswith(f"{ROTATION_API}/operations/"):
+                try:
+                    result = unwrap(json.loads(raw_error))
+                except json.JSONDecodeError:
+                    result = None
+                if (isinstance(result, dict) and result.get("status") == "not_received"
+                        and result.get("operation_id") == path.rsplit("/", 1)[1]):
+                    raise OperationNotRecorded("主站尚无此操作的回执") from None
+            detail = redact_text(raw_error)
             raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
@@ -245,7 +397,15 @@ class Client:
                 body = response.read(8 * 1024 * 1024)
         except urllib.error.HTTPError as exc:
             detail = redact_text(exc.read(500).decode("utf-8", "replace"))
-            raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
+            error = f"HTTP {exc.code} {path}: {detail}"
+            if 400 <= exc.code < 500 and exc.code != 408:
+                retry = str(exc.headers.get("Retry-After", ""))
+                try:
+                    delay = float(int(retry)) if retry.isascii() and retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+                except (ValueError, TypeError, OverflowError):
+                    delay = 60
+                raise RejectedWrite(error, exc.code, delay) from None
+            raise APIError(error) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise APIError(f"请求失败 {path}: {reason}") from None
@@ -254,19 +414,128 @@ class Client:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise APIError(f"{path} 返回了无效 JSON: {exc}") from None
 
-    def probe_account(self, account_id: str, model: str) -> None:
+    def check_rotation_support(self, probe: bool, action: str = "remove") -> None:
+        if not atomic_group_path_ready():
+            raise APIError("缺少原子分组接口")
+        checked_at = time.monotonic()
+        cache_key = self._capability_cache_key()
+        cached_value = None
+        if self.shared_cache:
+            with self._capability_cache_lock:
+                cached_value = self._capability_cache.get(cache_key)
+        if cached_value:
+            self.rotation_caps = cached_value.get("caps")
+            self.rotation_caps_checked_at = float(cached_value.get("checked_at", 0))
+            self.rotation_caps_error = str(cached_value.get("error") or "")
+            self.rotation_caps_retry_at = float(cached_value.get("retry_at", 0))
+        if self.rotation_caps_error and checked_at < self.rotation_caps_retry_at:
+            raise APIError(self.rotation_caps_error)
+        cached = self.rotation_caps is not None and checked_at - self.rotation_caps_checked_at < ROTATION_CAPABILITY_CACHE_SECONDS
+        if not cached:
+            try:
+                self.rotation_caps = unwrap(self.get(f"{ROTATION_API}/capabilities"))
+            except APIError as exc:
+                self.rotation_caps_error = friendly_error(exc)
+                self.rotation_caps_retry_at = checked_at + ROTATION_CAPABILITY_RETRY_SECONDS
+                if self.shared_cache:
+                    with self._capability_cache_lock:
+                        self._capability_cache[cache_key] = {"caps": None, "checked_at": 0, "error": self.rotation_caps_error, "retry_at": self.rotation_caps_retry_at}
+                raise
+            self.rotation_caps_checked_at = checked_at
+            self.rotation_caps_error = ""
+            self.rotation_caps_retry_at = 0
+            if self.shared_cache:
+                with self._capability_cache_lock:
+                    self._capability_cache[cache_key] = {"caps": self.rotation_caps, "checked_at": checked_at, "error": "", "retry_at": 0}
+        caps = self.rotation_caps
+        required = ["lookup"]
+        if action != "lookup":
+            required.append("conditional_restore")
+        if action == "remove":
+            required.extend(("remove", "capacity_guard"))
+        if probe and action != "lookup":
+            required.append("readonly_probe")
+        if (not isinstance(caps, dict) or caps.get("protocol") != ROTATION_PROTOCOL
+                or any(caps.get(field) is not True for field in required)):
+            raise APIError("主站未确认当前密钥的轮换协议、权限或只读探活能力")
+
+    def change_group(self, account_id: str, command: dict[str, Any]) -> Any:
+        self.check_rotation_support(False, "restore" if command["member"] else "remove")
+        return unwrap(self.post(GROUP_MUTATION_PATH.format(account_id=account_id), command))
+
+    def operation_result(self, operation_id: str) -> Any:
+        result = unwrap(self.get(f"{ROTATION_API}/operations/{operation_id}"))
+        if isinstance(result, dict) and result.get("operation_id") == operation_id and result.get("status") == "not_received":
+            raise OperationNotRecorded("主站尚无此操作的回执")
+        return result
+
+    def probe_account(self, operation_id: str, model: str) -> None:
         if not model:
             raise APIError("未选择探活模型")
-        result = self.post(f"/api/v1/admin/accounts/{account_id}/test", {"model_id": model})
-        # Sub2API versions differ in their response envelope. Treat explicit
-        # failure fields as a failed probe while accepting a normal 2xx body.
-        body = unwrap(result)
-        if isinstance(body, dict):
-            success = body.get("success")
-            status = str(body.get("status") or "").lower()
-            if success is False or status in {"error", "failed", "failure"} or body.get("error"):
-                detail = body.get("error") or body.get("message") or "探活返回失败"
-                raise APIError(redact_text(str(detail)))
+        path = f"{ROTATION_API}/operations/{operation_id}/probe"
+        request = urllib.request.Request(
+            f"{self.base_url}{path}", data=json.dumps({"model_id": model}).encode("utf-8"),
+            headers={"Accept": "text/event-stream, application/json", "Content-Type": "application/json",
+                     "User-Agent": "sub2api-ops-monitor/1.0", **({"x-api-key": self.api_key} if self.api_key else {})},
+            method="POST",
+        )
+        try:
+            with self._urlopen(request) as response:
+                content_type = response.headers.get("Content-Type", "")
+                raw = response.read(8 * 1024 * 1024 + 1)
+        except urllib.error.HTTPError as exc:
+            detail = redact_text(exc.read(500).decode("utf-8", "replace"))
+            raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise APIError(f"探活连接失败 {path}: {friendly_error(getattr(exc, 'reason', exc))}") from None
+        if len(raw) > 8 * 1024 * 1024:
+            raise APIError("探活响应过大，未确认结果")
+        try:
+            body = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise APIError("探活响应编码无效") from None
+        if "text/event-stream" in content_type.lower() or body.lstrip().startswith(("data:", "event:")):
+            event_type = ""
+            saw_content = False
+            for line in body.splitlines():
+                if not line:
+                    event_type = ""
+                    continue
+                if line.startswith("event:"):
+                    event_type = line[6:].strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                kind = str(event.get("type") or event_type).lower()
+                if kind == "error" or event.get("success") is False:
+                    raise APIError(redact_text(str(event.get("error") or event.get("message") or "探活失败")))
+                if kind in {"content", "content_block_delta", "message_delta", "text"}:
+                    delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
+                    content = event.get("text") or event.get("content") or delta.get("text") or delta.get("content")
+                    if isinstance(content, str) and content.strip() not in {"", "(empty response)"}:
+                        saw_content = True
+                if kind in {"test_complete", "complete", "done", "message_stop"}:
+                    if event.get("success") is True or ("success" not in event and saw_content):
+                        if not saw_content:
+                            raise APIError("探活没有返回有效内容")
+                        return
+                    raise APIError("探活未确认成功")
+            raise APIError("探活响应缺少成功结束事件")
+        try:
+            result = unwrap(json.loads(body))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise APIError("探活返回了无效 JSON") from None
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise APIError(redact_text(str(result.get("error") or result.get("message") or "探活未确认成功"))
+                           if isinstance(result, dict) else "探活未确认成功")
+        content = result.get("text") or result.get("content")
+        if not isinstance(content, str) or content.strip() in {"", "(empty response)"}:
+            raise APIError("探活没有返回有效内容")
 
     def page(self, path: str, start: datetime, end: datetime, number: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
         raw = self.get(path, {"page": str(number), "start_time": utc_iso(start), "end_time": utc_iso(end)})
@@ -327,6 +596,31 @@ class Client:
                 break
         raise APIError(f"{path} 历史分页未读取完整")
 
+    def usage_window(self, start: datetime, end: datetime, on_page: Any) -> None:
+        """Read paginated usage rows; the API filters by local dates, so trim times locally."""
+        path = "/api/v1/admin/usage"
+        local_start = start.astimezone(timezone.utc)
+        local_end = (end - timedelta(microseconds=1)).astimezone(timezone.utc)
+        query = {
+            "start_date": local_start.date().isoformat(),
+            "end_date": local_end.date().isoformat(), "timezone": "UTC",
+            "sort_by": "created_at", "sort_order": "desc", "exact_total": "false",
+            "page_size": "1000",
+        }
+        for number in range(1, MAX_API_PAGES + 1):
+            raw = self.get(path, dict(query, page=str(number)))
+            batch, meta = rows(raw), page_meta(raw)
+            selected = [item for item in batch
+                        if (ts := parse_time(pick(item, "created_at"))) is not None
+                        and start.timestamp() <= ts < end.timestamp()]
+            if selected:
+                on_page(selected)
+            # created_at desc, including all pages tied at the inclusive lower bound.
+            last = parse_time(batch[-1].get("created_at")) if batch else None
+            if not batch or len(batch) < (meta.get("page_size") or 1000) or (last is not None and last < start.timestamp()):
+                return
+        raise APIError(f"{path} 历史分页未读取完整")
+
 
 def pick(item: dict[str, Any], *keys: str) -> Any:
     for key in keys:
@@ -337,8 +631,45 @@ def pick(item: dict[str, Any], *keys: str) -> Any:
 
 def normalize_error(item: dict[str, Any], source: str) -> dict[str, Any]:
     created = pick(item, "created_at", "occurred_at", "timestamp", "time")
-    message = str(pick(item, "message", "error", "detail", "response_body") or "")
-    return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
+    message = pick(item, "message", "error", "detail", "response_body") or ""
+    return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"), "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
+
+
+def error_dedup_id(error: dict[str, Any]) -> str:
+    request_id = str(error.get("request_id") or "")
+    if request_id:
+        attempt = error.get("attempt_id") or ""
+        return json.dumps(["request", request_id, str(error.get("account_id") or ""),
+                           str(error.get("group_id") or ""), str(attempt)], separators=(",", ":"))
+    error_id = str(error.get("id") or "")
+    if error_id:
+        return f"{error.get('source', 'error')}:{error_id}"
+    fields = ("source", "created_at", "account_id", "group_id", "model", "status_code", "message")
+    fingerprint = hashlib.sha256(json.dumps([error.get(key) for key in fields], ensure_ascii=False,
+                                           default=str).encode("utf-8")).hexdigest()
+    return f"fingerprint:{fingerprint}"
+
+
+def candidate_available(account: dict[str, Any], model: str, current: float) -> bool:
+    """Conservative subset of Sub2API's account scheduling checks."""
+    if account.get("schedulable") is not True or str(account.get("status") or "").lower() != "active":
+        return False
+    for field in ("rate_limit_reset_at", "overload_until", "temp_unschedulable_until"):
+        value = account.get(field)
+        if value:
+            parsed = parse_time(value)
+            if parsed is None or parsed > current:
+                return False
+    if account.get("auto_pause_on_expired") is True:
+        expiry = parse_time(account.get("expires_at"))
+        if expiry is None or expiry <= current:
+            return False
+    blocked = account.get("model_rate_limits") or {}
+    if isinstance(blocked, dict) and model in blocked:
+        until = parse_time(blocked[model])
+        if until is None or until > current:
+            return False
+    return True
 
 
 def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
@@ -348,14 +679,26 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         code = raw_code
     success = item.get("success")
-    kind = str(pick(item, "kind", "result", "status") or "").lower()
-    status = "success" if success is True or kind in {"success", "ok", "completed"} or (isinstance(code, int) and 200 <= code < 400) else "error" if success is False or kind in {"error", "failed", "failure"} or (isinstance(code, int) and code >= 400) else "recorded"
+    kinds = {str(item.get(field) or "").strip().lower() for field in ("kind", "result", "status")}
+    if success is False or kinds & {"error", "failed", "failure", "cancelled", "canceled", "interrupted"}:
+        status = "error"
+    elif success is True or kinds & {"success", "ok", "completed"}:
+        status = "success"
+    else:
+        status = "recorded"
+    explicit = status != "recorded"
+    if not explicit and isinstance(code, int):
+        if 200 <= code < 400:
+            status = "success"
+        elif code >= 400:
+            status = "error"
     created = pick(item, "created_at", "started_at", "timestamp", "time")
     return {
         "id": pick(item, "id"),
         "created_at": created,
         "ts": parse_time(created),
         "status": status,
+        "explicit_outcome": explicit,
         "status_code": code,
         "method": pick(item, "method", "http_method", "request_method"),
         "path": pick(item, "request_path", "path", "endpoint", "url"),
@@ -365,13 +708,35 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
         "group_name": pick(item, "group_name", "group", "group_id"),
         "account_id": pick(item, "account_id"),
         "group_id": pick(item, "group_id"),
+        "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"),
         "request_id": pick(item, "request_id", "trace_id"),
         "user_id": pick(item, "user_id"),
         "duration_ms": pick(item, "duration_ms", "latency_ms", "response_time_ms"),
         "first_token_ms": pick(item, "first_token_ms", "ttft_ms", "first_byte_ms"),
         "completion_tokens": pick(item, "completion_tokens", "output_tokens", "completion_token_count"),
+        "visible_output_tokens": pick(item, "visible_output_tokens"),
+        "first_text_ms": pick(item, "first_text_ms"),
+        "last_text_ms": pick(item, "last_text_ms"),
+        "service_tier": pick(item, "service_tier"),
+        "reasoning_effort": pick(item, "reasoning_effort"),
         "stream": item.get("stream"),
-        "message": redact_text(str(pick(item, "message", "error", "detail", "error_message") or "")),
+        "message": redact_text(pick(item, "message", "error", "detail", "error_message") or ""),
+    }
+
+
+def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
+    """Keep only fields needed to assess Sub2API's displayed output TPS."""
+    created = pick(item, "created_at")
+    return {
+        "id": pick(item, "id"), "request_id": pick(item, "request_id"),
+        "created_at": created, "ts": parse_time(created), "status": "success",
+        "account_id": pick(item, "account_id"),
+        "model": pick(item, "model"), "stream": item.get("stream"),
+        "service_tier": pick(item, "service_tier"),
+        "reasoning_effort": pick(item, "reasoning_effort"),
+        "first_token_ms": pick(item, "first_token_ms"),
+        "output_tokens": pick(item, "output_tokens"),
+        "duration_ms": pick(item, "duration_ms"),
     }
 
 
@@ -408,101 +773,338 @@ def in_window(item: dict[str, Any], start: float | None, end: float | None) -> b
     return not (end is not None and ts > end)
 
 
+def default_strategies(cooldowns: list[int] | None = None) -> list[dict[str, Any]]:
+    return [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "platforms": ["openai"],
+             "group_ids": [], "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS),
+             "cooldowns": list(COOLDOWN_SECONDS) if cooldowns is None else cooldowns}]
+
+
 class RotationStore:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.started_at = time.time()
         self.enabled = AUTO_ROTATION_ENABLED
+        self.resume_after_network = False
         self.cooldowns = list(COOLDOWN_SECONDS)
-        self.seen_error_ids: set[str] = set()
+        self.seen_error_ids: dict[str, float] = {}
         self.entries: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
         self.probe_enabled = PROBE_ENABLED
         self.probe_model = PROBE_MODEL if PROBE_MODEL in PROBE_MODELS else PROBE_MODELS[0]
-        self.strategies = [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS), "cooldowns": list(COOLDOWN_SECONDS)}]
+        self.strategies = default_strategies()
+        self.recent_failures = {}
+        self.capability_error = "等待核验主站轮换能力"
+        self.restore_error = "等待核验主站恢复能力"
+        self.baseline_complete = False
+        self.storage_error = ""
+        self.last_persisted_at = ""
+        self.reload_required = False
+        self.file_signature = None
         self.load()
 
     def load(self) -> None:
         try:
-            raw = json.loads(AUTO_ROTATION_STATE_FILE.read_text(encoding="utf-8"))
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            with AUTO_ROTATION_STATE_FILE.open(encoding="utf-8") as source:
+                raw = json.load(source)
+                signature = self.signature(os.fstat(source.fileno()))
+            self.validate_state(raw)
+        except FileNotFoundError:
+            if self.reload_required:
+                self.storage_error = "轮换状态文件缺失，请恢复有效备份"
             return
-        self.seen_error_ids = {str(item) for item in raw.get("seen_error_ids", [])}
-        if isinstance(raw.get("enabled"), bool):
-            self.enabled = raw["enabled"]
-        if isinstance(raw.get("cooldowns"), list) and 1 <= len(raw["cooldowns"]) <= 8:
-            self.cooldowns = [max(60, int(item)) for item in raw["cooldowns"]]
-        self.entries = {str(key): value for key, value in (raw.get("entries") or {}).items() if isinstance(value, dict)}
-        self.events = [item for item in (raw.get("events") or []) if isinstance(item, dict)][-EVENTS_LIMIT:]
-        if isinstance(raw.get("probe_enabled"), bool):
-            self.probe_enabled = raw["probe_enabled"]
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            self.reload_required = True
+            self.storage_error = "轮换状态文件无法读取或格式无效，请检查权限并恢复有效文件"
+            return
+        seen = raw.get("seen_error_ids", {})
+        self.seen_error_ids = seen if isinstance(seen, dict) else dict.fromkeys(map(str, seen), time.time())
+        self.baseline_complete = raw.get("baseline_complete", bool(self.seen_error_ids))
+        self.enabled = not ROTATION_REMOVALS_BLOCKED and raw.get("enabled", AUTO_ROTATION_ENABLED)
+        self.resume_after_network = not ROTATION_REMOVALS_BLOCKED and raw.get("resume_after_network", False)
+        self.cooldowns = raw.get("cooldowns", list(COOLDOWN_SECONDS))
+        self.started_at = raw.get("enabled_since", self.started_at)
+        self.file_signature = signature
+        self.recent_failures = raw.get("recent_failures", {})
+        self.entries = raw["entries"]
+        removed = {(str(e.get("account_id")), str(e.get("group_id")), e.get("restore_at"))
+                   for e in raw.get("events", []) if e.get("action") == "removed"
+                   and isinstance(e.get("restore_at"), (int, float))}
+        for entry in self.entries.values():
+            for field in ("last_error", "review_reason", "last_restore_error"):
+                if field in entry:
+                    entry[field] = redact_text(entry[field])
+            if STOCK_ROTATION and entry["status"] != "ready" and entry.get("remove_command"):
+                entry.setdefault("review_reason", "原子接口操作需要原协议核对，请人工确认")
+            elif entry["status"] != "ready" and not entry.get("remove_command"):
+                key = (str(entry["account_id"]), str(entry["group_id"]), entry["restore_at"])
+                if STOCK_ROTATION and entry["status"] == "quarantined" and (
+                    entry.get("stock_removed") is True or key in removed
+                ):
+                    # Keep prior uncertainty. An old successful remove event can adopt an
+                    # in-flight entry from the single stopped writer's state file.
+                    entry["stock_removed"] = True
+                    if entry.get("restore_pending_groups") is not None:
+                        entry.setdefault("review_reason", "存在未确认的旧恢复写入，请人工核对")
+                else:
+                    entry["review_reason"] = "缺少可核对的移出记录，请人工核对"
+        self.events = sanitize(raw.get("events", [])[-EVENTS_LIMIT:])
+        self.probe_enabled = raw.get("probe_enabled", PROBE_ENABLED)
         if raw.get("probe_model") in PROBE_MODELS:
             self.probe_model = raw["probe_model"]
-        strategies_present = isinstance(raw.get("strategies"), list)
-        if strategies_present:
-            self.strategies = raw["strategies"]
-        else:
-            # Persist the built-in strategy when loading a state file created
-            # before custom strategies were introduced.
+        self.strategies = raw["strategies"] if "strategies" in raw else default_strategies()
+        self.reload_required = False
+        self.storage_error = ""
+
+    @staticmethod
+    def validate_state(raw: Any) -> None:
+        def require(condition: bool) -> None:
+            if not condition:
+                raise ValueError("轮换状态格式无效")
+
+        def tiers(values: Any) -> bool:
+            return isinstance(values, list) and bool(values) and all(
+                type(value) is int and value > 0 for value in values)
+
+        require(isinstance(raw, dict) and isinstance(raw.get("entries"), dict))
+        for field in ("enabled", "resume_after_network", "probe_enabled", "baseline_complete"):
+            require(field not in raw or isinstance(raw[field], bool))
+        require("enabled_since" not in raw or type(raw["enabled_since"]) in (int, float) and math.isfinite(raw["enabled_since"]))
+        seen = raw.get("seen_error_ids", {})
+        require(isinstance(seen, list) or isinstance(seen, dict) and all(type(v) in (float, int) and math.isfinite(v) for v in seen.values()))
+        for field in ("events", "strategies"):
+            require(field not in raw or isinstance(raw[field], list))
+        require(isinstance(raw.get("recent_failures", {}), dict))
+        for scope, failures in raw.get("recent_failures", {}).items():
+            require(isinstance(scope, str) and isinstance(failures, dict))
+            require(all(type(ts) in (int, float) and math.isfinite(ts) for ts in failures.values()))
+        require(all(isinstance(event, dict) for event in raw.get("events", [])))
+        require("cooldowns" not in raw or tiers(raw["cooldowns"]))
+        for strategy in raw.get("strategies", []):
+            require(isinstance(strategy, dict) and tiers(strategy["cooldowns"]))
+            for field in ("platforms", "group_ids", "status_codes", "keywords"):
+                require(isinstance(strategy.get(field, []), list))
+        for key, entry in raw["entries"].items():
+            require(isinstance(entry, dict) and key == f"{entry['account_id']}:{entry['group_id']}")
+            require(int(entry["account_id"]) > 0 and int(entry["group_id"]) > 0)
+            require(entry["status"] in ("ready", "quarantine_pending", "quarantined"))
+            require(isinstance(entry.get("errors"), list))
+            require(all(isinstance(e, dict) and math.isfinite(float(e["at"])) for e in entry["errors"]))
+            if entry["status"] != "ready":
+                require(math.isfinite(float(entry["restore_at"])))
+            if "cooldown_levels" in entry:
+                require(int(entry["cooldown_levels"]) > 0)
+            for field in ("restored_at", "restore_retry_at", "remove_retry_at", "pending_since", "last_restore_failure_at"):
+                require(field not in entry or math.isfinite(float(entry[field])))
+            require("stock_removed" not in entry or isinstance(entry["stock_removed"], bool))
+            for field in ("pending_groups", "restore_pending_groups", "stock_remaining_groups"):
+                require(field not in entry or isinstance(entry[field], list) and all(
+                    type(group) is int and group > 0 for group in entry[field]))
+            for field, member in (("remove_command", False), ("restore_command", True)):
+                if field not in entry:
+                    continue
+                command = entry[field]
+                require(isinstance(command, dict) and command.get("member") is member and
+                        command.get("group_id") == entry["group_id"] and isinstance(command.get("operation_id"), str)
+                        and len(command["operation_id"]) == 32 and all(c in "0123456789abcdef" for c in command["operation_id"]))
+                if member:
+                    require(command.get("restore_of") == entry["remove_command"]["operation_id"] and
+                            command.get("expected_membership_version") == entry.get("membership_version"))
+                else:
+                    require(math.isfinite(float(command["expires_at"])))
+            if "retry_at" in entry:
+                require(math.isfinite(float(entry["retry_at"])))
+            if entry["status"] == "quarantine_pending":
+                require(bool(entry["errors"]) and ("pending_groups" in entry or "remove_command" in entry) and isinstance(entry.get("decision"), dict))
+                require(all(field in entry["decision"] for field in ("strategy_id", "strategy_name",
+                            "cooldown_level", "cooldown_levels", "account_name", "group_name")))
+
+    @staticmethod
+    def signature(info: os.stat_result) -> tuple[int, int, int, int]:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def verify_file(self) -> None:
+        try:
+            signature = self.signature(AUTO_ROTATION_STATE_FILE.stat())
+        except FileNotFoundError:
+            signature = None
+        except OSError as exc:
+            self.storage_error = "无法检查轮换状态文件，请检查数据目录权限"
+            raise RotationStorageError(self.storage_error) from exc
+        if signature != self.file_signature:
+            self.reload_required = True
+            self.storage_error = "检测到轮换状态文件被外部修改，请核对文件或恢复有效备份"
+            raise RotationStorageError(self.storage_error)
+
+    def ensure_storage(self) -> None:
+        # Called under the rotation lock before every operation that can change membership.
+        if self.reload_required:
+            self.load()
+            if self.reload_required:
+                raise RotationStorageError(self.storage_error)
+        self.verify_file()
+        if self.storage_error:
+            # Keep verified in-memory outcomes across a failed checkpoint.
             self.save()
 
     def save(self) -> None:
+        if self.reload_required:
+            raise RotationStorageError(self.storage_error)
+        self.verify_file()
         self.events = self.events[-EVENTS_LIMIT:]
-        AUTO_ROTATION_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = AUTO_ROTATION_STATE_FILE.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"enabled": self.enabled, "cooldowns": self.cooldowns, "seen_error_ids": sorted(self.seen_error_ids)[-5000:], "entries": self.entries, "events": self.events, "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(AUTO_ROTATION_STATE_FILE)
+        state = {"recent_failures": self.recent_failures, "enabled_since": self.started_at, "enabled": self.enabled, "resume_after_network": self.resume_after_network,
+                 "cooldowns": self.cooldowns, "baseline_complete": self.baseline_complete,
+                 "seen_error_ids": self.seen_error_ids, "entries": self.entries,
+                 "events": self.events, "probe_enabled": self.probe_enabled,
+                 "probe_model": self.probe_model, "strategies": self.strategies}
+        path = AUTO_ROTATION_STATE_FILE
+        temporary = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+                temporary = Path(out.name)
+                json.dump(state, out, ensure_ascii=False, indent=2)
+                out.write("\n")
+                out.flush()
+                os.fsync(out.fileno())
+                signature = self.signature(os.fstat(out.fileno()))
+            self.verify_file()
+            temporary.replace(path)
+            self.file_signature = signature
+            try:
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                # A rename occurred, so callers must not continue with a rolled-back memory copy.
+                self.reload_required = True
+                raise
+        except OSError as exc:
+            self.storage_error = "轮换状态保存失败，请检查数据目录的权限和剩余空间"
+            raise RotationStorageError(self.storage_error) from exc
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.storage_error = ""
+        self.last_persisted_at = now()
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            active = [dict(value, key=key) for key, value in self.entries.items() if value.get("status") == "quarantined"]
+            active = [dict(value, key=key, stock_operation_id=self.review_id(value) if STOCK_ROTATION
+                           and value.get("stock_removed") and not value.get("review_reason") else "")
+                      for key, value in self.entries.items() if value.get("status") == "quarantined"]
             active.sort(key=lambda item: float(item.get("restore_at") or 0))
-            return {"enabled": self.enabled, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies}
+            pending = [dict(entry, key=key, review_id=self.review_id(entry)) for key, entry in self.entries.items()
+                       if entry.get("review_reason") or entry.get("restore_command") or entry["status"] == "quarantine_pending"]
+            return {"restore_error": self.restore_error, "capability_error": self.capability_error, "pending": pending, "storage_error": self.storage_error, "enabled": self.enabled, "network_paused": self.resume_after_network, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "settings_revision": self.settings_revision, "atomic_group_path_configured": atomic_group_path_ready()}
 
-    def toggle(self) -> bool:
+    def check_support(self, client: Client, action: str = "remove") -> None:
+        try:
+            if STOCK_ROTATION:
+                if self.probe_enabled:
+                    raise APIError("兼容模式需要关闭探活，旧测试接口会改变账号状态")
+            else:
+                if not atomic_group_path_ready():
+                    raise APIError("缺少原子分组接口")
+                client.check_rotation_support(self.probe_enabled, action)
+        except APIError as exc:
+            if action == "remove":
+                self.capability_error = friendly_error(exc)
+            elif action == "restore":
+                self.restore_error = friendly_error(exc)
+            raise
+        if action == "remove":
+            self.capability_error = ""
+        elif action == "restore":
+            self.restore_error = ""
+
+    def set_enabled(self, enabled: bool, actor: str = "本机操作") -> bool:
         with self.lock:
-            self.enabled = not self.enabled
+            self.ensure_storage()
+            if type(enabled) is not bool:
+                raise ValueError("请刷新页面并明确选择启用或停用")
+            if enabled and ROTATION_REMOVALS_BLOCKED:
+                raise APIError("部署配置 AUTO_ROTATION_ENABLED=false 已禁止新增静置")
+            if self.enabled == enabled and not self.resume_after_network:
+                return self.enabled
+            if enabled:
+                self.check_support(Client(BASE_URL, API_KEY, shared_cache=True))
+            previous = self.enabled, self.resume_after_network, self.started_at, self.events
+            self.enabled = enabled
+            self.resume_after_network = False
             if self.enabled:
                 self.started_at = time.time()
-            self.events.append({"at": now(), "action": "enabled" if self.enabled else "disabled"})
-            self.save()
+            self.events = [*self.events, {"at": now(), "actor": actor, "action": "enabled" if self.enabled else "disabled", "before": previous[0], "after": self.enabled}]
+            try:
+                self.save()
+            except RotationStorageError:
+                self.enabled, self.resume_after_network, self.started_at, self.events = previous
+                raise
             return self.enabled
 
-    def set_cooldowns(self, values: list[int]) -> None:
-        with self.lock:
-            self.cooldowns = [max(60, int(item)) for item in values if int(item) > 0][:8]
-            self.save()
+    @property
+    def settings_revision(self) -> str:
+        # A restored backup or an older-format file also has a stable revision.
+        fields = [self.strategies, self.cooldowns, self.probe_enabled, self.probe_model]
+        return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
-    def set_probe(self, enabled: bool, model: str) -> None:
+    def set_settings(self, strategies: list[dict[str, Any]], probe_enabled: bool, probe_model: str,
+                     expected_revision: str, actor: str = "本机操作") -> None:
         with self.lock:
-            if model not in PROBE_MODELS:
-                raise ValueError("探活模型不在允许列表中")
-            self.probe_enabled = bool(enabled)
-            self.probe_model = model
-            self.save()
+            self.ensure_storage()
+            if expected_revision != self.settings_revision:
+                raise RotationConflict("策略版本已变化，请放弃旧草稿后按最新设置重新编辑")
+            if STOCK_ROTATION and probe_enabled:
+                raise ValueError("兼容模式需要关闭探活，旧测试接口会改变账号状态")
+            previous = self.strategies, self.cooldowns, self.probe_enabled, self.probe_model, self.events
+            self.strategies = strategies
+            self.cooldowns = list(strategies[0]["cooldowns"]) if strategies else list(COOLDOWN_SECONDS)
+            self.probe_enabled, self.probe_model = probe_enabled, probe_model
+            self.events = [*self.events, {"at": now(), "action": "settings_saved", "actor": actor,
+                           "before": {"strategies": previous[0], "probe_enabled": previous[2], "probe_model": previous[3]},
+                           "after": {"strategies": strategies, "probe_enabled": probe_enabled, "probe_model": probe_model}}]
+            try:
+                self.save()
+            except RotationStorageError:
+                self.strategies, self.cooldowns, self.probe_enabled, self.probe_model, self.events = previous
+                raise
 
-    def set_strategies(self, strategies: list[dict[str, Any]]) -> None:
-        with self.lock:
-            self.strategies = strategies[:20]
-            self.cooldowns = list(self.strategies[0]["cooldowns"]) if self.strategies else list(COOLDOWN_SECONDS)
-            self.save()
-
-    def probe_before_restore(self, client: Client, account_id: str, current: float) -> bool:
+    def probe_before_restore(self, client: Client, entry: dict[str, Any], current: float) -> None:
         if not self.probe_enabled:
-            return True
+            return
+        probe_model = entry.get("model") or self.probe_model
+        event = {"at": now(), "account_id": entry["account_id"], "group_id": entry["group_id"], "probe_model": probe_model}
         try:
-            client.probe_account(account_id, self.probe_model)
+            client.probe_account(entry["remove_command"]["operation_id"], probe_model)
         except APIError as exc:
-            self.events.append({"at": now(), "action": "probe_failed", "account_id": account_id, "reason": f"探活失败（{self.probe_model}）：{friendly_error(exc)}"})
-            return False
-        self.events.append({"at": now(), "action": "probe_succeeded", "account_id": account_id, "reason": f"探活成功（{self.probe_model}）", "probe_model": self.probe_model})
-        return True
+            reason = f"探活失败（{probe_model}）：{friendly_error(exc)}"
+            self.events.append(dict(event, action="probe_failed", reason=reason))
+            entry.update(restore_retry_at=current + 600, last_restore_failure_at=current, last_restore_error=reason)
+            self.save()
+            raise APIError(reason) from exc
+        self.events.append(dict(event, action="probe_succeeded", reason=f"探活成功（{probe_model}）"))
 
     def pause_for_network(self, reason: str) -> None:
         with self.lock:
+            self.ensure_storage()
             if self.enabled:
                 self.enabled = False
+                self.resume_after_network = True
                 self.events.append({"at": now(), "action": "network_paused", "reason": reason})
+                self.save()
+
+    def resume_network(self, current: float) -> None:
+        with self.lock:
+            if self.resume_after_network:
+                self.resume_after_network = False
+                self.enabled = True
+                if self.baseline_complete:
+                    self.started_at = current
+                self.events.append({"at": now(), "action": "network_resumed", "reason": "数据源恢复，重新开始处理新错误"})
                 self.save()
 
     def key(self, account_id: Any, group_id: Any) -> str:
@@ -510,11 +1112,17 @@ class RotationStore:
 
     def match_strategy(self, error: dict[str, Any]) -> dict[str, Any] | None:
         message = str(error.get("message") or "").lower()
+        platform = str(error.get("platform") or "").lower()
+        group_id = str(error.get("group_id") or "")
         try:
             status_code = int(error.get("status_code"))
         except (TypeError, ValueError):
             status_code = None
         for strategy in self.strategies:
+            platforms = {str(value).lower() for value in strategy.get("platforms", [])}
+            group_ids = {str(value) for value in strategy.get("group_ids", [])}
+            if not platforms or platform not in platforms or not group_ids or group_id not in group_ids:
+                continue
             codes = {int(code) for code in strategy.get("status_codes", []) if str(code).strip().isdigit()}
             keywords = [str(word).strip().lower() for word in strategy.get("keywords", []) if str(word).strip()]
             if status_code is not None and status_code in codes and any(word in message for word in keywords):
@@ -525,48 +1133,105 @@ class RotationStore:
         entry["errors"] = [item for item in entry.get("errors", []) if current - float(item.get("at", 0)) < QUIET_RESET_SECONDS]
 
     def baseline(self, errors: list[dict[str, Any]]) -> None:
-        if AUTO_ROTATION_BOOTSTRAP != "baseline" or self.seen_error_ids:
-            return
-        for item in errors:
-            request_id = str(item.get("request_id") or "")
-            error_id = str(item.get("id") or "")
-            if request_id:
-                self.seen_error_ids.add(f"request:{request_id}")
-            elif error_id:
-                self.seen_error_ids.add(f"{item.get('source', 'error')}:{error_id}")
-        self.save()
+        if AUTO_ROTATION_BOOTSTRAP == "baseline" and not self.baseline_complete:
+            self.seen_error_ids.update({error_dedup_id(item): self.started_at for item in errors
+                                        if (parse_time(item.get("created_at")) or 0) < self.started_at})
+            self.baseline_complete = True
 
-    def run(self, client: Client, errors: list[dict[str, Any]], accounts: dict[str, dict[str, Any]], current: float) -> None:
+    def recover(self, client: Client, accounts: dict[str, dict[str, Any]], current: float) -> None:
+        if STOCK_ROTATION:
+            try:
+                self.check_support(client, "restore")
+            except APIError:
+                return
+            self.restore_due(client, accounts, current)
+            return
+        available = set()
+        for action in ("lookup", "restore"):
+            try:
+                self.check_support(client, action)
+                available.add(action)
+            except APIError:
+                continue
+        if "lookup" in available:
+            self.reconcile_pending(client, accounts, current, can_restore="restore" in available)
+        if "restore" in available:
+            self.restore_due(client, accounts, current)
+
+    def run(self, client: Client, errors: list[dict[str, Any]], accounts: dict[str, dict[str, Any]],
+            current: float, allow_new_rotations: bool = True, *, recover: bool = True) -> None:
         with self.lock:
+            self.ensure_storage()
             deferred: set[str] = set()
             try:
-                self.reconcile_quarantine(client, accounts)
-                self.reconcile_restores(client, accounts, current)
-                self.restore_due(client, accounts, current)
+                if recover:
+                    self.recover(client, accounts, current)
+                if ROTATION_REMOVALS_BLOCKED:
+                    self.capability_error = "部署配置已禁止新增静置"
+                    return
+                try:
+                    self.check_support(client)
+                except APIError:
+                    return
+                if not allow_new_rotations:
+                    return
+                self.seen_error_ids = {key: ts for key, ts in self.seen_error_ids.items()
+                                       if ts >= current - ERROR_LOOKBACK_SECONDS - 2}
+                self.baseline(errors)
                 if not self.enabled:
                     return
-                self.baseline(errors)
                 recent = [error for error in errors
                           if (created := parse_time(error.get("created_at"))) is not None
-                          and created >= self.started_at]
-                abnormal_accounts = {
-                    str(error.get("account_id"))
-                    for error in recent
-                    if str(error.get("group_id")) in {
-                        str(group_id) for group_id in group_ids_for(accounts.get(str(error.get("account_id")), {}))
-                    }
-                    and self.match_strategy(error)
-                }
+                          and max(self.started_at, current - ERROR_LOOKBACK_SECONDS) <= created <= current + 1]
+                for scope, failures in list(self.recent_failures.items()):
+                    fresh = {key: ts for key, ts in failures.items() if ts >= max(self.started_at, current - ERROR_LOOKBACK_SECONDS)}
+                    if fresh:
+                        self.recent_failures[scope] = fresh
+                    else:
+                        del self.recent_failures[scope]
+                for error in recent:
+                    if self.match_strategy(error):
+                        scope = [str(error.get(k) or "") for k in ("platform", "group_id", "model")]
+                        failures = self.recent_failures.setdefault(json.dumps(scope), {})
+                        key = str(error.get("account_id") or "")
+                        failures[key] = max(failures.get(key, 0), parse_time(error["created_at"]))
+                identified = {error_dedup_id(dict(e, attempt_id="")) for e in recent if e.get("attempt_id") and e.get("request_id")}
                 for error in sorted(recent, key=lambda item: parse_time(item.get("created_at")) or 0):
                     account_id = str(error.get("account_id"))
                     if account_id in deferred:
                         continue
+                    alias = error_dedup_id(dict(error, attempt_id="")) if error.get("request_id") else ""
+                    alias_seen = alias in self.seen_error_ids
+                    if alias and not error.get("attempt_id") and alias in identified:
+                        continue
+                    if alias and error.get("attempt_id") and "unattributed:" + alias in self.seen_error_ids:
+                        key = error_dedup_id(error)
+                        if key not in self.seen_error_ids:
+                            self.events.append({"at": now(), "action": "pending", "account_id": account_id,
+                                                "group_id": error.get("group_id"), "reason": "此前同一请求缺少尝试标识，请核对错误归属"})
+                            self.seen_error_ids[key] = current
+                        continue
                     try:
-                        self.handle_error(client, error, accounts, current, abnormal_accounts)
+                        scope = [str(error.get(k) or "") for k in ("platform", "group_id", "model")]
+                        excluded = set(self.recent_failures.get(json.dumps(scope), {}))
+                        excluded.update(self.recent_failures.get(json.dumps([*scope[:2], ""]), {}))
+                        self.handle_error(client, error, accounts, current, excluded)
+                        if alias and error_dedup_id(error) in self.seen_error_ids:
+                            if error.get("attempt_id"):
+                                self.seen_error_ids[alias] = current
+                            elif not alias_seen:
+                                self.seen_error_ids["unattributed:" + alias] = current
+                    except RejectedWrite:
+                        continue
                     except APIError:
+                        entry = self.entries.get(self.key(account_id, error.get("group_id")), {})
+                        if entry.get("remove_command") or entry.get("review_reason"):
+                            continue
+                        self.seen_error_ids.pop(error_dedup_id(error), None)
                         deferred.add(account_id)
             finally:
-                self.save()
+                if not self.storage_error:
+                    self.save()
 
     def enrich(self, account_names: dict[str, Any], group_names: dict[str, Any]) -> None:
         with self.lock:
@@ -583,19 +1248,19 @@ class RotationStore:
         error: dict[str, Any],
         accounts: dict[str, dict[str, Any]],
         current: float,
-        abnormal_accounts: set[str] | None = None,
+        excluded_accounts: set[str] | None = None,
     ) -> None:
         strategy = self.match_strategy(error)
-        if not strategy:
+        if not strategy or ROTATION_REMOVALS_BLOCKED:
             return
-        request_id = str(error.get("request_id") or "")
         error_id = str(error.get("id") or "")
-        dedup_id = f"request:{request_id}" if request_id else f"{error.get('source', 'error')}:{error_id}"
+        dedup_id = error_dedup_id(error)
         account_id = str(error.get("account_id") or "")
         group_id = str(error.get("group_id") or "")
-        if not account_id or not group_id or dedup_id in self.seen_error_ids:
+        if (not account_id or not group_id or dedup_id in self.seen_error_ids
+                or error.get("request_id") and "request:" + str(error["request_id"]) in self.seen_error_ids):
             return
-        self.seen_error_ids.add(dedup_id)
+        self.seen_error_ids[dedup_id] = current
         try:
             account_number = int(account_id)
             group_number = int(group_id)
@@ -606,10 +1271,14 @@ class RotationStore:
             return
         entry_key = self.key(account_id, group_id)
         entry = self.entries.setdefault(entry_key, {"account_id": account_number, "group_id": group_number, "errors": [], "status": "ready"})
+        if current < entry.get("remove_retry_at", 0) or any(
+                record.get("rejection_status") in (401, 403, 404) and record["group_id"] == group_number
+                for record in self.entries.values()):
+            return
         created = parse_time(error.get("created_at"))
         if created is not None and created <= float(entry.get("restored_at") or 0):
             return
-        if entry.get("status") == "quarantined":
+        if entry.get("status") != "ready" or entry.get("review_reason"):
             self.events.append({"at": now(), "action": "ignored", "account_id": account_id, "group_id": group_id, "reason": "静置期间重复错误", "error_id": error_id})
             return
         self.prune(entry, current)
@@ -635,78 +1304,271 @@ class RotationStore:
             self.events.append(dict(decision, at=now(), action="verification_failed", reason=f"写入前核对：{friendly_error(exc)}"))
             raise
         accounts[account_id] = account
+        if str(account.get("platform") or "").lower() != str(error.get("platform") or "").lower():
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="平台不一致"))
+            return
         groups = set(group_ids_for(account))
         if group_number not in groups:
             self.events.append(dict(decision, at=now(), action="ignored", reason="账号已不在目标分组"))
             return
+        if not STOCK_ROTATION and not atomic_group_path_ready():
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="缺少原子分组接口"))
+            return
 
         uncertain_members = {
             (str(item["account_id"]), int(item["group_id"])) for item in self.entries.values()
-            if item.get("status") in {"quarantine_pending", "quarantined"} and str(item["account_id"]) in accounts
+            if item.get("status") in {"quarantine_pending", "quarantined"}
         }
-        quarantined = {member_id for member_id, _ in uncertain_members}
-        production = {member_id for member_id, member in accounts.items() if group_ids_for(member)}
+        # Capacity protection is scoped to the target group. Counting accounts
+        # from unrelated groups can dilute the threshold and allow this group
+        # to lose nearly all of its usable accounts.
+        quarantined = {
+            member_id for member_id, gid in uncertain_members
+            if gid == group_number
+        }
+        production = {
+            member_id for member_id, member in accounts.items()
+            if group_number in group_ids_for(member)
+        }
         production_total = len(production | quarantined)
-        all_abnormal = bool(production) and production <= (abnormal_accounts or set())
+        all_abnormal = bool(production) and production <= (excluded_accounts or set())
         cap_reached = account_id not in quarantined and len(quarantined) >= int(production_total * MAX_QUARANTINE_RATIO)
-        remaining = any(
-            member_id != account_id and group_number in group_ids_for(member)
-            and (member_id, group_number) not in uncertain_members
-            and member.get("schedulable") is not False
-            and str(member.get("status") or "active").lower() == "active"
-            for member_id, member in accounts.items()
-        )
-        if all_abnormal or cap_reached or not remaining:
-            guard = "全账号异常" if all_abnormal else "目标分组无其他可用账号" if not remaining else "80% 静置上限"
+        model = str(error.get("model") or "")
+        excluded = set(excluded_accounts or ())
+        excluded.update(member_id for member_id, gid in uncertain_members if gid == group_number)
+        required_models = stock_models(account) if STOCK_ROTATION else set()
+        if STOCK_ROTATION and model not in required_models:
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对账号模型映射"))
+            return
+        model_counts = dict.fromkeys(required_models, 0)
+        remaining = 0
+        if model:
+            for member_id, member in accounts.items():
+                if member_id == account_id or member_id in excluded or group_number not in group_ids_for(member) or (member_id, group_number) in uncertain_members:
+                    continue
+                if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
+                    continue
+                try:
+                    member = read_account(client, member_id)
+                except APIError:
+                    continue
+                accounts[member_id] = member
+                if group_number not in group_ids_for(member):
+                    continue
+                if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
+                    continue
+                if not candidate_available(member, model, current):
+                    continue
+                if STOCK_ROTATION:
+                    for name in stock_models(member) & required_models:
+                        model_scope = json.dumps([str(error["platform"]), str(group_id), name])
+                        if (member_id not in self.recent_failures.get(model_scope, {})
+                                and candidate_available(member, name, current)):
+                            model_counts[name] += 1
+                    remaining = min(model_counts.values(), default=0)
+                else:
+                    remaining += 1
+                if remaining >= MIN_GROUP_MODEL_CAPACITY:
+                    break
+        if all_abnormal or cap_reached or remaining < MIN_GROUP_MODEL_CAPACITY:
+            guard = "全账号异常" if all_abnormal else "80% 静置上限" if cap_reached else "目标分组可用容量不足"
             self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
                                     reason=f"{guard}，已静置 {len(quarantined)}/{production_total} 个账号"))
             return
 
-        expected = groups - {group_number}
+        self.check_support(client)
         safe_message = redact_text(str(error.get("message") or ""))
-        entry.update(status="quarantine_pending", restore_at=current + duration,
-                     last_error=safe_message, cooldown_seconds=duration,
-                     pending_groups=sorted(expected), decision=decision)
-        entry["errors"].append({"at": current, "error_id": error_id})
-        self.save()
+        if STOCK_ROTATION:
+            self.save_pending(entry, status="quarantine_pending", restore_at=current + duration,
+                              model=model, last_error=safe_message, cooldown_seconds=duration,
+                              pending_groups=sorted(groups - {group_number}), decision=decision,
+                              errors=[*entry["errors"], {"at": current, "error_id": error_id}])
+            self.stock_change(client, accounts, entry, current, member=False, before=account)
+            return
+        command = {"operation_id": secrets.token_hex(16), "group_id": group_number, "member": False,
+                   "model": model, "platform": error.get("platform"), "minimum_remaining": MIN_GROUP_MODEL_CAPACITY,
+                   "excluded_account_ids": sorted(int(i) for i in excluded if i.isascii() and i.isdecimal()),
+                   "expires_at": current + ERROR_LOOKBACK_SECONDS}
         try:
-            accounts[account_id] = write_groups_verified(client, account_id, expected)
-        except APIError as exc:
-            self.events.append(dict(decision, at=now(), action="verification_failed", reason=friendly_error(exc)))
+            self.save_pending(entry, status="quarantine_pending", restore_at=current + duration, model=model,
+                              last_error=safe_message, cooldown_seconds=duration, remove_command=command,
+                              pending_since=current, decision=decision, errors=[*entry["errors"], {"at": current, "error_id": error_id}])
+        except RotationStorageError:
+            self.seen_error_ids.pop(dedup_id, None)
             raise
-        self.finish_quarantine(entry, "removed", safe_message)
+        self.process_command(client, accounts, entry, command, current, submit=True)
 
-    def finish_quarantine(self, entry: dict[str, Any], action: str, reason: str) -> None:
-        decision = entry.pop("decision")
-        entry.pop("pending_groups")
-        entry.update(status="quarantined", **{
-            key: decision[key] for key in ("strategy_id", "strategy_name", "cooldown_level",
-                                           "cooldown_levels", "account_name", "group_name")
-        })
-        self.events.append(dict(decision, at=now(), action=action, reason=reason, restore_at=entry["restore_at"]))
-
-    def reconcile_quarantine(self, client: Client, accounts: dict[str, dict[str, Any]]) -> None:
-        for entry in self.entries.values():
-            if entry.get("status") != "quarantine_pending":
-                continue
-            account_id = str(entry["account_id"])
-            account = read_account(client, account_id)
-            if account_id in accounts:
-                accounts[account_id] = account
-            groups = set(group_ids_for(account))
-            if int(entry["group_id"]) in groups:
-                decision = entry.pop("decision")
-                entry.pop("pending_groups")
-                entry["errors"].pop()
-                entry["status"] = "ready"
-                self.events.append(dict(decision, at=now(), action="verification_failed", reason="复核确认账号仍在目标分组"))
-            else:
-                exact = groups == set(entry["pending_groups"])
-                self.finish_quarantine(
-                    entry, "removed" if exact else "membership_drift",
-                    "复核确认分组变更" if exact else "目标分组已移除，其他分组与预期不同",
-                )
+    def save_pending(self, entry: dict[str, Any], **changes: Any) -> None:
+        # Reconciliation may only claim a write for which an intent was successfully persisted.
+        previous = entry.copy()
+        entry.update(changes)
+        try:
             self.save()
+        except RotationStorageError:
+            entry.clear()
+            entry.update(previous)
+            raise
+
+    def stock_change(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
+                     current: float, *, member: bool, before: dict[str, Any],
+                     manual: bool = False, actor: str = "自动轮换") -> None:
+        account_id, group_id = str(entry["account_id"]), entry["group_id"]
+        groups = group_ids_for(before)
+        expected = [g for g in groups if member or g != group_id]
+        if member and group_id not in expected:
+            expected.append(group_id)
+        event = {"account_id": account_id, "group_id": group_id, "actor": actor}
+        try:
+            observed = read_account(client, account_id)
+            if group_ids_for(observed) != groups:
+                raise APIError("写入前分组已变化")
+            if groups != expected:
+                client.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": expected})
+                observed = read_account(client, account_id)
+                if set(group_ids_for(observed)) != set(expected):
+                    raise APIError("写入后分组与预期不一致")
+        except APIError as exc:
+            # Without an operation receipt, never retry a possibly applied write.
+            entry["review_reason"] = friendly_error(exc)
+            self.events.append(dict(event, at=now(), action="verification_failed", reason=entry["review_reason"]))
+            self.save()
+            raise
+        accounts[account_id] = observed
+        if member:
+            entry.pop("stock_removed", None)
+            entry.pop("stock_remaining_groups", None)
+            event.update(error_count=len(entry["errors"]), duration_seconds=entry.get("cooldown_seconds"))
+            self.finish_restore(entry, event, current, manual)
+        else:
+            decision = entry.pop("decision")
+            entry.pop("pending_groups")
+            entry.update(status="quarantined", stock_removed=True, stock_remaining_groups=expected, **{
+                key: decision[key] for key in ("strategy_id", "strategy_name", "cooldown_level",
+                                               "cooldown_levels", "account_name", "group_name")})
+            self.events.append(dict(decision, at=now(), action="removed", actor=actor,
+                                    reason=entry["last_error"], restore_at=entry["restore_at"]))
+        self.save()
+
+    def process_command(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
+                        command: dict[str, Any], current: float, *, submit: bool) -> None:
+        account_id = str(entry["account_id"])
+        operation_id = command["operation_id"]
+        member = command["member"]
+        event = {"account_id": account_id, "group_id": entry["group_id"], "operation_id": operation_id,
+                 "actor": entry.get("restore_actor", "自动轮换") if member else "自动轮换"}
+        try:
+            if submit:
+                try:
+                    receipt = client.change_group(account_id, command)
+                except RejectedWrite:
+                    raise
+                except APIError:
+                    receipt = client.operation_result(operation_id)
+            else:
+                receipt = client.operation_result(operation_id)
+            if (not isinstance(receipt, dict) or receipt.get("operation_id") != operation_id
+                    or str(receipt.get("account_id")) != account_id or receipt.get("member") is not member
+                    or receipt.get("group_id") != entry["group_id"]):
+                raise APIError("主站未返回与目标匹配的操作凭据")
+            if receipt.get("status") == "rejected":
+                http_status = receipt.get("http_status")
+                if type(http_status) is not int or not 400 <= http_status < 500 or http_status == 408:
+                    raise APIError("拒绝凭据缺少明确的结果码")
+                raise RejectedWrite("主站已确认拒绝本次变更", http_status, recorded=True)
+            if receipt.get("status") == "applied" and receipt.get("changed") is False:
+                raise RejectedWrite("主站确认本操作未改变目标成员关系", 409)
+            version = receipt.get("membership_version")
+            if (receipt.get("status") != "applied" or receipt.get("changed") is not True
+                    or not isinstance(version, str) or not version.strip()):
+                raise APIError("主站尚未确认本操作已改变成员关系")
+        except RejectedWrite as exc:
+            reason = friendly_error(exc)
+            if member:
+                entry.update(last_restore_failure_at=current, last_restore_error=reason)
+            if exc.status == 429 and member and not exc.recorded:
+                entry["retry_at"] = current + max(1, exc.retry_after or 60)
+            elif member or exc.status in (401, 403, 404):
+                entry["review_reason"] = reason
+                entry["rejection_status"] = exc.status
+            else:
+                entry.pop("remove_command", None)
+                entry.pop("decision", None)
+                entry["status"] = "ready"
+                entry["errors"].pop()
+                if exc.status == 429:
+                    entry["remove_retry_at"] = current + max(1, exc.retry_after or 60)
+            self.events.append(dict(event, at=now(), action="verification_failed", reason=reason))
+            self.save()
+            raise
+        except OperationNotRecorded as exc:
+            if member and submit:
+                entry.update(last_restore_failure_at=current, last_restore_error=friendly_error(exc))
+                self.events.append(dict(event, at=now(), action="verification_failed", reason="等待恢复回执"))
+            raise
+        except APIError as exc:
+            if member:
+                entry.update(last_restore_failure_at=current, last_restore_error=friendly_error(exc))
+            self.events.append(dict(event, at=now(), action="verification_failed", reason=f"操作结果待核对：{friendly_error(exc)}"))
+            raise APIError("操作结果待核对") from exc
+
+        entry.pop("retry_at", None)
+        entry.pop("pending_since", None)
+        try:
+            accounts[account_id] = read_account(client, account_id)
+        except APIError:
+            # No detail permission after removal: update only the known target.
+            if account_id in accounts:
+                account = accounts[account_id]
+                groups = set(group_ids_for(account))
+                if member:
+                    groups.add(entry["group_id"])
+                else:
+                    groups.discard(entry["group_id"])
+                accounts[account_id] = dict(account, group_ids=sorted(groups))
+        if member:
+            manual = entry.pop("restore_manual", False)
+            entry.pop("restore_command", None)
+            entry.pop("remove_command", None)
+            entry.pop("membership_version", None)
+            event.update(error_count=len(entry["errors"]), duration_seconds=entry.get("cooldown_seconds"))
+            self.finish_restore(entry, event, current, manual)
+        else:
+            decision = entry.pop("decision")
+            entry.update(status="quarantined", membership_version=version, **{
+                key: decision[key] for key in ("strategy_id", "strategy_name", "cooldown_level",
+                                               "cooldown_levels", "account_name", "group_name")})
+            self.events.append(dict(decision, at=now(), action="removed", actor="自动轮换", operation_id=operation_id,
+                                    reason=entry["last_error"], restore_at=entry["restore_at"]))
+        self.save()
+
+    def reconcile_pending(self, client: Client, accounts: dict[str, dict[str, Any]], current: float | None = None, *, can_restore: bool = True) -> None:
+        if current is None:
+            current = time.time()
+        for entry in self.entries.values():
+            command = entry.get("restore_command")
+            if entry["status"] == "quarantine_pending":
+                command = entry.get("remove_command")
+            if not command or entry.get("review_reason"):
+                continue
+            retry_at = entry.get("retry_at") if command["member"] else None
+            if retry_at is not None and float(retry_at) > current:
+                continue
+            try:
+                try:
+                    self.process_command(client, accounts, entry, command, current, submit=False)
+                    continue
+                except OperationNotRecorded:
+                    # Only the original version-bound restoration may be resubmitted.
+                    if not command["member"] or (retry_at is None and current < float(entry.get("restore_retry_at", 0))):
+                        continue
+                if not can_restore:
+                    continue
+                entry.pop("retry_at", None)
+                self.probe_before_restore(client, entry, current)
+                self.save_pending(entry, restore_retry_at=current + 60)
+                self.process_command(client, accounts, entry, command, current, submit=True)
+            except APIError:
+                continue
 
     def restore_due(self, client: Client, accounts: dict[str, dict[str, Any]], current: float) -> None:
         for key, entry in list(self.entries.items()):
@@ -716,85 +1578,126 @@ class RotationStore:
                 if previous_count and not entry.get("errors"):
                     self.events.append({"at": now(), "action": "counter_cleared", "account_id": entry.get("account_id"), "group_id": entry.get("group_id"), "account_name": entry.get("account_name", ""), "group_name": entry.get("group_name", ""), "reason": "24 小时内没有新错误，错误计数已清零"})
                 continue
-            if entry.get("status") != "quarantined" or float(entry.get("restore_at", 0)) > current:
+            if entry.get("review_reason") or entry.get("restore_command"):
                 continue
-            account_id, group_id = str(entry.get("account_id")), str(entry.get("group_id"))
-            account = accounts.get(account_id)
-            if not account:
+            if entry.get("status") != "quarantined" or max(float(entry.get("restore_at", 0)),
+                                                             float(entry.get("restore_retry_at", 0))) > current:
                 continue
-            if not self.probe_before_restore(client, account_id, current):
-                entry["restore_at"] = current + 600
+            if not STOCK_ROTATION and not atomic_group_path_ready():
+                entry["restore_retry_at"] = current + 300
+                self.events.append({"at": now(), "action": "verification_failed", "account_id": entry["account_id"],
+                                    "group_id": entry["group_id"], "reason": "未配置原子分组接口，无法自动恢复"})
                 continue
-            self.restore_group(client, accounts, entry, current, manual=False)
+            try:
+                self.restore_group(client, accounts, entry, current, manual=False)
+            except APIError as exc:
+                # The failed account remains quarantined; later accounts still recover.
+                if entry.get("last_restore_failure_at") != current:
+                    entry.update(last_restore_failure_at=current, last_restore_error=friendly_error(exc))
+                entry["restore_retry_at"] = max(current + 300, float(entry.get("restore_retry_at", 0)))
+                continue
 
     def restore_group(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
-                      current: float, manual: bool, reason: str = "到期恢复") -> None:
-        account_id, group_id = str(entry["account_id"]), int(entry["group_id"])
-        event = {key: entry[key] for key in ("account_id", "group_id", "account_name", "group_name",
-                 "strategy_id", "strategy_name", "cooldown_level", "cooldown_levels") if key in entry}
-        event.update(error_count=len(entry.get("errors", [])), duration_seconds=entry.get("cooldown_seconds"))
-        try:
-            account = read_account(client, account_id)
-            group_ids = set(group_ids_for(account))
-            expected = group_ids | {group_id}
-            previous_target = entry.get("restore_pending_groups")
-            drift = group_id in group_ids and previous_target is not None and group_ids != set(previous_target)
-            if group_id not in group_ids:
-                entry["restore_pending_groups"] = sorted(expected)
-                entry["restore_pending_manual"] = manual
-                self.save()
-                account = write_groups_verified(client, account_id, expected)
-        except APIError as exc:
-            self.events.append(dict(event, at=now(), action="verification_failed", reason=f"恢复分组：{friendly_error(exc)}"))
-            self.save()
-            raise
-        accounts[account_id] = account
-        self.finish_restore(entry, event, current, manual, reason, drift)
+                      current: float, manual: bool, actor: str = "自动轮换") -> None:
+        if STOCK_ROTATION:
+            if (entry.get("review_reason") or not entry.get("stock_removed")
+                    or entry.get("remove_command") or entry.get("restore_pending_groups") is not None):
+                raise APIError("恢复归属无法核对，请人工确认")
+            self.check_support(client, "restore")
+            account = read_account(client, str(entry["account_id"]))
+            # Persist an intent only when there is a write to make. A restart
+            # between the PUT and its readback must never resubmit that intent.
+            groups = set(group_ids_for(account))
+            if entry["group_id"] not in groups:
+                remaining_groups = entry.get("stock_remaining_groups")
+                if remaining_groups is not None and groups != set(remaining_groups):
+                    entry["review_reason"] = "静置后其他分组发生变化，请人工核对"
+                    self.save()
+                    raise APIError(entry["review_reason"])
+                self.save_pending(entry, restore_pending_groups=sorted(groups | {entry["group_id"]}))
+            self.stock_change(client, accounts, entry, current, member=True, before=account,
+                              manual=manual, actor=actor)
+            return
+        original = entry.get("remove_command")
+        version = entry.get("membership_version")
+        if entry.get("review_reason") or not original or not version:
+            raise APIError("缺少可核对的移出凭据，需人工核对")
+        if entry.get("restore_command"):
+            raise APIError("恢复操作已提交，等待核对原操作结果")
+        self.check_support(client, "restore")
+        self.probe_before_restore(client, entry, current)
+        command = {"operation_id": secrets.token_hex(16), "group_id": entry["group_id"], "member": True,
+                   "restore_of": original["operation_id"], "expected_membership_version": version}
+        self.save_pending(entry, restore_command=command, restore_manual=manual, restore_actor=actor, pending_since=current)
+        self.process_command(client, accounts, entry, command, current, submit=True)
 
     def finish_restore(self, entry: dict[str, Any], event: dict[str, Any], current: float,
-                       manual: bool, reason: str, drift: bool) -> None:
+                       manual: bool) -> None:
         entry.pop("restore_pending_groups", None)
         entry.pop("restore_pending_manual", None)
+        entry.pop("restore_retry_at", None)
+        entry.pop("last_restore_error", None)
+        entry.pop("last_restore_failure_at", None)
         cleared = manual or event["error_count"] >= int(entry.get("cooldown_levels") or len(self.cooldowns))
         if cleared:
             entry["errors"] = []
         entry.update(status="ready", restored_at=current)
-        detail = f"{reason}，分组已核对" + ("，错误计数已清零" if cleared else "")
-        if drift:
-            detail += "；其他分组与写入目标不同"
-        action = "membership_drift" if drift else "manual_restored" if manual else "restored"
+        reason = "手动提前入组" if manual else "到期恢复"
+        detail = f"{reason}，主站已确认" + ("，错误计数已清零" if cleared else "")
+        action = "manual_restored" if manual else "restored"
         self.events.append(dict(event, at=now(), action=action,
                                 recovered_at=now(), reason=detail))
 
-    def reconcile_restores(self, client: Client, accounts: dict[str, dict[str, Any]], current: float) -> None:
-        for entry in self.entries.values():
-            expected = entry.get("restore_pending_groups")
-            if entry.get("status") != "quarantined" or expected is None:
-                continue
-            account_id = str(entry["account_id"])
-            account = read_account(client, account_id)
-            groups = set(group_ids_for(account))
-            if int(entry["group_id"]) not in groups:
-                continue
-            if account_id in accounts:
-                accounts[account_id] = account
-            event = {key: entry[key] for key in ("account_id", "group_id", "account_name", "group_name",
-                     "strategy_id", "strategy_name", "cooldown_level", "cooldown_levels") if key in entry}
-            event.update(error_count=len(entry.get("errors", [])), duration_seconds=entry.get("cooldown_seconds"))
-            self.finish_restore(entry, event, current, entry.get("restore_pending_manual", False),
-                                "复核确认恢复", groups != set(expected))
-            self.save()
+    @staticmethod
+    def review_id(entry: dict[str, Any]) -> str:
+        command = entry.get("restore_command") or entry.get("remove_command") or {}
+        identity = [entry["account_id"], entry["group_id"], command.get("operation_id"),
+                    entry.get("restore_at"), entry.get("review_reason")]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
-    def restore_one(self, client: Client, accounts: dict[str, dict[str, Any]], key: str, current: float, reason: str = "手动提前入组") -> bool:
+    def acknowledge_review(self, key: str, note: str, actor: str, expected: str) -> None:
+        if not note.strip() or len(note) > 500:
+            raise ValueError("请填写已核对的实际分组及处理结果（最多 500 字）")
         with self.lock:
+            self.ensure_storage()
+            entry = self.entries.get(key)
+            if not entry or not entry.get("review_reason"):
+                raise ValueError("只可结案旧记录或已明确拒绝的操作")
+            if expected != self.review_id(entry):
+                raise ValueError("核对记录已变化，请刷新后重新确认")
+            previous_events = self.events
+            self.events = [*self.events, {"at": now(), "action": "review_closed", "actor": actor,
+                           "account_id": entry["account_id"], "group_id": entry["group_id"],
+                           "reason": redact_text(note), "before": entry["review_reason"], "after": "已人工核对",
+                           "operation_id": (entry.get("restore_command") or entry.get("remove_command") or {}).get("operation_id")}]
+            del self.entries[key]
+            try:
+                self.save()
+            except RotationStorageError:
+                self.entries[key] = entry
+                self.events = previous_events
+                raise
+
+    def restore_one(self, client: Client, accounts: dict[str, dict[str, Any]], key: str, current: float,
+                    expected_operation_id: str, actor: str = "本机操作") -> bool:
+        with self.lock:
+            self.ensure_storage()
             entry = self.entries.get(key)
             if not entry or entry.get("status") != "quarantined":
                 return False
-            account_id, group_id = str(entry.get("account_id")), str(entry.get("group_id"))
-            if not self.probe_before_restore(client, account_id, current):
-                self.save()
-                raise APIError("探活失败，账号继续静置")
-            self.restore_group(client, accounts, entry, current, manual=True, reason=reason)
+            if STOCK_ROTATION:
+                if expected_operation_id != self.review_id(entry):
+                    raise RotationConflict("静置记录已变化，请刷新后核对本轮静置")
+                self.restore_group(client, accounts, entry, current, manual=True, actor=actor)
+                return True
+            original = entry.get("remove_command")
+            if not original:
+                raise APIError("缺少可核对的移出凭据，需人工核对")
+            if expected_operation_id != original["operation_id"]:
+                raise RotationConflict("静置记录已变化，请刷新后核对本轮静置")
+            if not atomic_group_path_ready():
+                raise APIError("未配置原子分组接口，无法提前入组")
+            self.restore_group(client, accounts, entry, current, manual=True, actor=actor)
             self.save()
             return True
 
@@ -814,24 +1717,6 @@ def read_account(client: Client, account_id: str) -> dict[str, Any]:
     return account
 
 
-def write_groups_verified(client: Client, account_id: str, expected: set[int]) -> dict[str, Any]:
-    path = f"/api/v1/admin/accounts/{account_id}"
-    write_error = None
-    try:
-        client.put(path, {"group_ids": sorted(expected)})
-    except APIError as exc:
-        write_error = friendly_error(exc)
-    try:
-        account = read_account(client, account_id)
-    except APIError as exc:
-        detail = f"{write_error}；" if write_error else ""
-        raise APIError(f"{detail}分组写入结果待核对：{friendly_error(exc)}") from exc
-    if set(group_ids_for(account)) != expected:
-        detail = f"{write_error}；" if write_error else ""
-        raise APIError(f"{detail}分组回读与目标不一致")
-    return account
-
-
 def group_ids_for(account: dict[str, Any]) -> list[int]:
     raw = account.get("group_ids")
     if raw is None:
@@ -848,6 +1733,17 @@ def group_ids_for(account: dict[str, Any]) -> list[int]:
         if parsed > 0:
             result.append(parsed)
     return result
+
+
+def stock_models(account: dict[str, Any]) -> set[str]:
+    credentials = account.get("credentials")
+    mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
+    if not isinstance(mapping, dict) or any(
+        not isinstance(label, str) or not label.strip() or "*" in label
+        for pair in mapping.items() for label in pair
+    ):
+        return set()
+    return set(mapping)
 
 
 def update_memberships(memberships: dict[str, list[str]], account_id: str, account: dict[str, Any]) -> None:
@@ -870,18 +1766,24 @@ class Store:
         self.history_thread: threading.Thread | None = None
         self.history_done = False
         self.history_attempt = 0.0
+        self.usage_history_thread: threading.Thread | None = None
+        self.usage_history_done = False
+        self.usage_history_before = None
         self.source_cursors: dict[str, float] = {}
+        self.rotation_readiness = {"required": False, "error": "等待首次核验", "pending_count": 0,
+                                   "overdue_count": 0, "oldest_overdue_seconds": 0, "last_restore_error": ""}
+        self.last_poll_completed = None
         self.revision = 0
         self.value: dict[str, Any] = {
             "ready": False, "connected": False, "updated_at": "", "last_success_at": "", "last_error": "",
-            "upstream_errors": [], "request_errors": [], "request_logs": [],
+            "upstream_errors": [], "request_errors": [], "request_logs": [], "usage_logs": [],
             "account_stats": {"production": 0, "total": 0, "quarantined": 0},
             "group_stats": {"account_ids_by_group": None},
             "summary": {"upstream": 0, "request": 0, "logs": 0},
-            "rotation": self.rotation.snapshot(),
             "history": {"loading": False, "label": "", "state": "waiting"},
-            "sources": {name: {"state": "waiting"} for name in ("accounts", "groups", *ENDPOINTS)},
-            "poll_interval_seconds": POLL_SECONDS,
+            "usage_history": {"loading": False, "label": "", "state": "waiting"},
+            "sources": {name: {"state": "waiting"} for name in ("accounts", "groups", *ENDPOINTS, "usage")},
+            "poll_interval_seconds": POLL_SECONDS, "retention_hours": DATA_RETENTION_HOURS,
         }
 
     # ---------- serving ----------
@@ -892,7 +1794,6 @@ class Store:
         """Rows of the requested time range only; the browser gets the newest MAX_WINDOW_ROWS per list."""
         with self.lock:
             out = {key: self.value[key] for key in META_FIELDS}
-            out["rotation"] = self.rotation.snapshot()
             for field in LIST_FIELDS.values():
                 items = self.value[field]
                 selected = [item for item in items if in_window(item, start, end)]
@@ -900,12 +1801,129 @@ class Store:
                 out[f"{field}_total"] = len(selected)
                 out[f"{field}_truncated"] = len(selected) > MAX_WINDOW_ROWS
             tag = self._tag(start, end)
+        out["window"] = {"start": start, "end": end, "retained_after": time.time() - DATA_RETENTION_HOURS * 3600}
+        out["rotation"] = self.rotation.snapshot()
         return tag, sanitize(out)
 
+    def quality_snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            usage_logs = list(self.value["usage_logs"])
+            requests = list(self.value["request_logs"])
+            upstream = list(self.value["upstream_errors"])
+            upstream_ok = self.value["sources"]["upstream"]["state"] == "ok"
+            names = dict(self.account_names)
+            source = dict(self.value["sources"]["usage"])
+            history = dict(self.value["usage_history"])
+            ops_source = dict(self.value["sources"]["logs"])
+            ops_history = dict(self.value["history"])
+        result = quality.evaluate(quality.account_attempts(usage_logs, requests, upstream), names, assessment_ready=(
+            source.get("state") == "ok" and history.get("state") == "ok"))
+        result["retention_hours"] = DATA_RETENTION_HOURS
+        result["client_requests"] = quality.request_outcomes(usage_logs, requests, time.time() - quality.WEEK_SECONDS)
+        result["stability_complete"] = (result["assessment_ready"] and upstream_ok and
+                                        ops_source.get("state") == "ok" and ops_history.get("state") == "ok"
+                                        and DATA_RETENTION_HOURS >= 168)
+        result["source"] = source
+        result["history"] = history
+        result["ops_source"] = ops_source
+        result["ops_history"] = ops_history
+        return sanitize(result)
+
     # ---------- polling ----------
+    def recover_rotation(self) -> None:
+        # Receipts authorize recovery independently of current list visibility.
+        with self.rotation.lock:
+            try:
+                self.rotation.ensure_storage()
+                client = Client(BASE_URL, API_KEY, shared_cache=True)
+                accounts: dict[str, dict[str, Any]] = {}
+                previous_event = self.rotation.events[-1] if self.rotation.events else None
+                self.rotation.recover(client, accounts, time.time())
+                if self.rotation.events and self.rotation.events[-1] is not previous_event:
+                    self.rotation.save()
+                    with self.lock:
+                        memberships = self.value["group_stats"]["account_ids_by_group"]
+                        if memberships is not None and accounts:
+                            updated = {group: ids.copy() for group, ids in memberships.items()}
+                            for account_id, account in accounts.items():
+                                update_memberships(updated, account_id, account)
+                            self.value["group_stats"] = {"account_ids_by_group": updated}
+                        self.revision += 1
+            except RotationStorageError:
+                pass
+            except Exception as exc:
+                self.rotation.restore_error = friendly_error(exc)
+            finally:
+                self.update_rotation_readiness()
+
     def poll(self) -> None:
         with self.poll_lock:
-            self._poll()
+            try:
+                with self.rotation.lock:
+                    if self.rotation.file_signature is None and not self.rotation.reload_required:
+                        try:
+                            self.rotation.save()  # Preserve the activation boundary before the first network request.
+                        except RotationStorageError:
+                            pass
+                self._poll()
+            except Exception as exc:  # Unexpected data or I/O must not terminate the scheduler.
+                friendly = friendly_error(exc)
+                if not isinstance(exc, RotationStorageError):
+                    try:
+                        self.rotation.pause_for_network(friendly)
+                    except RotationStorageError:
+                        pass  # The storage alarm is already available via /health and /api/status.
+                with self.lock:
+                    self.value.update(ready=True, connected=False, updated_at=now(), last_error=friendly)
+                    self.revision += 1
+            finally:
+                self.update_rotation_readiness()
+                with self.lock:
+                    self.last_poll_completed = time.monotonic()
+
+    def update_rotation_readiness(self) -> None:
+        rotation = self.rotation.snapshot()
+        current = time.time()
+        grace = max(60, 2 * POLL_SECONDS)
+        overdue = [e for e in rotation["active"] if float(e["restore_at"]) < current]
+        longest = max((current - float(e["restore_at"]) for e in overdue), default=0)
+        last_failure = max(overdue, key=lambda e: float(e.get("last_restore_failure_at", 0)), default={})
+        required = bool(rotation["enabled"] or rotation["network_paused"] or rotation["active"] or rotation["pending"])
+        review = any(e.get("review_reason") for e in rotation["pending"])
+        error = ""
+        if rotation["enabled"] or rotation["network_paused"]:
+            error = rotation["capability_error"]
+        if rotation["active"] or rotation["pending"]:
+            error = error or rotation["restore_error"]
+        if review and not error:
+            error = "有静置记录需要人工核对"
+        if not error and any(current - float(e.get("pending_since", current)) > grace
+                             for e in rotation["pending"]):
+            error = "有分组操作长时间等待主站确认"
+        if not error and longest > grace:
+            error = f"{len(overdue)} 个静置记录恢复逾期，最长 {int(longest)} 秒"
+        with self.lock:
+            self.rotation_readiness = {"required": required, "error": error, "pending_count": len(rotation["pending"]),
+                                       "overdue_count": len(overdue), "oldest_overdue_seconds": int(longest),
+                                       "last_restore_error": last_failure.get("last_restore_error", ""),
+                                       "remove_ready": not rotation["capability_error"], "restore_ready": not rotation["restore_error"]}
+
+    def health(self) -> dict[str, Any]:
+        with self.lock:
+            completed = self.last_poll_completed
+            error = self.rotation.storage_error
+            if not error:
+                if completed is None:
+                    error = "等待首次轮询完成"
+                elif time.monotonic() - completed > max(3 * POLL_SECONDS, 2 * TIMEOUT + 5):
+                    error = "轮询长时间未完成"
+                elif not self.value["connected"]:
+                    error = self.value["last_error"] or "上游数据源未就绪"
+            readiness = self.rotation_readiness
+            if not error and readiness["required"]:
+                error = readiness["error"]
+            return {"rotation": readiness, "ok": not error, "error": error, "last_success_at": self.value["last_success_at"],
+                    "last_persisted_at": self.rotation.last_persisted_at}
 
     def _normalize(self, upstream_raw: list[dict[str, Any]], request_raw: list[dict[str, Any]], logs_raw: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         upstream = [normalize_error(x, "upstream") for x in upstream_raw]
@@ -924,11 +1942,13 @@ class Store:
         stamp = now()
         poll_started = datetime.now(timezone.utc)
         try:
-            client = Client(BASE_URL, API_KEY)
-            with ThreadPoolExecutor(max_workers=5) as executor:
+            client = Client(BASE_URL, API_KEY, shared_cache=True)
+            with ThreadPoolExecutor(max_workers=6) as executor:
                 futures = {}
                 for name, path in ENDPOINTS.items():
                     cursor = self.source_cursors.get(name)
+                    if (cursor is None or not self.rotation.baseline_complete) and name in ("upstream", "request"):
+                        cursor = max(self.rotation.started_at, poll_started.timestamp() - ERROR_LOOKBACK_SECONDS)
                     if cursor is None:
                         futures[name] = executor.submit(client.head, path)
                     else:
@@ -936,6 +1956,7 @@ class Store:
                         futures[name] = executor.submit(client.since, path, start, poll_started)
                 for name in ("accounts", "groups"):
                     futures[name] = executor.submit(client.get, f"/api/v1/admin/{name}")
+
                 data = {}
                 for name, future in futures.items():
                     try:
@@ -951,7 +1972,7 @@ class Store:
                     except APIError as exc:
                         unavailable = name == "logs" and str(exc).startswith(f"HTTP 404 {ENDPOINTS['logs']}:")
                         sources[name] = {"state": "unavailable" if unavailable else "error", "error": friendly_error(exc)}
-                        if not unavailable:
+                        if not unavailable and name != "usage":
                             errors.append(friendly_error(exc))
 
             if sources["accounts"]["state"] == "ok":
@@ -960,19 +1981,26 @@ class Store:
                 self.group_names = {str(pick(row, "id")): pick(row, "name") for row in rows(data["groups"])}
             upstream, request, logs = self._normalize(data.get("upstream", []), data.get("request", []), data.get("logs", []))
             required = ("upstream", "request", "accounts", "groups")
-            if all(sources[name]["state"] == "ok" for name in required):
-                previous_accounts = account_map.copy()
-                try:
-                    self.rotation.run(client, upstream + request, account_map, time.time())
-                except APIError as exc:
-                    errors.append(friendly_error(exc))
-                    self.rotation.pause_for_network(errors[-1])
-                if memberships is not None:
-                    for account_id, account in account_map.items():
-                        if account is not previous_accounts.get(account_id):
-                            update_memberships(memberships, account_id, account)
-            else:
-                self.rotation.pause_for_network(next(sources[name]["error"] for name in required if sources[name]["state"] != "ok"))
+            sources_ready = all(sources[name]["state"] == "ok" for name in required)
+            previous_accounts = account_map.copy()
+            try:
+                with self.rotation.lock:
+                    self.rotation.ensure_storage()
+                    if sources_ready:
+                        self.rotation.resume_network(time.time())
+                    else:
+                        self.rotation.pause_for_network(next(sources[name]["error"] for name in required if sources[name]["state"] != "ok"))
+                    self.rotation.run(client, upstream + request, account_map, time.time(),
+                                      allow_new_rotations=sources_ready, recover=False)
+            except RotationStorageError:
+                pass  # Keep upstream monitoring live and expose the storage fault separately.
+            except APIError as exc:
+                errors.append(friendly_error(exc))
+                self.rotation.pause_for_network(errors[-1])
+            if memberships is not None:
+                for account_id, account in account_map.items():
+                    if account is not previous_accounts.get(account_id):
+                        update_memberships(memberships, account_id, account)
 
             self.rotation.enrich(self.account_names, self.group_names)
             rotation = self.rotation.snapshot()
@@ -987,9 +2015,10 @@ class Store:
                 upstream = self._merge_records(self.value["upstream_errors"], upstream, cutoff)
                 request = self._merge_records(self.value["request_errors"], request, cutoff)
                 logs = self._merge_records(self.value["request_logs"], logs, cutoff)
+                sources["usage"] = self.value["sources"]["usage"]
                 updated = dict(ready=True, connected=not errors, updated_at=stamp, last_error="；".join(dict.fromkeys(errors)),
                                upstream_errors=upstream, request_errors=request, request_logs=logs, sources=sources,
-                               rotation=rotation, summary={"upstream": len(upstream), "request": len(request), "logs": len(logs)})
+                               summary={"upstream": len(upstream), "request": len(request), "logs": len(logs)})
                 if memberships is not None:
                     updated.update(account_stats=account_stats, group_stats={"account_ids_by_group": memberships})
                 if not errors:
@@ -1001,9 +2030,10 @@ class Store:
             self.rotation.pause_for_network(friendly)
             with self.lock:
                 sources = {name: dict(previous, state="error", error=friendly) for name, previous in self.value["sources"].items()}
-                self.value.update(ready=True, connected=False, updated_at=stamp, last_error=friendly, sources=sources, rotation=self.rotation.snapshot())
+                self.value.update(ready=True, connected=False, updated_at=stamp, last_error=friendly, sources=sources)
                 self.revision += 1
         self._ensure_history()
+        self._ensure_usage_history()
 
     @staticmethod
     def _merge_records(previous: list[dict[str, Any]], fresh: list[dict[str, Any]], cutoff: float) -> list[dict[str, Any]]:
@@ -1040,7 +2070,7 @@ class Store:
     def _load_history(self) -> None:
         """Backfill the whole retention window day by day without blocking the 30s fast poll."""
         try:
-            client = Client(BASE_URL, API_KEY)
+            client = Client(BASE_URL, API_KEY, shared_cache=True)
             local_now = datetime.now().astimezone()
             midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
@@ -1085,6 +2115,59 @@ class Store:
         except Exception as exc:  # noqa: BLE001 - keep the service alive; retried on a later poll
             self._set_history(f"历史数据加载失败，稍后自动重试：{friendly_error(exc)}", "error")
 
+    def _ensure_usage_history(self) -> None:
+        with self.lock:
+            if self.usage_history_thread and self.usage_history_thread.is_alive():
+                return
+            self.usage_history_thread = threading.Thread(target=self._sync_usage, daemon=True, name="usage-sync")
+            self.usage_history_thread.start()
+
+    def _sync_usage(self) -> None:
+        end = datetime.now(timezone.utc)
+        cutoff = end - timedelta(hours=DATA_RETENTION_HOURS)
+        cursor = self.source_cursors.get("usage", end.timestamp())
+        start = max(cutoff, datetime.fromtimestamp(cursor - 600, timezone.utc))
+
+        def fetch_window(client: Client, lower: datetime, upper: datetime) -> None:
+            batch = []
+            client.usage_window(lower, upper, lambda page: batch.extend(normalize_usage(row) for row in page))
+            # This worker is the sole writer. Keep the large merge outside the monitor lock.
+            with self.lock:
+                previous = self.value["usage_logs"]
+            merged = self._merge_records(previous, batch, cutoff.timestamp())
+            with self.lock:
+                self.value["usage_logs"] = merged
+
+        try:
+            client = Client(BASE_URL, API_KEY, shared_cache=True)
+            fetch_window(client, start, end)
+        except Exception as exc:
+            with self.lock:
+                previous = self.value["sources"]["usage"]
+                self.value["sources"]["usage"] = dict(previous, state="error", error=friendly_error(exc))
+                self.revision += 1
+            return
+        self.source_cursors["usage"] = end.timestamp()
+        with self.lock:
+            self.value["sources"]["usage"] = {"state": "ok", "updated_at": now()}
+            self.revision += 1
+        if self.usage_history_done:
+            return
+        before = self.usage_history_before or start
+        lower = max(cutoff, before - timedelta(hours=6))
+        try:
+            if lower < before:
+                fetch_window(client, lower, before)
+            self.usage_history_before = lower
+            self.usage_history_done = lower <= cutoff
+            history = {"state": "ok" if self.usage_history_done else "loading", "loading": not self.usage_history_done,
+                       "label": "" if self.usage_history_done else "分批回填用量"}
+        except Exception as exc:
+            history = {"state": "error", "loading": False, "label": friendly_error(exc)}
+        with self.lock:
+            self.value["usage_history"] = history
+            self.revision += 1
+
 
 store = Store()
 
@@ -1092,14 +2175,7 @@ store = Store()
 def poll_loop() -> None:
     next_at = time.monotonic()
     while True:
-        try:
-            store.poll()
-        except Exception as exc:  # noqa: BLE001 - keep the monitor loop alive on unexpected upstream data
-            friendly = friendly_error(exc)
-            store.rotation.pause_for_network(friendly)
-            with store.lock:
-                store.value.update(ready=True, connected=False, updated_at=now(), last_error=friendly, rotation=store.rotation.snapshot())
-                store.revision += 1
+        store.poll()
         next_at += POLL_SECONDS
         delay = next_at - time.monotonic()
         if delay < 2:
@@ -1108,9 +2184,18 @@ def poll_loop() -> None:
         time.sleep(delay)
 
 
+def recovery_loop() -> None:
+    while True:
+        started = time.monotonic()
+        store.recover_rotation()
+        time.sleep(max(2, POLL_SECONDS - (time.monotonic() - started)))
+
+
 def read_html() -> str:
     # Read per request so UI edits show up on a browser refresh without restarting.
-    return (ROOT / "index.html").read_text(encoding="utf-8").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN)
+    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    return html.replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN).replace(
+        "</body>", '<script src="/quality.js"></script></body>')
 
 
 def query_number(query: dict[str, list[str]], key: str) -> float | None:
@@ -1119,7 +2204,7 @@ def query_number(query: dict[str, list[str]], key: str) -> float | None:
         value = float(query.get(key, [""])[0])
     except ValueError:
         return None
-    return value / 1000 if value else None
+    return value / 1000 if math.isfinite(value) else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1133,13 +2218,25 @@ class Handler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Ops-Token", "")
         return (self.allowed_host()
                 and (not origin or origin in {f"{scheme}://{host}" for host in ALLOWED_HOSTS for scheme in ("http", "https")})
-                and secrets.compare_digest(token, WRITE_TOKEN))
+                and secrets.compare_digest(token.encode(), WRITE_TOKEN.encode()))
+
+    def read_write_payload(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > 65536:
+            raise ValueError("请求体超过 64 KiB 上限")
+        payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return payload
 
     def send_bytes(self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -1169,37 +2266,83 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(403, {"error": "仅允许已配置的本机地址"})
         parsed = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(parsed.query)
+        local_healthcheck = parsed.path == "/health" and is_loopback_bind(self.client_address[0])
+        if not local_healthcheck and (REMOTE_BIND_REQUIRES_OPERATOR or AUDIT_PROXY_SECRET):
+            try:
+                self.operator()
+            except ValueError as exc:
+                return self.send_json(403, {"error": str(exc)})
         if parsed.path in {"/", "/index.html"}:
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
+        if parsed.path == "/quality.js":
+            return self.send_bytes(200, (ROOT / "quality.js").read_bytes(), "application/javascript; charset=utf-8")
         if parsed.path == "/health":
-            return self.send_bytes(200, b'{"ok":true}', "application/json; charset=utf-8")
+            health = store.health()
+            return self.send_json(200 if health["ok"] else 503, health)
         if parsed.path == "/api/status":
             return self.send_status(query)
+        if parsed.path == "/api/quality":
+            return self.send_json(200, store.quality_snapshot())
         self.send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
 
     def do_POST(self) -> None:
+        try:
+            return self.handle_post()
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return self.send_json(400, {"error": redact_text(str(exc))})
+        except RotationConflict as exc:
+            return self.send_json(409, {"error": str(exc)})
+        except RotationStorageError as exc:
+            with store.lock:
+                store.revision += 1
+            return self.send_json(503, {"error": str(exc)})
+
+    def send_rotation(self, **fields: Any) -> None:
+        return self.send_json(200, {**fields, "rotation": sanitize(store.rotation.snapshot())})
+
+    def operator(self) -> str:
+        if not AUDIT_PROXY_SECRET:
+            if REMOTE_BIND_REQUIRES_OPERATOR:
+                raise ValueError("远程监听必须配置反向代理身份校验")
+            return "本机操作（未识别个人）"
+        supplied = self.headers.get("X-Ops-Proxy-Secret", "")
+        actor = self.headers.get("X-Ops-Operator", "").strip()
+        if (len(AUDIT_PROXY_SECRET) < 32 or not secrets.compare_digest(supplied.encode(), AUDIT_PROXY_SECRET.encode())
+                or not actor or len(actor) > 120 or not actor.isprintable()):
+            raise ValueError("需要反向代理提供已认证的操作员身份")
+        return actor
+
+    def handle_post(self) -> None:
         if not self.allowed_write():
             return self.send_json(403, {"error": "请求来源验证失败"})
         parsed = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(parsed.query)
+        try:
+            actor = self.operator()
+        except ValueError as exc:
+            return self.send_json(403, {"error": str(exc)})
         if parsed.path == "/api/refresh":
             store.poll()
             return self.send_status(query)
         if parsed.path == "/api/rotation/toggle":
-            enabled = store.rotation.toggle()
+            try:
+                enabled = store.rotation.set_enabled(self.read_write_payload().get("enabled"), actor)
+            except APIError as exc:
+                return self.send_json(409, {"error": friendly_error(exc)})
+            except ValueError as exc:
+                return self.send_json(400, {"error": str(exc)})
             with store.lock:
-                store.value["rotation"] = store.rotation.snapshot()
                 store.revision += 1
-            return self.send_json(200, {"enabled": enabled, "rotation": store.value["rotation"]})
+            store.update_rotation_readiness()
+            return self.send_rotation(enabled=enabled)
         if parsed.path == "/api/rotation/settings":
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                payload = self.read_write_payload()
                 values = payload.get("cooldowns_hours")
                 if not isinstance(values, list) or not 1 <= len(values) <= 8:
                     raise ValueError("需要提供 1 到 8 个静置时长")
                 hours = [float(value) for value in values]
-                if any(value <= 0 or value > 24 * 30 for value in hours):
+                if any(not 0 < value <= 24 * 30 for value in hours):
                     raise ValueError("静置时长必须是大于 0 且不超过 720 的小时数")
                 probe_enabled = payload.get("probe_enabled", store.rotation.probe_enabled) is True
                 probe_model = str(payload.get("probe_model") or store.rotation.probe_model)
@@ -1207,10 +2350,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("探活模型不在允许列表中")
                 raw_strategies = payload.get("strategies")
                 strategies = []
+                if raw_strategies is not None and (not isinstance(raw_strategies, list) or len(raw_strategies) > 20):
+                    raise ValueError("最多支持 20 条静置策略")
                 if isinstance(raw_strategies, list):
-                    for index, item in enumerate(raw_strategies[:20], 1):
+                    for index, item in enumerate(raw_strategies, 1):
                         if not isinstance(item, dict):
-                            continue
+                            raise ValueError("静置策略格式无效")
                         strategy_id = str(item.get("id") or f"strategy-{index}")[:80]
                         name = str(item.get("name") or f"静置策略 {index}")[:80]
                         codes = []
@@ -1218,51 +2363,71 @@ class Handler(BaseHTTPRequestHandler):
                             try:
                                 code = int(value)
                             except (TypeError, ValueError):
-                                continue
-                            if 100 <= code <= 599:
-                                codes.append(code)
+                                raise ValueError("错误码必须是 100 到 599 的整数") from None
+                            if not 100 <= code <= 599:
+                                raise ValueError("错误码必须是 100 到 599 的整数")
+                            codes.append(code)
                         keywords = [str(value).strip()[:120] for value in item.get("keywords", []) if str(value).strip()][:30]
                         if not codes or not keywords:
                             raise ValueError("每个静置策略都需要状态码和关键词")
                         cooldown_values = [float(value) for value in item.get("cooldowns_hours", item.get("cooldowns", []))]
-                        if not cooldown_values or any(value <= 0 or value > 24 * 30 for value in cooldown_values):
+                        if not 1 <= len(cooldown_values) <= 8 or any(not 0 < value <= 24 * 30 for value in cooldown_values):
                             raise ValueError("每个静置策略都需要有效的静置时长")
-                        strategies.append({"id": strategy_id, "name": name, "status_codes": sorted(set(codes)), "keywords": keywords, "cooldowns": [max(60, round(value * 3600)) for value in cooldown_values]})
-                    if raw_strategies and not strategies:
-                        raise ValueError("静置策略格式无效")
+                        platforms = [str(value).strip().lower() for value in item.get("platforms", []) if str(value).strip()]
+                        group_ids = []
+                        for value in item.get("group_ids", []):
+                            parsed_group = int(value)
+                            if parsed_group <= 0:
+                                raise ValueError("分组 ID 必须为正整数")
+                            group_ids.append(parsed_group)
+                        if not platforms or not group_ids:
+                            raise ValueError("每个策略都需要明确的平台和分组 ID")
+                        strategies.append({"id": strategy_id, "name": name, "platforms": sorted(set(platforms)), "group_ids": sorted(set(group_ids)), "status_codes": sorted(set(codes)), "keywords": keywords, "cooldowns": [max(60, round(value * 3600)) for value in cooldown_values]})
                 if raw_strategies is None:
-                    strategies = [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS), "cooldowns": [max(60, round(value * 3600)) for value in hours]}]
-                store.rotation.set_cooldowns([max(60, round(value * 3600)) for value in hours])
-                store.rotation.set_probe(probe_enabled, probe_model)
-                store.rotation.set_strategies(strategies)
+                    strategies = default_strategies([max(60, round(value * 3600)) for value in hours])
+                store.rotation.set_settings(strategies, probe_enabled, probe_model, payload.get("settings_revision"), actor)
                 with store.lock:
-                    store.value["rotation"] = store.rotation.snapshot()
                     store.revision += 1
-                return self.send_json(200, {"rotation": store.value["rotation"]})
-            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                store.update_rotation_readiness()
+                return self.send_rotation()
+            except (ValueError, TypeError, OverflowError) as exc:
+                return self.send_json(400, {"error": redact_text(str(exc))})
+        if parsed.path == "/api/rotation/review":
+            try:
+                payload = self.read_write_payload()
+                store.rotation.acknowledge_review(str(payload.get("key") or ""), str(payload.get("note") or ""),
+                                                  actor, str(payload.get("review_id") or ""))
+                with store.lock:
+                    store.revision += 1
+                store.update_rotation_readiness()
+                return self.send_rotation()
+            except ValueError as exc:
                 return self.send_json(400, {"error": str(exc)})
         if parsed.path == "/api/rotation/restore":
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                payload = self.read_write_payload()
                 key = str(payload.get("key") or "")
-                client = Client(BASE_URL, API_KEY)
+                client = Client(BASE_URL, API_KEY, shared_cache=True)
                 with store.poll_lock:
                     verified: dict[str, dict[str, Any]] = {}
-                    restored = store.rotation.restore_one(client, verified, key, time.time())
+                    restored = store.rotation.restore_one(client, verified, key, time.time(), payload.get("operation_id"), actor)
                     with store.lock:
                         memberships = store.value["group_stats"]["account_ids_by_group"]
-                        if memberships is not None and verified:
+                        if restored and memberships is not None:
                             updated = {group: ids.copy() for group, ids in memberships.items()}
-                            for account_id, account in verified.items():
-                                update_memberships(updated, account_id, account)
+                            account_id, group_id = key.split(":")
+                            if account_id in verified:
+                                update_memberships(updated, account_id, verified[account_id])
+                            elif account_id not in updated.setdefault(group_id, []):
+                                updated[group_id].append(account_id)
                             store.value["group_stats"] = {"account_ids_by_group": updated}
-                        store.value["rotation"] = store.rotation.snapshot()
                         store.revision += 1
                 if not restored:
                     return self.send_json(404, {"error": "静置账号不存在或已恢复"})
-                return self.send_json(200, {"rotation": store.value["rotation"]})
+                store.update_rotation_readiness()
+                return self.send_rotation()
             except (APIError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                store.update_rotation_readiness()
                 return self.send_json(400, {"error": redact_text(str(exc))})
         self.send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
 
@@ -1275,6 +2440,15 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=poll_loop, daemon=True).start()
-    print(f"Sub2API ops monitor listening on {BIND_HOST}:{PORT}", flush=True)
-    Server((BIND_HOST, PORT), Handler).serve_forever()
+    state_path = AUTO_ROTATION_STATE_FILE.resolve()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_name(state_path.name + ".lock").open("a") as state_lock:
+        try:
+            fcntl.flock(state_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("轮换状态已被另一监控进程使用，请停掉旧实例后重试") from None
+        with Server((BIND_HOST, PORT), Handler) as server:
+            threading.Thread(target=recovery_loop, daemon=True, name="rotation-recovery").start()
+            threading.Thread(target=poll_loop, daemon=True).start()
+            print(f"Sub2API ops monitor listening on {BIND_HOST}:{PORT}", flush=True)
+            server.serve_forever()
