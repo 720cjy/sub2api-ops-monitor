@@ -74,6 +74,7 @@ DEFAULT_STRATEGY_ID = "default-upstream"
 MAX_QUARANTINE_RATIO = 0.8
 MIN_GROUP_MODEL_CAPACITY = max(1, int(os.getenv("MIN_GROUP_MODEL_CAPACITY", "1")))
 GROUP_MUTATION_PATH = os.getenv("SUB2API_ATOMIC_GROUP_PATH", "").strip()
+STOCK_ROTATION = os.getenv("SUB2API_ROTATION_MODE", "receipts") == "stock"
 
 
 def is_loopback_bind(host: str) -> bool:
@@ -182,7 +183,7 @@ def sanitize(value: Any, depth: int = 0) -> Any:
         return {
             name: sanitize(item, depth + 1)
             for name, item in value.items()
-            if name.lower() not in SENSITIVE_KEYS and not CREDENTIAL_FIELD.fullmatch(name)
+            if str(name).lower() not in SENSITIVE_KEYS and not CREDENTIAL_FIELD.fullmatch(str(name))
         }
     if isinstance(value, list):
         return [sanitize(item, depth + 1) for item in value]
@@ -825,12 +826,27 @@ class RotationStore:
         self.file_signature = signature
         self.recent_failures = raw.get("recent_failures", {})
         self.entries = raw["entries"]
+        removed = {(str(e.get("account_id")), str(e.get("group_id")), e.get("restore_at"))
+                   for e in raw.get("events", []) if e.get("action") == "removed"
+                   and isinstance(e.get("restore_at"), (int, float))}
         for entry in self.entries.values():
             for field in ("last_error", "review_reason", "last_restore_error"):
                 if field in entry:
                     entry[field] = redact_text(entry[field])
-            if entry["status"] != "ready" and not entry.get("remove_command"):
-                entry["review_reason"] = "旧记录缺少服务端操作凭据，请人工核对"
+            if STOCK_ROTATION and entry["status"] != "ready" and entry.get("remove_command"):
+                entry.setdefault("review_reason", "原子接口操作需要原协议核对，请人工确认")
+            elif entry["status"] != "ready" and not entry.get("remove_command"):
+                key = (str(entry["account_id"]), str(entry["group_id"]), entry["restore_at"])
+                if STOCK_ROTATION and entry["status"] == "quarantined" and (
+                    entry.get("stock_removed") is True or key in removed
+                ):
+                    # Keep prior uncertainty. An old successful remove event can adopt an
+                    # in-flight entry from the single stopped writer's state file.
+                    entry["stock_removed"] = True
+                    if entry.get("restore_pending_groups") is not None:
+                        entry.setdefault("review_reason", "存在未确认的旧恢复写入，请人工核对")
+                else:
+                    entry["review_reason"] = "缺少可核对的移出记录，请人工核对"
         self.events = sanitize(raw.get("events", [])[-EVENTS_LIMIT:])
         self.probe_enabled = raw.get("probe_enabled", PROBE_ENABLED)
         if raw.get("probe_model") in PROBE_MODELS:
@@ -879,7 +895,8 @@ class RotationStore:
                 require(int(entry["cooldown_levels"]) > 0)
             for field in ("restored_at", "restore_retry_at", "remove_retry_at", "pending_since", "last_restore_failure_at"):
                 require(field not in entry or math.isfinite(float(entry[field])))
-            for field in ("pending_groups", "restore_pending_groups"):
+            require("stock_removed" not in entry or isinstance(entry["stock_removed"], bool))
+            for field in ("pending_groups", "restore_pending_groups", "stock_remaining_groups"):
                 require(field not in entry or isinstance(entry[field], list) and all(
                     type(group) is int and group > 0 for group in entry[field]))
             for field, member in (("remove_command", False), ("restore_command", True)):
@@ -977,7 +994,9 @@ class RotationStore:
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            active = [dict(value, key=key) for key, value in self.entries.items() if value.get("status") == "quarantined"]
+            active = [dict(value, key=key, stock_operation_id=self.review_id(value) if STOCK_ROTATION
+                           and value.get("stock_removed") and not value.get("review_reason") else "")
+                      for key, value in self.entries.items() if value.get("status") == "quarantined"]
             active.sort(key=lambda item: float(item.get("restore_at") or 0))
             pending = [dict(entry, key=key, review_id=self.review_id(entry)) for key, entry in self.entries.items()
                        if entry.get("review_reason") or entry.get("restore_command") or entry["status"] == "quarantine_pending"]
@@ -985,9 +1004,13 @@ class RotationStore:
 
     def check_support(self, client: Client, action: str = "remove") -> None:
         try:
-            if not atomic_group_path_ready():
-                raise APIError("缺少原子分组接口")
-            client.check_rotation_support(self.probe_enabled, action)
+            if STOCK_ROTATION:
+                if self.probe_enabled:
+                    raise APIError("兼容模式需要关闭探活，旧测试接口会改变账号状态")
+            else:
+                if not atomic_group_path_ready():
+                    raise APIError("缺少原子分组接口")
+                client.check_rotation_support(self.probe_enabled, action)
         except APIError as exc:
             if action == "remove":
                 self.capability_error = friendly_error(exc)
@@ -1035,6 +1058,8 @@ class RotationStore:
             self.ensure_storage()
             if expected_revision != self.settings_revision:
                 raise RotationConflict("策略版本已变化，请放弃旧草稿后按最新设置重新编辑")
+            if STOCK_ROTATION and probe_enabled:
+                raise ValueError("兼容模式需要关闭探活，旧测试接口会改变账号状态")
             previous = self.strategies, self.cooldowns, self.probe_enabled, self.probe_model, self.events
             self.strategies = strategies
             self.cooldowns = list(strategies[0]["cooldowns"]) if strategies else list(COOLDOWN_SECONDS)
@@ -1114,6 +1139,13 @@ class RotationStore:
             self.baseline_complete = True
 
     def recover(self, client: Client, accounts: dict[str, dict[str, Any]], current: float) -> None:
+        if STOCK_ROTATION:
+            try:
+                self.check_support(client, "restore")
+            except APIError:
+                return
+            self.restore_due(client, accounts, current)
+            return
         available = set()
         for action in ("lookup", "restore"):
             try:
@@ -1192,7 +1224,8 @@ class RotationStore:
                     except RejectedWrite:
                         continue
                     except APIError:
-                        if self.entries.get(self.key(account_id, error.get("group_id")), {}).get("remove_command"):
+                        entry = self.entries.get(self.key(account_id, error.get("group_id")), {})
+                        if entry.get("remove_command") or entry.get("review_reason"):
                             continue
                         self.seen_error_ids.pop(error_dedup_id(error), None)
                         deferred.add(account_id)
@@ -1278,7 +1311,7 @@ class RotationStore:
         if group_number not in groups:
             self.events.append(dict(decision, at=now(), action="ignored", reason="账号已不在目标分组"))
             return
-        if not atomic_group_path_ready():
+        if not STOCK_ROTATION and not atomic_group_path_ready():
             self.events.append(dict(decision, at=now(), action="guard_blocked", guard="缺少原子分组接口"))
             return
 
@@ -1303,6 +1336,11 @@ class RotationStore:
         model = str(error.get("model") or "")
         excluded = set(excluded_accounts or ())
         excluded.update(member_id for member_id, gid in uncertain_members if gid == group_number)
+        required_models = stock_models(account) if STOCK_ROTATION else set()
+        if STOCK_ROTATION and model not in required_models:
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对账号模型映射"))
+            return
+        model_counts = dict.fromkeys(required_models, 0)
         remaining = 0
         if model:
             for member_id, member in accounts.items():
@@ -1321,7 +1359,15 @@ class RotationStore:
                     continue
                 if not candidate_available(member, model, current):
                     continue
-                remaining += 1
+                if STOCK_ROTATION:
+                    for name in stock_models(member) & required_models:
+                        model_scope = json.dumps([str(error["platform"]), str(group_id), name])
+                        if (member_id not in self.recent_failures.get(model_scope, {})
+                                and candidate_available(member, name, current)):
+                            model_counts[name] += 1
+                    remaining = min(model_counts.values(), default=0)
+                else:
+                    remaining += 1
                 if remaining >= MIN_GROUP_MODEL_CAPACITY:
                     break
         if all_abnormal or cap_reached or remaining < MIN_GROUP_MODEL_CAPACITY:
@@ -1331,11 +1377,18 @@ class RotationStore:
             return
 
         self.check_support(client)
+        safe_message = redact_text(str(error.get("message") or ""))
+        if STOCK_ROTATION:
+            self.save_pending(entry, status="quarantine_pending", restore_at=current + duration,
+                              model=model, last_error=safe_message, cooldown_seconds=duration,
+                              pending_groups=sorted(groups - {group_number}), decision=decision,
+                              errors=[*entry["errors"], {"at": current, "error_id": error_id}])
+            self.stock_change(client, accounts, entry, current, member=False, before=account)
+            return
         command = {"operation_id": secrets.token_hex(16), "group_id": group_number, "member": False,
                    "model": model, "platform": error.get("platform"), "minimum_remaining": MIN_GROUP_MODEL_CAPACITY,
                    "excluded_account_ids": sorted(int(i) for i in excluded if i.isascii() and i.isdecimal()),
                    "expires_at": current + ERROR_LOOKBACK_SECONDS}
-        safe_message = redact_text(str(error.get("message") or ""))
         try:
             self.save_pending(entry, status="quarantine_pending", restore_at=current + duration, model=model,
                               last_error=safe_message, cooldown_seconds=duration, remove_command=command,
@@ -1355,6 +1408,46 @@ class RotationStore:
             entry.clear()
             entry.update(previous)
             raise
+
+    def stock_change(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
+                     current: float, *, member: bool, before: dict[str, Any],
+                     manual: bool = False, actor: str = "自动轮换") -> None:
+        account_id, group_id = str(entry["account_id"]), entry["group_id"]
+        groups = group_ids_for(before)
+        expected = [g for g in groups if member or g != group_id]
+        if member and group_id not in expected:
+            expected.append(group_id)
+        event = {"account_id": account_id, "group_id": group_id, "actor": actor}
+        try:
+            observed = read_account(client, account_id)
+            if group_ids_for(observed) != groups:
+                raise APIError("写入前分组已变化")
+            if groups != expected:
+                client.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": expected})
+                observed = read_account(client, account_id)
+                if set(group_ids_for(observed)) != set(expected):
+                    raise APIError("写入后分组与预期不一致")
+        except APIError as exc:
+            # Without an operation receipt, never retry a possibly applied write.
+            entry["review_reason"] = friendly_error(exc)
+            self.events.append(dict(event, at=now(), action="verification_failed", reason=entry["review_reason"]))
+            self.save()
+            raise
+        accounts[account_id] = observed
+        if member:
+            entry.pop("stock_removed", None)
+            entry.pop("stock_remaining_groups", None)
+            event.update(error_count=len(entry["errors"]), duration_seconds=entry.get("cooldown_seconds"))
+            self.finish_restore(entry, event, current, manual)
+        else:
+            decision = entry.pop("decision")
+            entry.pop("pending_groups")
+            entry.update(status="quarantined", stock_removed=True, stock_remaining_groups=expected, **{
+                key: decision[key] for key in ("strategy_id", "strategy_name", "cooldown_level",
+                                               "cooldown_levels", "account_name", "group_name")})
+            self.events.append(dict(decision, at=now(), action="removed", actor=actor,
+                                    reason=entry["last_error"], restore_at=entry["restore_at"]))
+        self.save()
 
     def process_command(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
                         command: dict[str, Any], current: float, *, submit: bool) -> None:
@@ -1490,7 +1583,7 @@ class RotationStore:
             if entry.get("status") != "quarantined" or max(float(entry.get("restore_at", 0)),
                                                              float(entry.get("restore_retry_at", 0))) > current:
                 continue
-            if not atomic_group_path_ready():
+            if not STOCK_ROTATION and not atomic_group_path_ready():
                 entry["restore_retry_at"] = current + 300
                 self.events.append({"at": now(), "action": "verification_failed", "account_id": entry["account_id"],
                                     "group_id": entry["group_id"], "reason": "未配置原子分组接口，无法自动恢复"})
@@ -1506,6 +1599,25 @@ class RotationStore:
 
     def restore_group(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
                       current: float, manual: bool, actor: str = "自动轮换") -> None:
+        if STOCK_ROTATION:
+            if (entry.get("review_reason") or not entry.get("stock_removed")
+                    or entry.get("remove_command") or entry.get("restore_pending_groups") is not None):
+                raise APIError("恢复归属无法核对，请人工确认")
+            self.check_support(client, "restore")
+            account = read_account(client, str(entry["account_id"]))
+            # Persist an intent only when there is a write to make. A restart
+            # between the PUT and its readback must never resubmit that intent.
+            groups = set(group_ids_for(account))
+            if entry["group_id"] not in groups:
+                remaining_groups = entry.get("stock_remaining_groups")
+                if remaining_groups is not None and groups != set(remaining_groups):
+                    entry["review_reason"] = "静置后其他分组发生变化，请人工核对"
+                    self.save()
+                    raise APIError(entry["review_reason"])
+                self.save_pending(entry, restore_pending_groups=sorted(groups | {entry["group_id"]}))
+            self.stock_change(client, accounts, entry, current, member=True, before=account,
+                              manual=manual, actor=actor)
+            return
         original = entry.get("remove_command")
         version = entry.get("membership_version")
         if entry.get("review_reason") or not original or not version:
@@ -1573,6 +1685,11 @@ class RotationStore:
             entry = self.entries.get(key)
             if not entry or entry.get("status") != "quarantined":
                 return False
+            if STOCK_ROTATION:
+                if expected_operation_id != self.review_id(entry):
+                    raise RotationConflict("静置记录已变化，请刷新后核对本轮静置")
+                self.restore_group(client, accounts, entry, current, manual=True, actor=actor)
+                return True
             original = entry.get("remove_command")
             if not original:
                 raise APIError("缺少可核对的移出凭据，需人工核对")
@@ -1616,6 +1733,17 @@ def group_ids_for(account: dict[str, Any]) -> list[int]:
         if parsed > 0:
             result.append(parsed)
     return result
+
+
+def stock_models(account: dict[str, Any]) -> set[str]:
+    credentials = account.get("credentials")
+    mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
+    if not isinstance(mapping, dict) or any(
+        not isinstance(label, str) or not label.strip() or "*" in label
+        for pair in mapping.items() for label in pair
+    ):
+        return set()
+    return set(mapping)
 
 
 def update_memberships(memberships: dict[str, list[str]], account_id: str, account: dict[str, Any]) -> None:

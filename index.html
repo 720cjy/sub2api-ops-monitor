@@ -137,7 +137,7 @@ function activeRows(active) {
   if (!page.length) return '<tr><td colspan="6" class="empty">当前没有静置或待核对的账号</td></tr>';
   return page.map(entry => {
     const command = entry.restore_command || entry.remove_command;
-    let action = `<button class="restore-button" data-restore-key="${esc(entry.key)}" data-operation-id="${esc(entry.remove_command?.operation_id)}">提前入组</button>`;
+    let action = `<button class="restore-button" data-restore-key="${esc(entry.key)}" data-operation-id="${esc(entry.remove_command?.operation_id || entry.stock_operation_id)}">提前入组</button>`;
     if (entry.review_reason) {
       action = `${esc('人工核对 · '+entry.review_reason)} <button class="restore-button" data-review-key="${esc(entry.key)}" data-review-id="${esc(entry.review_id)}">记录核对结果</button>`;
     } else if (entry.status === 'quarantine_pending' || entry.restore_command) {
