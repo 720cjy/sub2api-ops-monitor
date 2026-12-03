@@ -70,6 +70,8 @@ OPS_AUDIT_PROXY_SECRET=填入与认证反向代理一致的随机共享密钥
 
 ### 打包发布
 
+提交、打 Tag、CI 验收、上线与回退的完整步骤见[发布流程](docs/release-process.md)。
+
 推送 `monitor-v*` Tag 会触发 GitHub Actions。流水线运行本机同类检查，使用 `Dockerfile.release` 构建 Linux AMD64 镜像，并在无外网的容器里用合成数据检查静置、恢复、旧记录接手和质量接口。
 
 通过后的 CI 产物含镜像归档、SHA-256、镜像 ID 和源码提交。部署时核对归档校验值，将镜像交给运维手动切换。状态文件和站点凭据由部署端提供。
