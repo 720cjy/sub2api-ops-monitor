@@ -44,7 +44,7 @@ function renderDraft() {
   const list = settingsDraft || [];
   $('strategy-fields').classList.toggle('hidden', !settingsDraft);
   $('discard-settings').classList.toggle('hidden', !settingsDraft);
-  $('strategy-fields').innerHTML = list.map((item,index)=>`<div class="strategy-card"><div class="strategy-card-head"><strong>策略 ${index+1}</strong><button class="inline-button" onclick="removeStrategy(${index})">删除</button></div><label>策略名称<input data-strategy="name" data-index="${index}" value="${esc(item.name||'')}"></label><label>平台（逗号分隔）<input data-strategy="platforms" data-index="${index}" value="${esc(item.platforms)}"><small>例如 openai；旧策略须补充后重新保存</small></label><label>分组 ID（逗号分隔）<input data-strategy="groups" data-index="${index}" value="${esc(item.groups)}"><small>只对列出的分组生效</small></label><label>错误码<input data-strategy="codes" data-index="${index}" value="${esc(item.codes)}"><small>多个状态码用逗号分隔，例如 502, 503</small></label><label>关键词<textarea data-strategy="keywords" data-index="${index}" rows="3">${esc(item.keywords)}</textarea><small>每行一个关键词，不区分大小写</small></label><div class="strategy-cooldowns">${item.hours.map((v,step)=>`<label>第${step+1}次错误${step===(item.hours.length-1)?'及以后':''}（小时）<input type="number" min="0.01" step="any" data-strategy="cooldown" data-index="${index}" data-step="${step}" value="${esc(v)}"></label>`).join('')}</div><div class="strategy-cooldown-actions"><button class="inline-button" onclick="adjustStrategyCooldown(${index},-1)">− 减少错误档位</button><button class="inline-button" onclick="adjustStrategyCooldown(${index},1)">＋ 增加错误档位</button></div></div>`).join('') || (settingsDraft ? '<div class="muted">草稿没有策略。保存后将停用全部静置策略。</div>' : '');
+  $('strategy-fields').innerHTML = list.map((item,index)=>`<div class="strategy-card"><div class="strategy-card-head"><strong>策略 ${index+1}</strong><button class="inline-button" onclick="removeStrategy(${index})">删除</button></div><label>策略名称<input data-strategy="name" data-index="${index}" value="${esc(item.name||'')}"></label><label>平台（逗号分隔）<input data-strategy="platforms" data-index="${index}" value="${esc(item.platforms)}"><small>例如 openai；平台与分组都填写后，策略才参与静置</small></label><label>分组 ID（逗号分隔）<input data-strategy="groups" data-index="${index}" value="${esc(item.groups)}"><small>填写 ModelAPI 分组管理中的数字 ID，例如 12, 34</small></label><label>错误码<input data-strategy="codes" data-index="${index}" value="${esc(item.codes)}"><small>多个状态码用逗号分隔，例如 502, 503</small></label><label>关键词<textarea data-strategy="keywords" data-index="${index}" rows="3">${esc(item.keywords)}</textarea><small>每行一个关键词，不区分大小写</small></label><div class="strategy-cooldowns">${item.hours.map((v,step)=>`<label>第${step+1}次错误${step===(item.hours.length-1)?'及以后':''}（小时）<input type="number" min="0.01" step="any" data-strategy="cooldown" data-index="${index}" data-step="${step}" value="${esc(v)}"></label>`).join('')}</div><div class="strategy-cooldown-actions"><button class="inline-button" onclick="adjustStrategyCooldown(${index},-1)">− 减少错误档位</button><button class="inline-button" onclick="adjustStrategyCooldown(${index},1)">＋ 增加错误档位</button></div></div>`).join('') || (settingsDraft ? '<div class="muted">草稿没有策略。保存后将停用全部静置策略。</div>' : '');
 }
 
 function renderStrategies(rotation) {
@@ -107,8 +107,8 @@ function collectStrategies() {
   captureFields();
   const split = (value, separator) => value.split(separator).map(v => v.trim()).filter(Boolean);
   return settingsDraft.map(item => ({
-    id: item.id, name: item.name, platforms: split(item.platforms, ','),
-    group_ids: split(item.groups, ','), status_codes: split(item.codes, ','),
+    id: item.id, name: item.name, platforms: split(item.platforms, /[,，、]/),
+    group_ids: split(item.groups, /[,，、]/), status_codes: split(item.codes, /[,，、]/),
     keywords: split(item.keywords, '\n'), cooldowns_hours: item.hours.map(Number)
   }));
 }

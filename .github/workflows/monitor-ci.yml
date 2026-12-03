@@ -46,7 +46,8 @@ jobs:
             --label "org.opencontainers.image.version=$GITHUB_REF_NAME" .
           docker run --rm --pull never --network none --read-only --cap-drop ALL \
             --pids-limit 64 --memory 128m --tmpfs /tmp:rw,nosuid,nodev,size=8m,mode=1777 \
-            --env SUB2API_ROTATION_MODE=stock --env AUTO_ROTATION_ENABLED=true \
+            --env SUB2API_ROTATION_MODE=stock --env AUTO_ROTATION_ENABLED=0 \
+            --env SUB2API_BASE_URL=http://127.0.0.1:1 \
             --env ROTATION_PROBE_ENABLED=false --env AUTO_ROTATION_STATE_FILE=/tmp/state.json \
             --env OPS_AUDIT_PROXY_SECRET=synthetic-only-at-least-32-characters \
             -i "$image" python -B - < .github/scripts/smoke_release.py

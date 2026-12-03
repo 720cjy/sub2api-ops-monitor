@@ -2376,12 +2376,11 @@ class Handler(BaseHTTPRequestHandler):
                         platforms = [str(value).strip().lower() for value in item.get("platforms", []) if str(value).strip()]
                         group_ids = []
                         for value in item.get("group_ids", []):
-                            parsed_group = int(value)
-                            if parsed_group <= 0:
-                                raise ValueError("分组 ID 必须为正整数")
-                            group_ids.append(parsed_group)
-                        if not platforms or not group_ids:
-                            raise ValueError("每个策略都需要明确的平台和分组 ID")
+                            number = str(value).strip()
+                            if not number.isdecimal() or int(number) <= 0:
+                                raise ValueError(f"策略“{name}”的分组 ID 必须为正整数，请填写 ModelAPI 分组管理中的 ID")
+                            group_ids.append(int(number))
+                        # Incomplete scopes are saved for editing; match_strategy skips them.
                         strategies.append({"id": strategy_id, "name": name, "platforms": sorted(set(platforms)), "group_ids": sorted(set(group_ids)), "status_codes": sorted(set(codes)), "keywords": keywords, "cooldowns": [max(60, round(value * 3600)) for value in cooldown_values]})
                 if raw_strategies is None:
                     strategies = default_strategies([max(60, round(value * 3600)) for value in hours])
