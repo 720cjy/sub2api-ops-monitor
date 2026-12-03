@@ -34,7 +34,8 @@ def check_rotation():
     clock = time.time()
     fixture = Accounts()
     store = app.RotationStore()
-    assert store.enabled and not store.storage_error
+    assert not store.enabled and not store.storage_error
+    assert store.set_enabled(True, "local-test")
     store.strategies = [{"id": "test", "name": "synthetic", "status_codes": [503],
                          "keywords": ["overloaded"], "platforms": ["openai"],
                          "group_ids": [19], "cooldowns": [60]}]
@@ -65,6 +66,11 @@ def check_rotation():
 
 
 def check_http():
+    legacy = {"id": "legacy", "name": "旧策略", "status_codes": [502, 503],
+              "keywords": ["overloaded"], "cooldowns": [600]}
+    app.AUTO_ROTATION_STATE_FILE.write_text(json.dumps(
+        {"enabled": False, "probe_enabled": False, "entries": {}, "strategies": [legacy]}), encoding="utf-8")
+    app.store = app.Store()
     sample_time = time.time()
     app.store.value["usage_logs"] = [
         {"id": i, "status": "success", "first_token_ms": 1000, "duration_ms": 5000,
@@ -85,15 +91,36 @@ def check_http():
             else:
                 raise AssertionError("Expected missing operator identity to be rejected")
             headers = {"Host": host, "X-Ops-Proxy-Secret": app.AUDIT_PROXY_SECRET, "X-Ops-Operator": "local-test"}
+            rotation = None
             for path in ("/", "/api/status", "/api/quality"):
                 with urllib.request.urlopen(urllib.request.Request(endpoint + path, headers=headers), timeout=3) as resp:
                     assert resp.status == 200
+                    if path == "/api/status":
+                        rotation = json.load(resp)["rotation"]
                     if path == "/api/quality":
                         assert '"tps_by_length": {"32": ' in json.dumps(json.load(resp))
+            assert not rotation["enabled"]
+
+            def post(path, payload):
+                action_headers = {**headers, "X-Ops-Token": app.WRITE_TOKEN, "Content-Type": "application/json"}
+                request = urllib.request.Request(endpoint + path, json.dumps(payload).encode(), action_headers)
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    return json.load(response)["rotation"]
+
+            saved = post("/api/rotation/settings", {
+                "settings_revision": rotation["settings_revision"], "probe_enabled": False,
+                "cooldowns_hours": [0.5],
+                "strategies": [dict(legacy, cooldowns_hours=[0.5])],
+            })
+            assert saved["strategies"][0]["cooldowns"] == [1800]
+            assert saved["strategies"][0]["group_ids"] == []
+            assert app.RotationStore().strategies == saved["strategies"]
+            assert post("/api/rotation/toggle", {"enabled": True})["enabled"]
+            assert not post("/api/rotation/toggle", {"enabled": False})["enabled"]
         finally:
             server.shutdown()
             thread.join(3)
-    print("PASS: authentication, homepage, status and 20-record quality response")
+    print("PASS: authentication, homepage, quality, legacy settings save and manual rotation toggle")
 
 
 check_rotation()

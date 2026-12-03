@@ -1194,6 +1194,47 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertEqual(store.rotation.snapshot()["cooldowns"], before["cooldowns"])
 
+    def test_legacy_strategies_can_be_saved_and_stay_inactive_without_scope(self):
+        store = app.Store()
+        legacy = {"id": "legacy", "name": "旧策略", "status_codes": [502, 503],
+                  "keywords": ["overloaded"], "cooldowns": [60, 120]}
+        store.rotation.set_settings([legacy], False, store.rotation.probe_model,
+                                    store.rotation.settings_revision)
+        store = app.Store()
+
+        payload = {"settings_revision": store.rotation.settings_revision, "cooldowns_hours": [0.5],
+                   "probe_enabled": False, "strategies": [
+                       dict(legacy, platforms=[], group_ids=[], cooldowns_hours=[0.5, 1]),
+                       dict(legacy, id="scoped", platforms=["openai"], group_ids=[10], cooldowns_hours=[1]),
+                   ]}
+        handler = object.__new__(app.Handler)
+        handler.path = "/api/rotation/settings"
+        handler.allowed_write = lambda: True
+        handler.send_json = lambda code, body: (code, body)
+
+        def submit():
+            body = json.dumps(payload).encode()
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            with patch.object(app, "store", store):
+                return handler.do_POST()
+
+        payload["strategies"][0]["group_ids"] = ["502, 503"]
+        code, result = submit()
+        self.assertEqual(code, 400)
+        self.assertIn("策略“旧策略”的分组 ID", result["error"])
+        self.assertEqual(store.rotation.strategies, [legacy])
+
+        payload["strategies"][0]["group_ids"] = []
+        code, result = submit()
+        self.assertEqual(code, 200)
+        self.assertEqual(result["rotation"]["strategies"][0]["cooldowns"], [1800, 3600])
+        reloaded = app.RotationStore()
+        self.assertEqual(reloaded.strategies[0]["group_ids"], [])
+        self.assertEqual(reloaded.match_strategy(self.error)["id"], "scoped")
+        self.assertIsNone(reloaded.match_strategy(dict(self.error, group_id=20)))
+        self.assertEqual(self.client.writes, [])
+
     def test_saved_strategy_runs_through_quarantine_and_restore(self):
         store = app.Store()
         payload = json.dumps({"settings_revision": store.rotation.settings_revision, "cooldowns_hours": [1 / 60], "probe_enabled": False,
