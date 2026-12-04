@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import model_cooldown
 import quality
 
 ROOT = Path(__file__).resolve().parent
@@ -42,6 +43,9 @@ AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
 POLL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "30")))
+MODEL_COOLDOWN_GROUP_ID = int(os.getenv("OPS_MODEL_COOLDOWN_GROUP_ID") or "0")
+MODEL_COOLDOWN_ENFORCE = os.getenv("OPS_MODEL_COOLDOWN_ENFORCE", "false").strip().lower() == "true"
+MODEL_RULE_EDIT = os.getenv("OPS_MODEL_RULE_EDIT", "false").strip().lower() == "true"
 PAGE_SIZE = max(10, min(500, int(os.getenv("OPS_PAGE_SIZE", "500"))))
 DATA_RETENTION_HOURS = max(24, int(os.getenv("OPS_DATA_RETENTION_HOURS", "168")))
 MAX_API_PAGES = max(1, int(os.getenv("OPS_MAX_API_PAGES", "300")))
@@ -732,6 +736,8 @@ def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
         "created_at": created, "ts": parse_time(created), "status": "success",
         "account_id": pick(item, "account_id"),
         "model": pick(item, "model"), "stream": item.get("stream"),
+        "upstream_model": pick(item, "upstream_model"), "group_id": pick(item, "group_id"),
+        "inbound_endpoint": pick(item, "inbound_endpoint"),
         "service_tier": pick(item, "service_tier"),
         "reasoning_effort": pick(item, "reasoning_effort"),
         "first_token_ms": pick(item, "first_token_ms"),
@@ -774,18 +780,30 @@ def in_window(item: dict[str, Any], start: float | None, end: float | None) -> b
 
 
 def default_strategies(cooldowns: list[int] | None = None) -> list[dict[str, Any]]:
+    if MODEL_COOLDOWN_GROUP_ID > 0:
+        return [{"id": "model-overload-503", "name": "模型过载 503", "platforms": ["openai"],
+                 "group_ids": [MODEL_COOLDOWN_GROUP_ID], "status_codes": [503],
+                 "keywords": list(model_cooldown.MARKERS), "followup_minutes": 30, "minimum_spare": max(2, MIN_GROUP_MODEL_CAPACITY),
+                 "cooldowns": [900, 1800] if cooldowns is None else cooldowns}]
     return [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "platforms": ["openai"],
              "group_ids": [], "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS),
              "cooldowns": list(COOLDOWN_SECONDS) if cooldowns is None else cooldowns}]
+
+
+def check_model_policy_support(client: Client) -> None:
+    capability = unwrap(client.get("/api/v1/admin/accounts/model-cooldown/capabilities"))
+    if (not isinstance(capability, dict) or capability.get("protocol") != "model-cooldown-cas-v1"
+            or capability.get("extend") is not True):
+        raise APIError("主站未开放原生模型静置扩展，第二档仅供预览")
 
 
 class RotationStore:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.started_at = time.time()
-        self.enabled = AUTO_ROTATION_ENABLED
+        self.enabled = AUTO_ROTATION_ENABLED and not MODEL_COOLDOWN_GROUP_ID
         self.resume_after_network = False
-        self.cooldowns = list(COOLDOWN_SECONDS)
+        self.cooldowns = list(default_strategies()[0]["cooldowns"])
         self.seen_error_ids: dict[str, float] = {}
         self.entries: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
@@ -800,6 +818,7 @@ class RotationStore:
         self.last_persisted_at = ""
         self.reload_required = False
         self.file_signature = None
+        self.legacy_settings: dict[str, Any] = {}
         self.load()
 
     def load(self) -> None:
@@ -852,6 +871,23 @@ class RotationStore:
         if raw.get("probe_model") in PROBE_MODELS:
             self.probe_model = raw["probe_model"]
         self.strategies = raw["strategies"] if "strategies" in raw else default_strategies()
+        saved_model_mode = raw.get("policy_scope") == "model"
+        self.legacy_settings = raw.get("legacy_settings", {}) if saved_model_mode else {}
+        if MODEL_COOLDOWN_GROUP_ID > 0:
+            self.enabled = saved_model_mode and MODEL_COOLDOWN_ENFORCE and raw.get("enabled") is True
+            self.resume_after_network = False
+            if saved_model_mode and any(s.get("group_ids") != [MODEL_COOLDOWN_GROUP_ID] for s in self.strategies):
+                self.enabled = False
+                self.strategies = default_strategies()
+                self.cooldowns = list(self.strategies[0]["cooldowns"])
+            if not saved_model_mode:
+                self.legacy_settings = {key: raw[key] for key in ("strategies", "cooldowns", "enabled") if key in raw}
+                self.strategies = default_strategies()
+                self.cooldowns = list(self.strategies[0]["cooldowns"])
+        elif saved_model_mode:
+            self.strategies = self.legacy_settings.get("strategies", default_strategies())
+            self.cooldowns = self.legacy_settings.get("cooldowns", list(COOLDOWN_SECONDS))
+            self.enabled = False
         self.reload_required = False
         self.storage_error = ""
 
@@ -956,6 +992,8 @@ class RotationStore:
                  "seen_error_ids": self.seen_error_ids, "entries": self.entries,
                  "events": self.events, "probe_enabled": self.probe_enabled,
                  "probe_model": self.probe_model, "strategies": self.strategies}
+        if MODEL_COOLDOWN_GROUP_ID > 0:
+            state.update(policy_scope="model", legacy_settings=self.legacy_settings)
         path = AUTO_ROTATION_STATE_FILE
         temporary = None
         try:
@@ -1000,7 +1038,7 @@ class RotationStore:
             active.sort(key=lambda item: float(item.get("restore_at") or 0))
             pending = [dict(entry, key=key, review_id=self.review_id(entry)) for key, entry in self.entries.items()
                        if entry.get("review_reason") or entry.get("restore_command") or entry["status"] == "quarantine_pending"]
-            return {"restore_error": self.restore_error, "capability_error": self.capability_error, "pending": pending, "storage_error": self.storage_error, "enabled": self.enabled, "network_paused": self.resume_after_network, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "settings_revision": self.settings_revision, "atomic_group_path_configured": atomic_group_path_ready()}
+            return {"restore_error": self.restore_error, "capability_error": self.capability_error, "pending": pending, "storage_error": self.storage_error, "enabled": self.enabled, "network_paused": self.resume_after_network, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "settings_revision": self.settings_revision, "atomic_group_path_configured": atomic_group_path_ready(), "model_policy": MODEL_COOLDOWN_GROUP_ID > 0, "model_policy_group": MODEL_COOLDOWN_GROUP_ID, "model_policy_can_enable": MODEL_COOLDOWN_ENFORCE}
 
     def check_support(self, client: Client, action: str = "remove") -> None:
         try:
@@ -1027,12 +1065,19 @@ class RotationStore:
             self.ensure_storage()
             if type(enabled) is not bool:
                 raise ValueError("请刷新页面并明确选择启用或停用")
-            if enabled and ROTATION_REMOVALS_BLOCKED:
+            if enabled and MODEL_COOLDOWN_GROUP_ID > 0 and not MODEL_COOLDOWN_ENFORCE:
+                raise APIError("部署配置 OPS_MODEL_COOLDOWN_ENFORCE 未允许模型静置")
+            if enabled and MODEL_COOLDOWN_GROUP_ID <= 0 and ROTATION_REMOVALS_BLOCKED:
                 raise APIError("部署配置 AUTO_ROTATION_ENABLED=false 已禁止新增静置")
             if self.enabled == enabled and not self.resume_after_network:
                 return self.enabled
             if enabled:
-                self.check_support(Client(BASE_URL, API_KEY, shared_cache=True))
+                client = Client(BASE_URL, API_KEY, shared_cache=True)
+                if MODEL_COOLDOWN_GROUP_ID > 0:
+                    check_model_policy_support(client)
+                    self.capability_error = ""
+                else:
+                    self.check_support(client)
             previous = self.enabled, self.resume_after_network, self.started_at, self.events
             self.enabled = enabled
             self.resume_after_network = False
@@ -1058,9 +1103,23 @@ class RotationStore:
             self.ensure_storage()
             if expected_revision != self.settings_revision:
                 raise RotationConflict("策略版本已变化，请放弃旧草稿后按最新设置重新编辑")
+            if MODEL_COOLDOWN_GROUP_ID > 0:
+                if len({item["id"] for item in strategies}) != len(strategies):
+                    raise ValueError("策略 ID 重复")
+                for strategy in strategies:
+                    if (strategy["status_codes"] != [503] or strategy["platforms"] != ["openai"]
+                            or strategy["group_ids"] != [MODEL_COOLDOWN_GROUP_ID]):
+                        raise ValueError(f"模型静置策略适用于 OpenAI、503 和当前分组 {MODEL_COOLDOWN_GROUP_ID}")
+                    if not model_cooldown.valid_tiers(strategy["cooldowns"]):
+                        raise ValueError("首档须为正整数分钟且小于第二档，第二档支持 30 或 45 分钟")
+                    if not 1 <= strategy.get("followup_minutes", 30) <= 45 or not 2 <= strategy.get("minimum_spare", 2) <= 200:
+                        raise ValueError("升档观察时间须为 1–45 分钟，备用账号须为 2–200 个")
             if STOCK_ROTATION and probe_enabled:
                 raise ValueError("兼容模式需要关闭探活，旧测试接口会改变账号状态")
             previous = self.strategies, self.cooldowns, self.probe_enabled, self.probe_model, self.events
+            previous_started = self.started_at
+            if MODEL_COOLDOWN_GROUP_ID > 0 and strategies != self.strategies:
+                self.started_at = time.time()
             self.strategies = strategies
             self.cooldowns = list(strategies[0]["cooldowns"]) if strategies else list(COOLDOWN_SECONDS)
             self.probe_enabled, self.probe_model = probe_enabled, probe_model
@@ -1071,7 +1130,57 @@ class RotationStore:
                 self.save()
             except RotationStorageError:
                 self.strategies, self.cooldowns, self.probe_enabled, self.probe_model, self.events = previous
+                self.started_at = previous_started
                 raise
+
+    def first_rule(self, client, payload, actor, apply):
+        if MODEL_COOLDOWN_GROUP_ID <= 0 or (apply and not MODEL_RULE_EDIT):
+            raise ValueError("部署未开放此项操作")
+        account_id = payload.get("account_id")
+        if type(account_id) is not int or account_id <= 0:
+            raise ValueError("请输入有效账号 ID")
+        path = f"/api/v1/admin/accounts/{account_id}"
+
+        def load_account():
+            account = unwrap(client.get(path))
+            if (not isinstance(account, dict) or account.get("id") != account_id
+                    or account.get("platform") != "openai"
+                    or group_ids_for(account) != [MODEL_COOLDOWN_GROUP_ID]):
+                raise ValueError("仅支持当前分组独占的 OpenAI 账号")
+            return account
+
+        with self.lock:
+            self.ensure_storage()
+            strategy = next((s for s in self.strategies if s["id"] == payload.get("strategy_id")), None)
+            if not strategy or payload.get("settings_revision") != self.settings_revision:
+                raise RotationConflict("策略已变更，请重新核对")
+            account = load_account()
+            before, after, rules = model_cooldown.first_rule_plan(account, strategy)
+            version = model_cooldown.identity(account_id, account.get("name"), self.settings_revision,
+                                              strategy["id"], account["credentials"]["temp_unschedulable_rules"])
+            plan = {"account_name": account.get("name"), "before": before, "after": after,
+                    "version": version, "editable": MODEL_RULE_EDIT, "changed": before != after}
+            if not apply:
+                return plan
+            if payload.get("version") != version:
+                raise RotationConflict("账号规则已变更，请重新核对")
+            if before == after:
+                return plan
+            # This endpoint merges credential keys. Never submit tokens or account.extra.
+            self.events.append({"at": now(), "action": "model_rule_requested", "actor": actor,
+                                "account_id": account_id, "group_id": MODEL_COOLDOWN_GROUP_ID,
+                                "before": before, "after": after})
+            self.save()
+            client.post("/api/v1/admin/accounts/bulk-update", {
+                "account_ids": [account_id], "credentials": {"temp_unschedulable_rules": rules},
+            })
+            current = load_account().get("credentials") or {}
+            if current.get("temp_unschedulable_enabled") is not True or current.get("temp_unschedulable_rules") != rules:
+                raise APIError("主站规则回读不一致")
+            self.events.append({"at": now(), "action": "model_rule_updated", "actor": actor,
+                                "account_id": account_id, "group_id": MODEL_COOLDOWN_GROUP_ID})
+            self.save()
+            return plan
 
     def probe_before_restore(self, client: Client, entry: dict[str, Any], current: float) -> None:
         if not self.probe_enabled:
@@ -1091,7 +1200,7 @@ class RotationStore:
     def pause_for_network(self, reason: str) -> None:
         with self.lock:
             self.ensure_storage()
-            if self.enabled:
+            if self.enabled and MODEL_COOLDOWN_GROUP_ID <= 0:
                 self.enabled = False
                 self.resume_after_network = True
                 self.events.append({"at": now(), "action": "network_paused", "reason": reason})
@@ -1166,6 +1275,8 @@ class RotationStore:
             try:
                 if recover:
                     self.recover(client, accounts, current)
+                if MODEL_COOLDOWN_GROUP_ID > 0:
+                    return
                 if ROTATION_REMOVALS_BLOCKED:
                     self.capability_error = "部署配置已禁止新增静置"
                     return
@@ -1769,6 +1880,9 @@ class Store:
         self.usage_history_thread: threading.Thread | None = None
         self.usage_history_done = False
         self.usage_history_before = None
+        self.model_cooldown = (model_cooldown.Observer(MODEL_COOLDOWN_GROUP_ID, max(2, MIN_GROUP_MODEL_CAPACITY), MODEL_COOLDOWN_ENFORCE)
+                               if MODEL_COOLDOWN_GROUP_ID > 0 else None)
+        self.model_cooldown_thread: threading.Thread | None = None
         self.source_cursors: dict[str, float] = {}
         self.rotation_readiness = {"required": False, "error": "等待首次核验", "pending_count": 0,
                                    "overdue_count": 0, "oldest_overdue_seconds": 0, "last_restore_error": ""}
@@ -1803,6 +1917,14 @@ class Store:
             tag = self._tag(start, end)
         out["window"] = {"start": start, "end": end, "retained_after": time.time() - DATA_RETENTION_HOURS * 3600}
         out["rotation"] = self.rotation.snapshot()
+        if self.model_cooldown:
+            out["rotation"]["model_accounts"] = self.model_cooldown.rule_summary
+            model_events = self.model_cooldown.rotation_events(EVENTS_LIMIT)
+            if model_events:
+                out["rotation"]["events"] = sorted(
+                    [*out["rotation"]["events"], *model_events],
+                    key=lambda event: parse_time(event.get("at")) or 0, reverse=True,
+                )
         return tag, sanitize(out)
 
     def quality_snapshot(self) -> dict[str, Any]:
@@ -1947,7 +2069,8 @@ class Store:
                 futures = {}
                 for name, path in ENDPOINTS.items():
                     cursor = self.source_cursors.get(name)
-                    if (cursor is None or not self.rotation.baseline_complete) and name in ("upstream", "request"):
+                    needs_baseline = not self.model_cooldown and not self.rotation.baseline_complete
+                    if (cursor is None or needs_baseline) and name in ("upstream", "request"):
                         cursor = max(self.rotation.started_at, poll_started.timestamp() - ERROR_LOOKBACK_SECONDS)
                     if cursor is None:
                         futures[name] = executor.submit(client.head, path)
@@ -2034,6 +2157,88 @@ class Store:
                 self.revision += 1
         self._ensure_history()
         self._ensure_usage_history()
+        if self.model_cooldown:
+            self._ensure_model_cooldown(account_map)
+
+    def _ensure_model_cooldown(self, account_map: dict[str, Any]) -> None:
+        observer = self.model_cooldown
+        with self.lock:
+            if self.model_cooldown_thread and self.model_cooldown_thread.is_alive():
+                return
+            sources = self.value["sources"]
+            if not all(sources[name]["state"] == "ok" for name in ("accounts", "upstream", "usage")):
+                observer.set_waiting("账号、用量或上游错误同步未就绪")
+                return
+            through = min(self.source_cursors["upstream"], self.source_cursors["usage"])
+            usage_from = self.usage_history_before
+            complete_for_write = self.history_done and usage_from is not None and (
+                usage_from.timestamp() <= through - model_cooldown.LOOKBACK_SECONDS
+            )
+            upstream, usage = self.value["upstream_errors"], self.value["usage_logs"]
+        accounts = {i: row for i, row in account_map.items()
+                    if row.get("platform") == "openai" and observer.group_id in group_ids_for(row)}
+        exclusive_accounts = {i for i, row in accounts.items() if set(group_ids_for(row)) == {observer.group_id}}
+
+        def collect() -> None:
+            try:
+                client = Client(BASE_URL, API_KEY, shared_cache=True)
+                def read_detail(id: int) -> Any:
+                    # These extra reads run outside the original polling and rotation loops.
+                    time.sleep(0.5)
+                    return unwrap(client.get(f"{ENDPOINTS['upstream']}/{id}"))
+
+                with self.rotation.lock:
+                    enabled = MODEL_COOLDOWN_ENFORCE and self.rotation.enabled and not self.rotation.storage_error
+                    started = self.rotation.started_at
+                    strategies = self.rotation.strategies
+                    revision = self.rotation.settings_revision
+                capability = getattr(self, "model_extension_capability", (0, None))
+                if time.monotonic() >= capability[0]:
+                    try:
+                        check_model_policy_support(client)
+                        writable = True
+                    except APIError:
+                        writable = False
+                    capability = time.monotonic() + ROTATION_CAPABILITY_CACHE_SECONDS, writable
+                    self.model_extension_capability = capability
+                if enabled:
+                    with self.rotation.lock:
+                        self.rotation.capability_error = "" if capability[1] else "主站未开放原生模型静置扩展"
+
+                def extend(account_id: int, request: dict) -> Any:
+                    if str(account_id) not in exclusive_accounts:
+                        raise APIError("多分组账号不自动延长共享模型静置")
+                    with self.rotation.lock:
+                        self.rotation.ensure_storage()
+                        if time.time() - through > max(120, POLL_SECONDS * 2):
+                            raise APIError("同步数据已过期")
+                        if not self.rotation.enabled or (started, revision) != (
+                            self.rotation.started_at, self.rotation.settings_revision
+                        ):
+                            raise APIError("轮换状态或策略已变更")
+                        path = f"/api/v1/admin/accounts/{account_id}"
+                        current = unwrap(client.get(path))
+                        prior = accounts[str(account_id)]
+                        if (not isinstance(current, dict) or current.get("id") != account_id
+                                or group_ids_for(current) != [observer.group_id]
+                                or not model_cooldown.configured_rules(current)
+                                or current["credentials"]["temp_unschedulable_rules"] != prior["credentials"]["temp_unschedulable_rules"]):
+                            raise APIError("主站分组或首档规则已变化")
+                        return unwrap(client.post(path + "/model-cooldown/extend", request))
+
+                observer.refresh(upstream, usage, accounts, through, read_detail,
+                                 extend if enabled and capability[1] and complete_for_write else None,
+                                 strategies=strategies, enabled_since=started, capability=capability[1])
+                with self.lock:
+                    self.revision += 1
+            except Exception as exc:
+                observer.set_waiting(friendly_error(exc))
+                with self.rotation.lock:
+                    if self.rotation.enabled:
+                        self.rotation.capability_error = friendly_error(exc)
+
+        self.model_cooldown_thread = threading.Thread(target=collect, daemon=True, name="model-cooldown")
+        self.model_cooldown_thread.start()
 
     @staticmethod
     def _merge_records(previous: list[dict[str, Any]], fresh: list[dict[str, Any]], cutoff: float) -> list[dict[str, Any]]:
@@ -2283,6 +2488,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_status(query)
         if parsed.path == "/api/quality":
             return self.send_json(200, store.quality_snapshot())
+        if parsed.path == "/api/model-cooldown" and store.model_cooldown:
+            return self.send_json(200, sanitize(store.model_cooldown.snapshot(query)))
         self.send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
 
     def do_POST(self) -> None:
@@ -2324,6 +2531,23 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/refresh":
             store.poll()
             return self.send_status(query)
+        if parsed.path in ("/api/model-cooldown/check", "/api/model-cooldown/sync"):
+            apply = parsed.path.endswith("/sync")
+            payload = self.read_write_payload()
+            try:
+                plan = store.rotation.first_rule(Client(BASE_URL, API_KEY), payload, actor, apply)
+            except APIError:
+                return self.send_json(502, {"error": "主站请求失败或结果未确认，请重新核对账号规则和权限"})
+            if store.model_cooldown:
+                with store.model_cooldown.lock:
+                    minutes = plan["after" if apply else "before"]["duration_minutes"]
+                    store.model_cooldown.rule_summary = [
+                        a | {"minutes": [minutes]} if a["id"] == payload["account_id"] else a
+                        for a in store.model_cooldown.rule_summary
+                    ]
+                with store.lock:
+                    store.revision += 1
+            return self.send_json(200, sanitize(plan))
         if parsed.path == "/api/rotation/toggle":
             try:
                 enabled = store.rotation.set_enabled(self.read_write_payload().get("enabled"), actor)
@@ -2367,8 +2591,13 @@ class Handler(BaseHTTPRequestHandler):
                             if not 100 <= code <= 599:
                                 raise ValueError("错误码必须是 100 到 599 的整数")
                             codes.append(code)
+                        if MODEL_COOLDOWN_GROUP_ID > 0:
+                            words = item.get("keywords")
+                            if (not isinstance(words, list) or not 1 <= len(words) <= 30 or
+                                    any(not isinstance(w, str) or not 1 <= len(w.strip()) <= 120 for w in words)):
+                                raise ValueError("请填写 1–30 个关键词，每个最多 120 个字符")
                         keywords = [str(value).strip()[:120] for value in item.get("keywords", []) if str(value).strip()][:30]
-                        if not codes or not keywords:
+                        if not codes or (not keywords and MODEL_COOLDOWN_GROUP_ID <= 0):
                             raise ValueError("每个静置策略都需要状态码和关键词")
                         cooldown_values = [float(value) for value in item.get("cooldowns_hours", item.get("cooldowns", []))]
                         if not 1 <= len(cooldown_values) <= 8 or any(not 0 < value <= 24 * 30 for value in cooldown_values):
@@ -2382,6 +2611,15 @@ class Handler(BaseHTTPRequestHandler):
                             group_ids.append(int(number))
                         # Incomplete scopes are saved for editing; match_strategy skips them.
                         strategies.append({"id": strategy_id, "name": name, "platforms": sorted(set(platforms)), "group_ids": sorted(set(group_ids)), "status_codes": sorted(set(codes)), "keywords": keywords, "cooldowns": [max(60, round(value * 3600)) for value in cooldown_values]})
+                        if MODEL_COOLDOWN_GROUP_ID > 0:
+                            if any(not math.isclose(v * 60, round(v * 60), abs_tol=1e-9)
+                                   or v * 60 < 1 for v in cooldown_values):
+                                raise ValueError("静置时长须为正整数分钟")
+                            for key, default in (("followup_minutes", 30), ("minimum_spare", max(2, MIN_GROUP_MODEL_CAPACITY))):
+                                value = item.get(key, default)
+                                if type(value) is not int:
+                                    raise ValueError("观察时间和备用账号数必须为整数")
+                                strategies[-1][key] = value
                 if raw_strategies is None:
                     strategies = default_strategies([max(60, round(value * 3600)) for value in hours])
                 store.rotation.set_settings(strategies, probe_enabled, probe_model, payload.get("settings_revision"), actor)

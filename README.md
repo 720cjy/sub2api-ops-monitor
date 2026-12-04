@@ -22,6 +22,8 @@
 
 写接口要求页面启动时生成的本地令牌，并检查 Host 与 Origin。监听非回环地址时，页面及读写 API 均要求受信反代传递已验证的操作员身份。通过本机回环发起的 `/health` 探测可直接访问。通过反向代理使用时，需要把代理传给本服务的 `Host`（含端口）加入 `OPS_MONITOR_ALLOWED_HOSTS`，例如 `OPS_MONITOR_ALLOWED_HOSTS=monitor.example.com`；代理层仍需认证和 HTTPS。状态接口支持 gzip，页面首次只读取当前时间轴的数据，切换时间轴时重新读取对应范围。
 
+设置 `OPS_MODEL_COOLDOWN_GROUP_ID` 可启用[模型级冷却](docs/model-cooldown.md)，默认仅预览。轮换调度页面可编辑首档时间、关键词和第二档。手动同步主站首档和自动升档分别使用独立开关。
+
 ## 本地运行
 
 ```bash
