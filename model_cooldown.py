@@ -102,7 +102,7 @@ def usage_call(row: dict) -> Call | None:
     )
 
 
-def upstream_calls(row: dict, detail: dict) -> list[Call]:
+def upstream_calls(row: dict, detail: dict, keywords=MARKERS) -> list[Call]:
     items = detail.get("upstream_errors")
     if isinstance(items, str):
         items = json.loads(items) if items.strip() else None
@@ -132,12 +132,14 @@ def upstream_calls(row: dict, detail: dict) -> list[Call]:
         if not status and not item.get("kind"):
             continue
         messages = tuple(item[key].lower() for key in ("message", "detail", "upstream_response_body")
-                         if isinstance(item.get(key), str))
+                         if status == 503 and isinstance(item.get(key), str))
         overload = is_overload(status, *messages)
+        # Retain only configured matches, never raw response bodies in the replay cache.
+        matches = tuple(word for word in keywords if any(word in message for message in messages)) if overload else ()
         calls.append(Call(
             f"ops:{row['id']}:{position}", account, event_model, requested, timestamp, timestamp,
             "overload" if overload else "error", status, request, endpoint, recovered=recovered,
-            messages=messages,
+            messages=matches,
         ))
     return calls
 
@@ -420,6 +422,7 @@ class Observer:
         self.started = time.time()
         self.lock = threading.Lock()
         self.details: dict[int, tuple[float, list[Call]]] = {}
+        self.keywords = set(MARKERS)
         self.native: set[tuple] = set()
         self.value = {"state": "waiting", "pending_details": 0}
         self.calls: list[Call] = []
@@ -435,6 +438,15 @@ class Observer:
                 strategies=None, enabled_since=None, capability=None, writable_accounts=None):
         lower = through - LOOKBACK_SECONDS
         accounts = {int(i): value for i, value in accounts.items()}
+        keywords = set(MARKERS)
+        for strategy in strategies or []:
+            keywords.update(k.lower() for k in strategy["keywords"])
+        for account in accounts.values():
+            for rule in configured_rules(account):
+                keywords.update(k.strip().lower() for k in rule["keywords"])
+        if keywords != self.keywords:
+            self.details.clear()
+            self.keywords = keywords
         self.details = {i: item for i, item in self.details.items() if item[0] >= lower}
         self.native = {x for x in self.native if x[3] >= lower}
         self.native.update(x for x in native_windows(accounts) if x[3] >= lower)
@@ -453,7 +465,7 @@ class Observer:
                 value = read_detail(id)
                 if not isinstance(value, dict) or not value:
                     raise ValueError("上游错误详情为空")
-                self.details[id] = (row["ts"], upstream_calls(row, value))
+                self.details[id] = (row["ts"], upstream_calls(row, value, keywords))
             except Exception as exc:
                 detail_error = type(exc).__name__
                 break

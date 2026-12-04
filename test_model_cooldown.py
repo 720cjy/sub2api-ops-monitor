@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from datetime import datetime, timezone
@@ -94,6 +95,39 @@ class CooldownTest(unittest.TestCase):
             store.model_cooldown.value["unconfirmed_writes"] = 1
             store.update_rotation_readiness()
             self.assertIn("未确认", store.rotation_readiness["error"])
+
+    def test_restart_and_rollback_do_not_enable_a_different_target_or_legacy_rotation(self):
+        with tempfile.TemporaryDirectory() as td, patch.multiple(
+                app, AUTO_ROTATION_STATE_FILE=Path(td) / "state.json", BASE_URL="https://stage.invalid",
+                MODEL_COOLDOWN_GROUP_ID=19, MODEL_COOLDOWN_ENFORCE=True):
+            rotation = app.RotationStore()
+            rotation.enabled = True
+            rotation.save()
+            raw = json.loads(app.AUTO_ROTATION_STATE_FILE.read_text())
+            self.assertFalse(raw["enabled"] or raw["resume_after_network"])
+            self.assertTrue(app.RotationStore().enabled)
+            for key, value in (("BASE_URL", "https://prod.invalid"), ("MODEL_COOLDOWN_GROUP_ID", 20),
+                               ("MODEL_COOLDOWN_GROUP_ID", 0), ("MODEL_COOLDOWN_ENFORCE", False)):
+                with patch.object(app, key, value):
+                    self.assertFalse(app.RotationStore().enabled)
+            del raw["model_target"]
+            raw["enabled"] = True
+            app.AUTO_ROTATION_STATE_FILE.write_text(json.dumps(raw))
+            self.assertFalse(app.RotationStore().enabled)
+
+    def test_replay_cache_keeps_only_matches_and_refreshes_when_keywords_change(self):
+        observer = Observer(19, 2)
+        row = {"id": 1, "ts": ORIGIN, "group_id": 19, "model": MODEL}
+        read = Mock(return_value={"upstream_errors": [
+            {"account_id": 1, "upstream_status_code": 503,
+             "upstream_response_body": "server_is_overloaded capacity private text"}
+        ]})
+        observer.refresh([row], [], self.accounts, ORIGIN + 1, read)
+        self.assertEqual(observer.calls[0].messages, ("server_is_overloaded",))
+        strategy = {"id": "edited", "keywords": ["capacity"], "cooldowns": [900, 1800]}
+        observer.refresh([row], [], self.accounts, ORIGIN + 2, read, strategies=[strategy])
+        self.assertEqual(set(observer.calls[0].messages), {"server_is_overloaded", "capacity"})
+        self.assertNotIn("private text", repr(observer.details))
 
     def test_custom_first_duration_and_native_conflicts(self):
         rule = self.accounts[1]["credentials"]["temp_unschedulable_rules"][0]

@@ -46,6 +46,8 @@ POLL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "30")))
 MODEL_COOLDOWN_GROUP_ID = int(os.getenv("OPS_MODEL_COOLDOWN_GROUP_ID") or "0")
 MODEL_COOLDOWN_ENFORCE = os.getenv("OPS_MODEL_COOLDOWN_ENFORCE", "false").strip().lower() == "true"
 MODEL_RULE_EDIT = os.getenv("OPS_MODEL_RULE_EDIT", "false").strip().lower() == "true"
+if MODEL_COOLDOWN_GROUP_ID < 0 or ((MODEL_COOLDOWN_ENFORCE or MODEL_RULE_EDIT) and MODEL_COOLDOWN_GROUP_ID == 0):
+    raise SystemExit("模型静置写入需要明确配置有效的 OPS_MODEL_COOLDOWN_GROUP_ID")
 PAGE_SIZE = max(10, min(500, int(os.getenv("OPS_PAGE_SIZE", "500"))))
 DATA_RETENTION_HOURS = max(24, int(os.getenv("OPS_DATA_RETENTION_HOURS", "168")))
 MAX_API_PAGES = max(1, int(os.getenv("OPS_MAX_API_PAGES", "300")))
@@ -91,7 +93,10 @@ def is_loopback_bind(host: str) -> bool:
         return False
 
 
-REMOTE_BIND_REQUIRES_OPERATOR = not is_loopback_bind(BIND_HOST)
+REMOTE_BIND_REQUIRES_OPERATOR = not is_loopback_bind(BIND_HOST) or (
+    MODEL_COOLDOWN_GROUP_ID > 0
+    and any(not is_loopback_bind(urllib.parse.urlsplit("//" + host).hostname or "") for host in ALLOWED_HOSTS)
+)
 
 
 def atomic_group_path_ready() -> bool:
@@ -836,6 +841,11 @@ class RotationStore:
             self.storage_error = "轮换状态文件无法读取或格式无效，请检查权限并恢复有效文件"
             return
         seen = raw.get("seen_error_ids", {})
+        if (raw.get("model_target") and raw["model_target"] != model_cooldown.identity(BASE_URL)
+                and raw["entries"]):
+            self.reload_required = True
+            self.storage_error = "状态文件属于另一主站且含轮换记录，请使用对应主站的状态卷"
+            return
         self.seen_error_ids = seen if isinstance(seen, dict) else dict.fromkeys(map(str, seen), time.time())
         self.baseline_complete = raw.get("baseline_complete", bool(self.seen_error_ids))
         self.enabled = not ROTATION_REMOVALS_BLOCKED and raw.get("enabled", AUTO_ROTATION_ENABLED)
@@ -874,7 +884,10 @@ class RotationStore:
         saved_model_mode = raw.get("policy_scope") == "model"
         self.legacy_settings = raw.get("legacy_settings", {}) if saved_model_mode else {}
         if MODEL_COOLDOWN_GROUP_ID > 0:
-            self.enabled = saved_model_mode and MODEL_COOLDOWN_ENFORCE and raw.get("enabled") is True
+            self.enabled = (saved_model_mode and MODEL_COOLDOWN_ENFORCE
+                            and raw.get("model_target") == model_cooldown.identity(BASE_URL)
+                            and raw.get("model_group") == MODEL_COOLDOWN_GROUP_ID
+                            and raw.get("model_enabled") is True)
             if STOCK_ROTATION:
                 self.probe_enabled = False
             self.resume_after_network = False
@@ -904,6 +917,7 @@ class RotationStore:
                 type(value) is int and value > 0 for value in values)
 
         require(isinstance(raw, dict) and isinstance(raw.get("entries"), dict))
+        require(isinstance(raw.get("legacy_settings", {}), dict))
         for field in ("enabled", "resume_after_network", "probe_enabled", "baseline_complete"):
             require(field not in raw or isinstance(raw[field], bool))
         require("enabled_since" not in raw or type(raw["enabled_since"]) in (int, float) and math.isfinite(raw["enabled_since"]))
@@ -995,7 +1009,10 @@ class RotationStore:
                  "events": self.events, "probe_enabled": self.probe_enabled,
                  "probe_model": self.probe_model, "strategies": self.strategies}
         if MODEL_COOLDOWN_GROUP_ID > 0:
-            state.update(policy_scope="model", legacy_settings=self.legacy_settings)
+            # Older builds interpret enabled as permission to remove entire accounts.
+            state.update(policy_scope="model", enabled=False, resume_after_network=False,
+                         model_enabled=self.enabled, model_target=model_cooldown.identity(BASE_URL),
+                         model_group=MODEL_COOLDOWN_GROUP_ID, legacy_settings=self.legacy_settings)
         path = AUTO_ROTATION_STATE_FILE
         temporary = None
         try:
@@ -1109,6 +1126,8 @@ class RotationStore:
                 if len({item["id"] for item in strategies}) != len(strategies):
                     raise ValueError("策略 ID 重复")
                 for strategy in strategies:
+                    if any(redact_text(word) != word for word in strategy["keywords"]):
+                        raise ValueError("关键词包含需要脱敏的内容，请仅填写错误标记")
                     if (strategy["status_codes"] != [503] or strategy["platforms"] != ["openai"]
                             or strategy["group_ids"] != [MODEL_COOLDOWN_GROUP_ID]):
                         raise ValueError(f"模型静置策略适用于 OpenAI、503 和当前分组 {MODEL_COOLDOWN_GROUP_ID}")
@@ -1158,7 +1177,9 @@ class RotationStore:
                 raise RotationConflict("策略已变更，请重新核对")
             account = load_account()
             before, after, rules = model_cooldown.first_rule_plan(account, strategy)
-            version = model_cooldown.identity(account_id, account.get("name"), self.settings_revision,
+            if sanitize(before) != before or sanitize(after) != after:
+                raise ValueError("首档内容含有需脱敏字段，请直接到主站核对")
+            version = model_cooldown.identity(BASE_URL, account_id, account.get("name"), self.settings_revision,
                                               strategy["id"], account["credentials"]["temp_unschedulable_rules"])
             plan = {"account_name": account.get("name"), "before": before, "after": after,
                     "version": version, "editable": MODEL_RULE_EDIT, "changed": before != after}
