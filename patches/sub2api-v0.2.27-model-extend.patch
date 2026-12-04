@@ -143,10 +143,10 @@ index 0000000000000000000000000000000000000000..383ae70576e48fee79ef70167194fecc
 +}
 diff --git a/backend/internal/repository/model_cooldown_extension_integration_test.go b/backend/internal/repository/model_cooldown_extension_integration_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc451a0e563227b045c5cdc6bbe83b63d3dab1ed
+index 0000000000000000000000000000000000000000..f636986ac545fefce29bbcea505a36e2e8006766
 --- /dev/null
 +++ b/backend/internal/repository/model_cooldown_extension_integration_test.go
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,119 @@
 +//go:build integration
 +
 +package repository
@@ -187,6 +187,7 @@ index 0000000000000000000000000000000000000000..fc451a0e563227b045c5cdc6bbe83b63
 +	handler := admin.NewAccountHandler(nil, nil, nil, nil, nil, nil, limits, nil, nil, nil, nil, nil, nil, nil)
 +	router := gin.New()
 +	router.GET("/api/v1/admin/accounts/model-cooldown/capabilities", handler.ModelCooldownCapabilities)
++	router.POST("/api/v1/admin/accounts/:id/model-cooldown/extend", handler.ExtendModelCooldown)
 +	capResponse := httptest.NewRecorder()
 +	router.ServeHTTP(capResponse, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/model-cooldown/capabilities", nil))
 +	require.Equal(t, http.StatusOK, capResponse.Code)
@@ -201,12 +202,12 @@ index 0000000000000000000000000000000000000000..fc451a0e563227b045c5cdc6bbe83b63
 +	require.True(t, caps.Data.Extend)
 +	require.Equal(t, group.ID, caps.Data.GroupID)
 +	require.Equal(t, service.ModelCooldownProtocol, caps.Data.Protocol)
-+	router.POST("/api/v1/admin/accounts/:id/model-cooldown/extend", handler.ExtendModelCooldown)
 +
 +	const targetModel, otherModel = "gpt-6.1-sol", "gpt-6.2-sol"
 +	now := time.Now().UTC().Truncate(time.Second)
 +	nativeUntil := now.Add(15 * time.Minute)
 +	reason, err := json.Marshal(service.TempUnschedState{
++		Scope: service.TempUnschedScopeModel, Model: targetModel,
 +		StatusCode: 503, MatchedKeyword: "server_is_overloaded", TriggeredAtUnix: now.Unix(), UntilUnix: nativeUntil.Unix(),
 +	})
 +	require.NoError(t, err)
@@ -293,10 +294,10 @@ index 8563d4274723c59b2b832dbb41640db8b3322d89..01fbbe07af49630d87f2682fd01828a8
  				{"GET", "/api/v1/admin/settings/admin-api-keys"},
 diff --git a/backend/internal/service/model_cooldown_extension.go b/backend/internal/service/model_cooldown_extension.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a6fc13d43fa0ce2a6e339581f59c5193a2bda14e
+index 0000000000000000000000000000000000000000..7cf2a42ca3f98f055bc23f0ab4475b1a1eaf93a9
 --- /dev/null
 +++ b/backend/internal/service/model_cooldown_extension.go
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,167 @@
 +package service
 +
 +import (
@@ -379,6 +380,7 @@ index 0000000000000000000000000000000000000000..a6fc13d43fa0ce2a6e339581f59c5193
 +	activeUntil, err := time.Parse(time.RFC3339, resetText)
 +	var reason TempUnschedState
 +	if err != nil || !activeUntil.After(now) || json.Unmarshal([]byte(reasonText), &reason) != nil ||
++		reason.Scope != TempUnschedScopeModel || reason.Model != req.Model ||
 +		reason.StatusCode != http.StatusServiceUnavailable || reason.TriggeredAtUnix != req.TriggeredAtUnix ||
 +		reason.UntilUnix != activeUntil.Unix() || !modelCooldownOverloadKeyword(reason.MatchedKeyword) {
 +		return nil, modelCooldownConflict()
@@ -465,10 +467,10 @@ index 0000000000000000000000000000000000000000..a6fc13d43fa0ce2a6e339581f59c5193
 +}
 diff --git a/backend/internal/service/model_cooldown_extension_test.go b/backend/internal/service/model_cooldown_extension_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..95d2e0c9304d55e90706154f4a9042e48c46eff2
+index 0000000000000000000000000000000000000000..217e853f88a45245468b38726f2046dec7e0b4d2
 --- /dev/null
 +++ b/backend/internal/service/model_cooldown_extension_test.go
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,152 @@
 +package service
 +
 +import (
@@ -517,6 +519,7 @@ index 0000000000000000000000000000000000000000..95d2e0c9304d55e90706154f4a9042e4
 +	triggered := now.Add(-time.Minute)
 +	resets := triggered.Add(15 * time.Minute)
 +	reason, err := json.Marshal(TempUnschedState{
++		Scope: TempUnschedScopeModel, Model: "gpt-6.1-sol",
 +		StatusCode: 503, MatchedKeyword: "server_is_overloaded",
 +		TriggeredAtUnix: triggered.Unix(), UntilUnix: resets.Unix(),
 +	})
@@ -575,12 +578,16 @@ index 0000000000000000000000000000000000000000..95d2e0c9304d55e90706154f4a9042e4
 +}
 +
 +func TestModelCooldownRejectsOldUnrelatedAndExpiredState(t *testing.T) {
-+	for _, scenario := range []string{"shared", "rule-changed", "stale", "wrong-model", "wrong-group", "expired", "concurrent-update", "disabled"} {
++	for _, scenario := range []string{"shared", "wrong-entry", "rule-changed", "stale", "wrong-model", "wrong-group", "expired", "concurrent-update", "disabled"} {
 +		t.Run(scenario, func(t *testing.T) {
 +			svc, repo, req, now := cooldownFixture(t)
 +			switch scenario {
 +			case "shared":
 +				repo.account.GroupIDs = []int64{19, 39}
++			case "wrong-entry":
++				entries := repo.account.Extra[modelRateLimitsKey].(map[string]any)
++				entries["other"] = entries[req.Model]
++				req.Model = "other"
 +			case "rule-changed":
 +				delete(repo.account.Credentials, "temp_unschedulable_rules")
 +			case "stale":
