@@ -5,9 +5,26 @@
 .sync-source{border:1px solid var(--line);border-radius:8px;padding:5px 9px;background:var(--panel);font-size:12px}
 .metric-note{display:block;margin-top:6px;font-size:11px;color:var(--muted)}
 .rotation-log .rotation-decision{white-space:normal;min-width:142px}
-</style></head><body><main class="wrap"><header class="top"><div><div class="eyebrow">SUB2API / OPS MONITOR</div><h1 class="title">运维监控</h1><p class="subtitle">上游错误、请求错误与实时请求日志</p></div><div class="actions"><div class="status"><span id="dot" class="dot"></span><span id="connection">正在连接</span></div><div class="timeline-controls"><span>时间轴</span><select id="timeline-select" onchange="changeTimeline(this.value)"><option value="today">今天</option><option value="yesterday">昨天</option><option value="1">最近 1 小时</option><option value="6">最近 6 小时</option><option value="12">最近 12 小时</option><option value="24" selected>最近 24 小时</option><option value="168">最近一周</option><option value="custom">自定义</option></select><input id="timeline-start" class="timeline-custom" type="datetime-local" onchange="customTimeline()"><span id="timeline-to" class="timeline-custom">至</span><input id="timeline-end" class="timeline-custom" type="datetime-local" onchange="customTimeline()"></div><button class="button" onclick="manualRefresh()">刷新数据</button></div></header><div id="errors"></div><div id="sync-sources" class="sync-sources" aria-label="数据同步状态"></div><div id="rotation" class="rotation"></div><section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求成功率（请求日志）</div><div id="success-rate" class="stat-value">—</div><small id="success-rate-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">生产账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-log">静置日志</button><button class="tab" data-tab="active-rotation">当前静置</button><button class="tab active" data-tab="rotation-board">轮换调度</button></nav><section id="rotation-board" class="panel"><div class="head"><div><h2>轮换调度</h2><p>上游错误和请求错误都会参与。同一条错误必须同时命中策略状态码与文本关键词才会触发静置。启用探活时，探活成功后才恢复分组。</p></div></div><details class="probe-settings"><summary>探活设置</summary><div class="probe-settings-body"><label><input id="probe-enabled" type="checkbox"> 恢复分组前执行探活</label><label>探活模型 <select id="probe-model"><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="gpt-6-sol">gpt-6-sol</option><option value="gpt-6-astra">gpt-6-astra</option></select></label><span class="muted">探活失败会继续静置，下一轮自动重试。</span></div></details><div class="head"><div><h2>自定义静置策略</h2><p>同一条错误的状态码和文本关键词都命中同一策略才会静置。先匹配列表中靠前的策略。</p></div></div><div id="strategy-fields" class="strategy-fields"></div><div class="strategy-saved"><div class="strategy-saved-head"><span>已保存的静置策略</span><span class="muted">保存后自动更新</span></div><div id="strategy-saved-list" class="strategy-saved-list"></div></div><div class="cooldown-toolbar"><button onclick="addStrategy()">＋ 增加静置策略</button></div><div class="rotation-actions"><button class="button" onclick="saveRotationSettings()">保存静置策略</button><button id="discard-settings" class="inline-button hidden" onclick="discardSettings()">放弃草稿</button><span role="status" id="rotation-settings-note" class="muted">—</span></div></section><section id="rotation-log" class="panel hidden"><div class="head"><div><h2>静置账号日志</h2><p>记录错误、移除分组、静置到期恢复和网络暂停时间。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation" class="panel hidden"><div class="head"><div><h2>当前静置账号</h2><p>查看当前已移除分组的账号，可手动提前恢复到目标分组。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section><section id="upstream" class="panel ops-error-panel hidden"><div class="head"><div><h2>上游错误</h2><p>来自 Sub2API Ops upstream-errors</p></div></div><div class="scroll"><table class="table"><thead><tr><th>时间</th><th>平台 / 模型</th><th>账号 / 分组</th><th>请求路径</th><th>状态码</th><th>错误详情</th></tr></thead><tbody id="upstream-body"></tbody></table></div><div class="pager"><button id="upstream-prev" onclick="changePage('upstream',-1)">上一页</button><span id="upstream-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="upstream-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('upstream')"></label><button onclick="jumpPage('upstream')">确定</button><button id="upstream-next" onclick="changePage('upstream',1)">下一页</button></div></section><section id="request" class="panel ops-error-panel hidden"><div class="head"><div><h2>请求错误</h2><p>客户端请求侧错误，保留 Sub2API 原始字段</p></div></div><div class="scroll"><table class="table"><thead><tr><th>时间</th><th>平台 / 模型</th><th>API Key</th><th>账号 / 分组</th><th>请求路径</th><th>状态码</th><th>错误详情</th></tr></thead><tbody id="request-body"></tbody></table></div><div class="pager"><button id="request-prev" onclick="changePage('request',-1)">上一页</button><span id="request-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="request-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('request')"></label><button onclick="jumpPage('request')">确定</button><button id="request-next" onclick="changePage('request',1)">下一页</button></div></section><section id="logs" class="panel hidden"><div class="head"><div><h2>请求日志</h2><p>按时间倒序展示最近请求记录</p></div></div><div class="scroll"><table class="table"><thead><tr><th>时间</th><th>结果</th><th>平台 / 模型</th><th>账号</th><th>分组</th><th>首字耗时</th><th>总耗时</th><th>流式</th></tr></thead><tbody id="logs-body"></tbody></table></div><div class="pager"><button id="logs-prev" onclick="changePage('logs',-1)">上一页</button><span id="logs-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="logs-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('logs')"></label><button onclick="jumpPage('logs')">确定</button><button id="logs-next" onclick="changePage('logs',1)">下一页</button></div></section></main><script>
+</style></head><body><main class="wrap"><header class="top"><div><div class="eyebrow">SUB2API / OPS MONITOR</div><h1 class="title">运维监控</h1><p class="subtitle">上游错误、请求错误与实时请求日志</p></div><div class="actions"><div class="status"><span id="dot" class="dot"></span><span id="connection">正在连接</span></div><div class="timeline-controls"><span>时间轴</span><select id="timeline-select" onchange="changeTimeline(this.value)"><option value="today">今天</option><option value="yesterday">昨天</option><option value="1">最近 1 小时</option><option value="6">最近 6 小时</option><option value="12">最近 12 小时</option><option value="24" selected>最近 24 小时</option><option value="168">最近一周</option><option value="custom">自定义</option></select><input id="timeline-start" class="timeline-custom" type="datetime-local" onchange="customTimeline()"><span id="timeline-to" class="timeline-custom">至</span><input id="timeline-end" class="timeline-custom" type="datetime-local" onchange="customTimeline()"></div><button class="button" onclick="manualRefresh()">刷新数据</button></div></header><div id="errors"></div><div id="sync-sources" class="sync-sources" aria-label="数据同步状态"></div><div id="rotation" class="rotation"></div><section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求成功率（请求日志）</div><div id="success-rate" class="stat-value">—</div><small id="success-rate-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">生产账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-log">静置日志</button><button class="tab" data-tab="active-rotation">当前静置</button><button class="tab active" data-tab="rotation-board">轮换调度</button></nav><section id="rotation-board" class="panel"><div class="head"><div><h2>轮换调度</h2><p id="rotation-description">上游错误和请求错误都会参与。同一条错误必须同时命中策略状态码与文本关键词才会触发静置。启用探活时，探活成功后才恢复分组。</p></div></div><details class="probe-settings" id="probe-settings-block"><summary>探活设置</summary><div class="probe-settings-body"><label><input id="probe-enabled" type="checkbox"> 恢复分组前执行探活</label><label>探活模型 <select id="probe-model"><option value="gpt-5.6-sol">gpt-5.6-sol</option><option value="gpt-5.6-terra">gpt-5.6-terra</option><option value="gpt-6-sol">gpt-6-sol</option><option value="gpt-6-astra">gpt-6-astra</option></select></label><span class="muted">探活失败会继续静置，下一轮自动重试。</span></div></details><div class="head"><div><h2>自定义静置策略</h2><p id="strategy-help">同一条错误的状态码和文本关键词都命中同一策略才会静置。先匹配列表中靠前的策略。</p></div></div><div id="strategy-fields" class="strategy-fields"></div><div class="strategy-saved"><div class="strategy-saved-head"><span>已保存的静置策略</span><span class="muted">保存后自动更新</span></div><div id="strategy-saved-list" class="strategy-saved-list"></div></div><div class="cooldown-toolbar"><button onclick="addStrategy()">＋ 增加静置策略</button></div><div class="rotation-actions"><button class="button" onclick="saveRotationSettings()">保存静置策略</button><button id="discard-settings" class="inline-button hidden" onclick="discardSettings()">放弃草稿</button><span role="status" id="rotation-settings-note" class="muted">—</span></div><details id="first-rule-panel" class="probe-settings" hidden>
+<summary>核对与同步主站首档</summary>
+<p id="first-rule-summary" class="muted"></p>
+<form id="first-rule-form" class="probe-settings-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:end">
+<label>已保存策略 <select id="first-rule-strategy" required></select></label>
+<label>账号 ID <input id="first-rule-account" type="number" list="model-account-ids" min="1" step="1" required></label>
+<datalist id="model-account-ids"></datalist>
+<button type="submit" class="inline-button">核对首档</button>
+<button type="button" id="first-rule-sync" class="inline-button" hidden>同步到此账号</button>
+</form>
+<p id="first-rule-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></p>
+</details><details id="model-cooldown-preview"  class="probe-settings" hidden><summary>模型静置预览</summary>
+<form id="model-preview-filter" class="probe-settings-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:end">
+<label>账号 <input name="account" placeholder="例如 account36"></label>
+<label>模型 <input name="model" placeholder="例如 gpt-6.1-sol"></label>
+<button type="submit" class="inline-button">查看</button><span id="model-preview-status" role="status" class="muted"></span></form>
+<div class="scroll"><table class="table"><thead><tr><th>时间</th><th>账号</th><th>实际模型</th><th>判断</th><th>建议静置</th><th>当前到期</th><th>同模型备用账号</th></tr></thead><tbody id="model-preview-body"></tbody></table></div>
+</details></section><section id="rotation-log" class="panel hidden"><div class="head"><div><h2>静置日志</h2><p>记录已确认的模型静置、账号分组变更和网络暂停。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>静置模型</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation" class="panel hidden"><div class="head"><div><h2>当前静置账号</h2><p>查看当前已移除分组的账号，可手动提前恢复到目标分组。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section><section id="upstream" class="panel ops-error-panel hidden"><div class="head"><div><h2>上游错误</h2><p>来自 Sub2API Ops upstream-errors</p></div></div><div class="scroll"><table class="table"><thead><tr><th>时间</th><th>平台 / 模型</th><th>账号 / 分组</th><th>请求路径</th><th>状态码</th><th>错误详情</th></tr></thead><tbody id="upstream-body"></tbody></table></div><div class="pager"><button id="upstream-prev" onclick="changePage('upstream',-1)">上一页</button><span id="upstream-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="upstream-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('upstream')"></label><button onclick="jumpPage('upstream')">确定</button><button id="upstream-next" onclick="changePage('upstream',1)">下一页</button></div></section><section id="request" class="panel ops-error-panel hidden"><div class="head"><div><h2>请求错误</h2><p>客户端请求侧错误，保留 Sub2API 原始字段</p></div></div><div class="scroll"><table class="table"><thead><tr><th>时间</th><th>平台 / 模型</th><th>API Key</th><th>账号 / 分组</th><th>请求路径</th><th>状态码</th><th>错误详情</th></tr></thead><tbody id="request-body"></tbody></table></div><div class="pager"><button id="request-prev" onclick="changePage('request',-1)">上一页</button><span id="request-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="request-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('request')"></label><button onclick="jumpPage('request')">确定</button><button id="request-next" onclick="changePage('request',1)">下一页</button></div></section><section id="logs" class="panel hidden"><div class="head"><div><h2>请求日志</h2><p>按时间倒序展示最近请求记录</p></div></div><div class="scroll"><table class="table"><thead><tr><th>时间</th><th>结果</th><th>平台 / 模型</th><th>账号</th><th>分组</th><th>首字耗时</th><th>总耗时</th><th>流式</th></tr></thead><tbody id="logs-body"></tbody></table></div><div class="pager"><button id="logs-prev" onclick="changePage('logs',-1)">上一页</button><span id="logs-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="logs-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('logs')"></label><button onclick="jumpPage('logs')">确定</button><button id="logs-next" onclick="changePage('logs',1)">下一页</button></div></section></main><script>
 async function opsPost(url, options={}){return fetch(url,{...options,method:"POST",headers:{...(options.headers||{}),"X-Ops-Token":document.querySelector('meta[name="ops-write-token"]').content}})}
-let state={};let needsFullLoad=true;let pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};let timelineHours=24;let timelineStart='';let timelineEnd='';const pageSize=20;const $=id=>document.getElementById(id);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const text=v=>v===''||v==null?'—':esc(v);function timelineBounds(){const nowDate=new Date();if(timelineHours==='today'){const start=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());return{start:start.getTime(),end:nowDate.getTime()}}if(timelineHours==='yesterday'){const end=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());const start=new Date(end);start.setDate(start.getDate()-1);return{start:start.getTime(),end:end.getTime()}}const end=timelineEnd?new Date(timelineEnd).getTime():Date.now();const start=timelineStart?new Date(timelineStart).getTime():end-(Number(timelineHours)||24)*3600000;return{start,end}}function inTimeline(value){const parsed=new Date(value||'').getTime();if(!Number.isFinite(parsed))return true;const bounds=timelineBounds();return parsed>=bounds.start&&parsed<=bounds.end}function timelineRows(list){return (list||[]).filter(x=>inTimeline(x.created_at))}function syncTimelineControls(){const select=$('timeline-select');if(select)select.value=String(timelineHours);const custom=timelineHours==='custom';['timeline-start','timeline-end','timeline-to'].forEach(id=>{const item=$(id);if(item)item.classList.toggle('visible',Boolean(custom))});if($('timeline-start'))$('timeline-start').value=timelineStart;if($('timeline-end'))$('timeline-end').value=timelineEnd}function resetPages(){pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1}}function localDateTime(ms){const date=new Date(ms);return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}function changeTimeline(value){if(value==='custom'){timelineHours='custom';timelineStart=timelineStart||localDateTime(Date.now()-24*3600000);timelineEnd=timelineEnd||localDateTime(Date.now())}else{timelineHours=(value==='today'||value==='yesterday')?value:(Number(value)||24);timelineStart='';timelineEnd=''}resetPages();syncTimelineControls();render();needsFullLoad=true;loadData()}function customTimeline(){timelineHours='custom';timelineStart=$('timeline-start').value;timelineEnd=$('timeline-end').value;resetPages();render();needsFullLoad=true;loadData()}function hoursDuration(seconds){const n=Number(seconds);return Number.isFinite(n)?`${(n/3600).toFixed(2)} 小时`:'—'}function duration(v){const n=Number(v);if(!Number.isFinite(n))return'—';if(n<1000)return `${Math.round(n)} ms`;if(n<60000)return `${(n/1000).toFixed(2)} s`;return `${(n/60000).toFixed(2)} min`}function durationClass(v,kind='total',completionTokens=0){const n=Number(v);if(!Number.isFinite(n))return'muted';const seconds=n/1000;if(kind==='total'&&Number(completionTokens)>=100&&seconds>0){const tps=Number(completionTokens)/seconds;if(tps>=30)return'good';if(tps>=15)return'warn';return'bad'}const warning=kind==='first'?5:10;const danger=kind==='first'?10:30;if(seconds<warning)return'good';if(seconds<danger)return'warn';return'bad'}function time(v){if(!v)return'—';const numeric=typeof v==='number'||(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v));const raw=numeric?Number(v):v;const d=new Date(numeric?(raw<1e11?raw*1000:raw):v);if(Number.isNaN(d.getTime()))return esc(String(v).replace('T',' ').replace(/\.\d+(?=\s|\+|-|$)/,'').replace(/\s*\+\d\d:\d\d$/,''));const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}function level(x){const s=String(x.severity||'').toUpperCase();return s?`<span class="${s==='P0'||s==='P1'?'bad':s==='P2'?'warn':'muted'}">${esc(s)}</span>`:'<span class="muted">—</span>'}function errorRows(list,kind){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${kind==='request'?text(x.api_key_name):text(x.account_name||x.account_id)}<br><span class="muted">${text(x.group_name||x.group_id)}</span></td><td class="code">${text(x.request_path)}</td><td class="status-cell"><strong class="${Number(x.status_code)>=500?'bad':'warn'}">${x.status_code?'HTTP '+esc(x.status_code):'—'}</strong></td><td class="code error-detail">${text(x.message)}</td></tr>`).join(''):`<tr><td colspan="${kind==='request'?7:6}" class="empty">暂无记录</td></tr>`}function rotationAction(action){const labels={review_closed:'人工核对结案',settings_saved:'保存策略',removed:'移除分组',already_removed:'已移除',restored:'恢复分组',manual_restored:'手动恢复',ignored:'重复错误',pending:'等待处理',enabled:'启用自动轮换',disabled:'停用自动轮换',network_paused:'网络异常暂停',network_resumed:'数据源恢复',guard_blocked:'保护机制阻止',probe_succeeded:'探活成功',probe_failed:'探活失败',counter_cleared:'错误计数清零',verification_failed:'分组核对失败',membership_drift:'分组差异'};return labels[action]||action||'—'}// Draft values mirror the input strings so incomplete edits survive structural changes.
+let state={};let needsFullLoad=true;let pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};let timelineHours=24;let timelineStart='';let timelineEnd='';const pageSize=20;const $=id=>document.getElementById(id);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const text=v=>v===''||v==null?'—':esc(v);function timelineBounds(){const nowDate=new Date();if(timelineHours==='today'){const start=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());return{start:start.getTime(),end:nowDate.getTime()}}if(timelineHours==='yesterday'){const end=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());const start=new Date(end);start.setDate(start.getDate()-1);return{start:start.getTime(),end:end.getTime()}}const end=timelineEnd?new Date(timelineEnd).getTime():Date.now();const start=timelineStart?new Date(timelineStart).getTime():end-(Number(timelineHours)||24)*3600000;return{start,end}}function inTimeline(value){const parsed=new Date(value||'').getTime();if(!Number.isFinite(parsed))return true;const bounds=timelineBounds();return parsed>=bounds.start&&parsed<=bounds.end}function timelineRows(list){return (list||[]).filter(x=>inTimeline(x.created_at))}function syncTimelineControls(){const select=$('timeline-select');if(select)select.value=String(timelineHours);const custom=timelineHours==='custom';['timeline-start','timeline-end','timeline-to'].forEach(id=>{const item=$(id);if(item)item.classList.toggle('visible',Boolean(custom))});if($('timeline-start'))$('timeline-start').value=timelineStart;if($('timeline-end'))$('timeline-end').value=timelineEnd}function resetPages(){pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1}}function localDateTime(ms){const date=new Date(ms);return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}function changeTimeline(value){if(value==='custom'){timelineHours='custom';timelineStart=timelineStart||localDateTime(Date.now()-24*3600000);timelineEnd=timelineEnd||localDateTime(Date.now())}else{timelineHours=(value==='today'||value==='yesterday')?value:(Number(value)||24);timelineStart='';timelineEnd=''}resetPages();syncTimelineControls();render();needsFullLoad=true;loadData()}function customTimeline(){timelineHours='custom';timelineStart=$('timeline-start').value;timelineEnd=$('timeline-end').value;resetPages();render();needsFullLoad=true;loadData()}function hoursDuration(seconds){const n=Number(seconds);return Number.isFinite(n)?`${(n/3600).toFixed(2)} 小时`:'—'}function duration(v){const n=Number(v);if(!Number.isFinite(n))return'—';if(n<1000)return `${Math.round(n)} ms`;if(n<60000)return `${(n/1000).toFixed(2)} s`;return `${(n/60000).toFixed(2)} min`}function durationClass(v,kind='total',completionTokens=0){const n=Number(v);if(!Number.isFinite(n))return'muted';const seconds=n/1000;if(kind==='total'&&Number(completionTokens)>=100&&seconds>0){const tps=Number(completionTokens)/seconds;if(tps>=30)return'good';if(tps>=15)return'warn';return'bad'}const warning=kind==='first'?5:10;const danger=kind==='first'?10:30;if(seconds<warning)return'good';if(seconds<danger)return'warn';return'bad'}function time(v){if(!v)return'—';const numeric=typeof v==='number'||(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v));const raw=numeric?Number(v):v;const d=new Date(numeric?(raw<1e11?raw*1000:raw):v);if(Number.isNaN(d.getTime()))return esc(String(v).replace('T',' ').replace(/\.\d+(?=\s|\+|-|$)/,'').replace(/\s*\+\d\d:\d\d$/,''));const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}function level(x){const s=String(x.severity||'').toUpperCase();return s?`<span class="${s==='P0'||s==='P1'?'bad':s==='P2'?'warn':'muted'}">${esc(s)}</span>`:'<span class="muted">—</span>'}function errorRows(list,kind){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${kind==='request'?text(x.api_key_name):text(x.account_name||x.account_id)}<br><span class="muted">${text(x.group_name||x.group_id)}</span></td><td class="code">${text(x.request_path)}</td><td class="status-cell"><strong class="${Number(x.status_code)>=500?'bad':'warn'}">${x.status_code?'HTTP '+esc(x.status_code):'—'}</strong></td><td class="code error-detail">${text(x.message)}</td></tr>`).join(''):`<tr><td colspan="${kind==='request'?7:6}" class="empty">暂无记录</td></tr>`}function rotationAction(action){const labels={model_rule_requested:'申请更新首档',model_rule_updated:'主站首档已核验',model_cooled:'模型静置',model_extended:'延长模型静置',review_closed:'人工核对结案',settings_saved:'保存策略',removed:'移除分组',already_removed:'已移除',restored:'恢复分组',manual_restored:'手动恢复',ignored:'重复错误',pending:'等待处理',enabled:'启用自动轮换',disabled:'停用自动轮换',network_paused:'网络异常暂停',network_resumed:'数据源恢复',guard_blocked:'保护机制阻止',probe_succeeded:'探活成功',probe_failed:'探活失败',counter_cleared:'错误计数清零',verification_failed:'分组核对失败',membership_drift:'分组差异'};return labels[action]||action||'—'}// Draft values mirror the input strings so incomplete edits survive structural changes.
 let settingsDraft = null;
 let draftRevision = null;
 let savedSignature = '';
@@ -19,15 +36,17 @@ function draftStrategy(item) {
     id: item.id, name: item.name || '', platforms: (item.platforms || []).join(', '),
     groups: (item.group_ids || []).join(', '), codes: (item.status_codes || []).join(', '),
     keywords: (item.keywords || []).join('\n'),
-    hours: (item.cooldowns || []).map(seconds => String(Number((seconds / 3600).toFixed(6))))
+    followup_minutes: item.followup_minutes ?? 30, minimum_spare: item.minimum_spare ?? 2,
+    hours: (item.cooldowns || []).map(seconds => String(Number((seconds / (state.rotation?.model_policy ? 60 : 3600)).toFixed(6))))
   };
 }
 
 function beginSettings() {
   if (settingsDraft || !state.rotation || savingSettings) return;
+  clearRulePlan();
   draftRevision = state.rotation.settings_revision;
   settingsDraft = (state.rotation.strategies || []).map(draftStrategy);
-  $('rotation-settings-note').textContent = '正在编辑草稿，保存后生效';
+  $('rotation-settings-note').textContent = '正在编辑草稿';
   renderDraft();
   renderStrategies(state.rotation);
 }
@@ -44,15 +63,27 @@ function renderDraft() {
   const list = settingsDraft || [];
   $('strategy-fields').classList.toggle('hidden', !settingsDraft);
   $('discard-settings').classList.toggle('hidden', !settingsDraft);
-  $('strategy-fields').innerHTML = list.map((item,index)=>`<div class="strategy-card"><div class="strategy-card-head"><strong>策略 ${index+1}</strong><button class="inline-button" onclick="removeStrategy(${index})">删除</button></div><label>策略名称<input data-strategy="name" data-index="${index}" value="${esc(item.name||'')}"></label><label>平台（逗号分隔）<input data-strategy="platforms" data-index="${index}" value="${esc(item.platforms)}"><small>例如 openai；平台与分组都填写后，策略才参与静置</small></label><label>分组 ID（逗号分隔）<input data-strategy="groups" data-index="${index}" value="${esc(item.groups)}"><small>填写 ModelAPI 分组管理中的数字 ID，例如 12, 34</small></label><label>错误码<input data-strategy="codes" data-index="${index}" value="${esc(item.codes)}"><small>多个状态码用逗号分隔，例如 502, 503</small></label><label>关键词<textarea data-strategy="keywords" data-index="${index}" rows="3">${esc(item.keywords)}</textarea><small>每行一个关键词，不区分大小写</small></label><div class="strategy-cooldowns">${item.hours.map((v,step)=>`<label>第${step+1}次错误${step===(item.hours.length-1)?'及以后':''}（小时）<input type="number" min="0.01" step="any" data-strategy="cooldown" data-index="${index}" data-step="${step}" value="${esc(v)}"></label>`).join('')}</div><div class="strategy-cooldown-actions"><button class="inline-button" onclick="adjustStrategyCooldown(${index},-1)">− 减少错误档位</button><button class="inline-button" onclick="adjustStrategyCooldown(${index},1)">＋ 增加错误档位</button></div></div>`).join('') || (settingsDraft ? '<div class="muted">草稿没有策略。保存后将停用全部静置策略。</div>' : '');
+  if (state.rotation?.model_policy) {
+    $('strategy-fields').innerHTML = list.map((item,index) => `<div class="strategy-card">
+      <div class="strategy-card-head"><strong>模型策略 ${index+1}</strong><button class="inline-button" onclick="removeStrategy(${index})">删除</button></div>
+      <label>策略名称<input data-strategy="name" data-index="${index}" value="${esc(item.name)}"></label>
+      <label>上游 503 关键词<textarea data-strategy="keywords" data-index="${index}" rows="3">${esc(item.keywords)}</textarea><small>每行一个，匹配任一关键词。自动升档要求主站命中 server_is_overloaded 或 Our servers are currently overloaded。</small></label>
+      <div class="strategy-cooldowns"><label>第一档（分钟）<input type="number" min="1" max="44" step="1" data-strategy="cooldown" data-index="${index}" data-step="0" value="${esc(item.hours[0])}"><small>须小于第二档。主站规则需单独同步。</small></label>
+      <label>第二档（分钟）<select data-strategy="cooldown" data-index="${index}" data-step="1"><option value="30" ${Number(item.hours[1])!==45?'selected':''}>30</option><option value="45" ${Number(item.hours[1])===45?'selected':''}>45</option></select></label>
+      <label>到期后可升档的观察时间（分钟）<input type="number" min="1" max="45" data-strategy="followup_minutes" data-index="${index}" value="${esc(item.followup_minutes)}"></label>
+      <label>同模型最少备用账号<input type="number" min="2" max="200" data-strategy="minimum_spare" data-index="${index}" value="${esc(item.minimum_spare)}"></label></div>
+    </div>`).join('') || (settingsDraft ? '<div class="muted">没有策略。原生第一档照常生效。</div>' : '');
+    return;
+  }
+  $('strategy-fields').innerHTML = list.map((item,index)=>`<div class="strategy-card"><div class="strategy-card-head"><strong>策略 ${index+1}</strong><button class="inline-button" onclick="removeStrategy(${index})">删除</button></div><label>策略名称<input data-strategy="name" data-index="${index}" value="${esc(item.name||'')}"></label><label>平台（逗号分隔）<input data-strategy="platforms" data-index="${index}" value="${esc(item.platforms)}"><small>例如 openai；平台与分组都填写后，策略才参与静置</small></label><label>分组 ID（逗号分隔）<input data-strategy="groups" data-index="${index}" value="${esc(item.groups)}"><small>填写 ModelAPI 分组管理中的数字 ID，例如 12, 34</small></label><label>错误码<input data-strategy="codes" data-index="${index}" value="${esc(item.codes)}"><small>多个状态码用逗号分隔，例如 502, 503</small></label><label>关键词<textarea data-strategy="keywords" data-index="${index}" rows="3">${esc(item.keywords)}</textarea><small>${state.rotation?.model_policy ? '留空匹配全部上游 503；每行一个关键词，不区分大小写' : '每行一个关键词，不区分大小写'}</small></label><div class="strategy-cooldowns">${item.hours.map((v,step)=>`<label>第${step+1}次错误${step===(item.hours.length-1)?'及以后':''}（${state.rotation?.model_policy ? '分钟' : '小时'}）<input type="number" min="${state.rotation?.model_policy ? 1 : 0.01}" step="any" data-strategy="cooldown" data-index="${index}" data-step="${step}" value="${esc(v)}"></label>`).join('')}</div><div class="strategy-cooldown-actions"><button class="inline-button" onclick="adjustStrategyCooldown(${index},-1)">− 减少错误档位</button><button class="inline-button" onclick="adjustStrategyCooldown(${index},1)">＋ 增加错误档位</button></div></div>`).join('') || (settingsDraft ? '<div class="muted">草稿没有策略。保存后将停用全部静置策略。</div>' : '');
 }
 
 function renderStrategies(rotation) {
   const list = rotation.strategies || [];
-  const signature = JSON.stringify([list, Boolean(settingsDraft)]);
+  const signature = JSON.stringify([list, Boolean(settingsDraft), rotation.model_policy]);
   if (savedSignature === signature) return;
   savedSignature = signature;
-  $('strategy-saved-list').innerHTML=list.length?`<table class="strategy-saved-table"><thead><tr><th>优先级</th><th>名称</th><th>匹配条件</th><th>平台</th><th>响应行为</th><th>状态</th><th>操作</th></tr></thead><tbody>${list.map((item,index)=>{const codes=(item.status_codes||[]).map(code=>`<span class="tag code">${esc(code)}</span>`).join('');const keywords=(item.keywords||[]).map(word=>`<span class="tag">${esc(word)}</span>`).join('');const cooldowns=(item.cooldowns||[]).map((v,step)=>`第${step+1}次 ${(Number(v)/3600).toFixed(2)}小时`).join(' · ');return `<tr><td><span class="priority">${index}</span></td><td><strong>${esc(item.name||'未命名策略')}</strong></td><td class="match">${codes||'<span class="muted">无状态码</span>'}${keywords||'<span class="muted">无关键词</span>'}<div class="muted">${esc(cooldowns||'未设置静置时长')}</div></td><td><span class="tag">${esc((item.platforms||[]).join(', ')||'未设置')}</span><div class="muted">分组 ${esc((item.group_ids||[]).join(', ')||'未设置')}</div></td><td>匹配后静置账号</td><td class="enabled">${(item.platforms||[]).length&&(item.group_ids||[]).length?'✓ 已启用':'待配置'}</td><td class="operation"><button class="inline-button" ${settingsDraft ? 'disabled' : ''} onclick="editStrategy(${index})">编辑</button> <button class="inline-button" ${settingsDraft ? 'disabled' : ''} onclick="removeStrategy(${index})">删除</button></td></tr>`}).join('')}</tbody></table>`:'<div class="muted" style="padding:18px">暂无已保存策略，请先创建并保存策略。</div>';
+  $('strategy-saved-list').innerHTML=list.length?`<table class="strategy-saved-table"><thead><tr><th>优先级</th><th>名称</th><th>匹配条件</th><th>平台</th><th>响应行为</th><th>状态</th><th>操作</th></tr></thead><tbody>${list.map((item,index)=>{const codes=(item.status_codes||[]).map(code=>`<span class="tag code">${esc(code)}</span>`).join('');const keywords=(item.keywords||[]).map(word=>`<span class="tag">${esc(word)}</span>`).join('');const cooldowns=(item.cooldowns||[]).map((v,step)=>`第${step+1}次 ${rotation.model_policy ? Number((v / 60).toFixed(2)) + ' 分钟' : (Number(v)/3600).toFixed(2) + ' 小时'}`).join(' · ');return `<tr><td><span class="priority">${index}</span></td><td><strong>${esc(item.name||'未命名策略')}</strong></td><td class="match">${codes||'<span class="muted">无状态码</span>'}${keywords||'<span class="muted">无关键词</span>'}<div class="muted">${esc(cooldowns||'未设置静置时长')}</div></td><td><span class="tag">${esc((item.platforms||[]).join(', ')||'未设置')}</span><div class="muted">分组 ${esc((item.group_ids||[]).join(', ')||'未设置')}</div></td><td>${rotation.model_policy ? '首档由主站执行' : '匹配后静置账号'}</td><td class="enabled">${(item.platforms||[]).length&&(item.group_ids||[]).length?(rotation.model_policy?'已保存':'✓ 已启用'):'待配置'}</td><td class="operation"><button class="inline-button" ${settingsDraft ? 'disabled' : ''} onclick="editStrategy(${index})">编辑</button> <button class="inline-button" ${settingsDraft ? 'disabled' : ''} onclick="removeStrategy(${index})">删除</button></td></tr>`}).join('')}</tbody></table>`:'<div class="muted" style="padding:18px">暂无已保存策略，请先创建并保存策略。</div>';
 }
 
 function editStrategy(index) {
@@ -70,8 +101,11 @@ function addStrategy() {
     return;
   }
   captureFields();
-  settingsDraft.push(draftStrategy({id:'strategy-'+Date.now(), name:'新静置策略', status_codes:[502,503],
-    keywords:['overloaded'], platforms:['openai'], cooldowns:[3600,10800,21600]}));
+  const modelPolicy = state.rotation?.model_policy;
+  settingsDraft.push(draftStrategy({id:'strategy-'+Date.now(), name:'新静置策略',
+    status_codes:modelPolicy ? [503] : [502,503], keywords:modelPolicy ? ['server_is_overloaded','our servers are currently overloaded'] : ['overloaded'], platforms:['openai'],
+    group_ids:modelPolicy ? [state.rotation.model_policy_group] : [],
+    cooldowns:modelPolicy ? [900,1800] : [3600,10800,21600]}));
   renderDraft();
   editStrategy(settingsDraft.length - 1);
 }
@@ -109,22 +143,26 @@ function collectStrategies() {
   return settingsDraft.map(item => ({
     id: item.id, name: item.name, platforms: split(item.platforms, /[,，、]/),
     group_ids: split(item.groups, /[,，、]/), status_codes: split(item.codes, /[,，、]/),
-    keywords: split(item.keywords, '\n'), cooldowns_hours: item.hours.map(Number)
+    keywords: split(item.keywords, '\n'), cooldowns_hours: state.rotation?.model_policy ? item.hours.map(v => Number(v) / 60) : item.hours.map(Number),
+    ...(state.rotation?.model_policy ? {followup_minutes:Number(item.followup_minutes), minimum_spare:Number(item.minimum_spare)} : {})
   }));
 }
 
 for (const id of ['probe-enabled','probe-model']) $(id).addEventListener('change', beginSettings);
 function rotationEvents(events) {
   const page = pageRows(events || [], 'rotationLog');
-  if (!page.length) return '<tr><td colspan="8" class="empty">暂无静置事件</td></tr>';
+  if (!page.length) return '<tr><td colspan="9" class="empty">暂无静置事件</td></tr>';
   return page.map(event => {
     const tier = event.error_count ? `第 ${event.error_count} 次错误` : '';
     const level = event.cooldown_level ? `第 ${event.cooldown_level} / ${event.cooldown_levels} 档` : '';
+    const wholeAccount = ['removed', 'already_removed', 'restored', 'manual_restored'].includes(event.action);
+    const cooldownModel = event.cooldown_model || (wholeAccount ? '整账号（该分组）' : '');
     return `<tr>
       <td class="time">${time(event.at)}</td>
       <td class="time">${time(event.error_at)}</td>
       <td><span class="action-tag ${esc(event.action || '')}">${esc(rotationAction(event.action))}</span></td>
       <td>${text([event.account_name || event.account_id, event.group_name || event.group_id].filter(Boolean).join(' / '))}</td>
+      <td>${text(cooldownModel)}</td>
       <td class="rotation-decision">${text(event.strategy_name || event.strategy_id)}<br><span class="muted">${esc([tier, level].filter(Boolean).join(' · '))}</span></td>
       <td>${event.duration_seconds ? hoursDuration(event.duration_seconds) : '—'}</td>
       <td class="time">${time(event.restore_at || event.recovered_at)}</td>
@@ -208,7 +246,156 @@ function renderSyncSources() {
     : sources.logs?.state === 'error' ? '请求日志同步失败，统计基于缓存'
     : needsHistory && historyState !== 'ok' ? '历史请求日志可能不完整' : '';
 }
-function render(){const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);const logRowsFiltered=timelineRows(state.request_logs);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;$('log-count').textContent=logRowsFiltered.length;const measuredLogs=logRowsFiltered.filter(item=>item.status==='success'||item.status==='error');const totalRequests=measuredLogs.length;const successfulRequests=measuredLogs.filter(item=>item.status==='success').length;const successRate=totalRequests&&state.sources?.logs?.state!=='unavailable'?successfulRequests/totalRequests*100:null;const successClass=successRate==null?'':successRate>=95?'good':successRate>=90?'warn':'bad';$('success-rate').className='stat-value '+successClass;$('success-rate').textContent=successRate==null?'—':successRate.toFixed(2)+'%';renderProductionAccounts(state.group_stats?.account_ids_by_group, state.rotation?.active);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};$('rotation').innerHTML=rotation.storage_error?'<strong>自动轮换：状态存储异常，分组写入已暂停</strong> · '+esc(rotation.storage_error):rotation.capability_error?'<strong>新增静置不可用</strong> · '+esc(rotation.capability_error)+' · 恢复能力：'+esc(rotation.restore_error||'已核验')+(rotation.enabled||rotation.network_paused?'<button onclick="toggleRotation(false)">停用新增静置</button>':''):rotation.network_paused?'<strong>自动轮换：网络异常暂停</strong> · 数据源恢复后自动继续<button onclick="toggleRotation(false)">停用自动轮换</button>':rotation.enabled===false?'<strong>自动轮换：已关闭</strong> · 保护上限 80%<button onclick="toggleRotation(true)">启用自动轮换</button>':'<strong>自动轮换：已启用</strong> · 当前静置账号 '+((rotation.active||[]).length)+' 个 · 保护上限 80%<button onclick="toggleRotation(false)">停用自动轮换</button>';if(!settingsDraft)syncProbeInputs(rotation);renderStrategies(rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request');$('logs-body').innerHTML=logRows(logRowsFiltered)}async function saveRotationSettings() {
+function renderRotationMode(rotation) {
+  $('probe-settings-block').hidden = Boolean(rotation.model_policy);
+  $('model-cooldown-preview').hidden = !rotation.model_policy;
+  $('first-rule-panel').hidden = !rotation.model_policy;
+  if (rotation.model_policy) {
+    renderFirstRule(rotation);
+    $('strategy-help').textContent = '保存只更新监控策略。按列表顺序匹配关键词，第二档支持 30 或 45 分钟。';
+    $('rotation-description').textContent = '首次冷却由 Sub2API 执行。保存策略后可在下方核对主站首档。同账号同模型到期后首笔再次过载，且有备用容量时，才考虑升档。';
+    if ($('model-cooldown-preview').open) loadModelPreview();
+  }
+}
+
+let rulePlan, ruleRevision, accountOptions;
+function clearRulePlan() {
+  rulePlan = null;
+  $('first-rule-sync').hidden = true;
+  $('first-rule-result').textContent = '';
+}
+function renderFirstRule(rotation) {
+  const select = $('first-rule-strategy');
+  if (ruleRevision !== rotation.settings_revision) {
+    clearRulePlan();
+    ruleRevision = rotation.settings_revision;
+    select.replaceChildren(...rotation.strategies.map(s => new Option(s.name, s.id)));
+  }
+  if (rotation.model_accounts) {
+    const accounts = rotation.model_accounts;
+    const signature = JSON.stringify(accounts);
+    if (signature !== accountOptions) {
+      accountOptions = signature;
+      $('model-account-ids').replaceChildren(...accounts.map(a => new Option(a.name, a.id)));
+    }
+    const target = rotation.strategies.find(s => s.id === select.value)?.cooldowns[0] / 60;
+    const matches = accounts.filter(a => a.minutes.length === 1 && a.minutes[0] === target).length;
+    $('first-rule-summary').textContent = !target ? '请先保存策略' : accounts.length
+      ? `分组 ${rotation.model_policy_group} 最近同步 ${accounts.length} 个账号，${matches} 个首档时长与策略一致。选择账号可核对最新关键词和时长。`
+      : '等待账号同步，也可输入账号 ID 单独核对。';
+  }
+}
+const ruleForm = $('first-rule-form');
+ruleForm.addEventListener('input', () => { clearRulePlan(); renderFirstRule(state.rotation); });
+async function checkFirstRule(apply) {
+  const result = $('first-rule-result');
+  if (settingsDraft) {
+    result.textContent = '请先保存或放弃策略草稿';
+    return;
+  }
+  if (apply && (!rulePlan || !confirm(result.textContent + '\n确认修改此账号的模型级 503 规则？'))) return;
+  const payload = apply ? rulePlan : {
+    strategy_id: $('first-rule-strategy').value, settings_revision: ruleRevision,
+    account_id: Number($('first-rule-account').value)
+  };
+  clearRulePlan();
+  ruleForm.inert = true;
+  result.textContent = apply ? '正在同步并核验…' : '正在读取主站规则…';
+  try {
+    const response = await opsPost('/api/model-cooldown/' + (apply ? 'sync' : 'check'), {
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || '主站请求失败');
+    if (ruleRevision !== payload.settings_revision || settingsDraft) throw new Error('策略已变更，请重新核对');
+    const describe = rule => `${rule.duration_minutes} 分钟 · ${rule.keywords.join(' / ')}`;
+    const account = `${data.account_name} (#${payload.account_id})`;
+    const cached = state.rotation.model_accounts?.find(a => a.id === payload.account_id);
+    if (cached) {
+      cached.minutes = [(apply ? data.after : data.before).duration_minutes];
+      renderFirstRule(state.rotation);
+    }
+    if (apply || !data.changed) {
+      result.textContent = `${account} · 主站首档已核对一致\n${describe(data.after)}`;
+    } else {
+      result.textContent = `${account}\n当前主站　${describe(data.before)}\n目标规则　${describe(data.after)}\n`
+        + (data.editable ? '同步会替换这条规则的时长和关键词，影响该账号后续命中的模型。' : '首档同步未开放，可在 Sub2API 账号页调整。');
+      if (data.editable) {
+        rulePlan = {...payload, version:data.version};
+        $('first-rule-sync').hidden = false;
+      }
+    }
+  } catch (error) {
+    result.textContent = error.message + (apply ? '，请核对主站最新状态' : '');
+  } finally {
+    ruleForm.inert = false;
+  }
+}
+ruleForm.addEventListener('submit', event => { event.preventDefault(); checkFirstRule(false); });
+$('first-rule-sync').addEventListener('click', () => checkFirstRule(true));
+
+let lastModelPreview = 0;
+let previewRequest = 0;
+async function loadModelPreview(force = false) {
+  if (!force && Date.now() - lastModelPreview < 12000) return;
+  lastModelPreview = Date.now();
+  const request = ++previewRequest;
+  const status = $('model-preview-status');
+  const form = $('model-preview-filter');
+  const query = new URLSearchParams(new FormData(form));
+  query.set('limit', '40');
+  const labels = {
+    native_cooldown:'Sub2API 原生静置', recommend_30:'建议第二档 30 分钟', recommend_45:'建议第二档 45 分钟',
+    hold_for_capacity:'备用容量不足', during_native_cooldown:'静置期内事件', first_success:'首次成功',
+    native_rule_mismatch:'主站首档不符，暂停升档', reset_base:'连续成功两次，恢复首档', other_error:'到期后出现其他错误'
+  };
+  const applicationNotes = {
+    shared_account: '跨分组账号，仅预览',
+    native_rule_mismatch: '当前主站窗口不符',
+    previous_window_unconfirmed: '上一轮到期时间未核实，仅预览',
+    outside_active_window: '超出执行窗口',
+    capacity_changed: '写入前备用容量不足，暂缓升档'
+  };
+  try {
+    const response = await fetch('./api/model-cooldown?' + query, {cache:'no-store'});
+    const data = await response.json();
+    if (request !== previewRequest) return;
+    if (!response.ok) throw new Error(data.error || '预览读取失败');
+    const phase = data.state === 'ready' ? '数据已就绪' : data.pending_details ? `尚有 ${data.pending_details} 条详情待加载` : '等待数据同步';
+    const capability = data.write_capability === false ? '主站未开放模型扩展接口' : data.enforcement ? '写入已启用' : '只读预览';
+    const failures = data.unconfirmed_writes ? ` · 最近 ${data.unconfirmed_writes} 次写入未确认，请核对主站` : '';
+    status.textContent = `${data.source_error || data.detail_error || phase} · ${capability} · ${data.decisions_total} 条判断${failures}`;
+    $('model-preview-body').innerHTML = data.decisions.length ? data.decisions.map(row => `<tr>
+      <td>${time(row.time)}</td><td>${text(row.account_name)}</td><td>${text(row.model)}</td>
+      <td>${text(row.applied ? '第二档已确认' : labels[row.event] || row.event)}
+        ${row.native_until_basis === 'estimated_from_rule' ? '<br><span class="muted">按主站规则估算</span>' : ''}
+        ${row.application && !row.applied ? '<br><span class="warn">'+text(applicationNotes[row.application] || '写入未确认，本轮停止重试，请核对主站')+'</span>' : ''}</td>
+      <td>${row.suggested_minutes == null ? '—' : esc(row.suggested_minutes) + ' 分钟'}</td><td>${time(row.applied_until || row.native_until)}</td><td>${text(row.spare_accounts_estimate)}</td>
+    </tr>`).join('') : '<tr><td colspan="7" class="empty">在当前条件下未见模型静置判断</td></tr>';
+  } catch (error) {
+    if (request !== previewRequest) return;
+    $('model-preview-body').replaceChildren();
+    status.textContent = error.message;
+  }
+}
+$('model-preview-filter').addEventListener('submit', event => { event.preventDefault(); loadModelPreview(true); });
+$('model-cooldown-preview').addEventListener('toggle', event => { if (event.target.open) loadModelPreview(true); });
+
+function modelRotationBanner(rotation) {
+  if (rotation.storage_error) return '<strong>自动升档暂停</strong> · '+esc(rotation.storage_error);
+  if (!rotation.model_policy_can_enable) {
+    return '<strong>第二档仅预览</strong> · 部署未允许写入 <button disabled>开启自动升档</button>';
+  }
+  if (rotation.enabled) {
+    const status = rotation.capability_error ? '写入暂停 · '+esc(rotation.capability_error)
+      : rotation.model_writing ? '同步就绪，满足条件时延长当前模型冷却' : '等待日志和主站状态同步';
+    const warning = rotation.model_unconfirmed ? ' · 有未确认写入，请核对主站' : '';
+    return '<strong>自动升档已开启</strong> · '+status+warning+' <button onclick="toggleRotation(false)">关闭自动升档</button>';
+  }
+  return '<strong>自动升档已关闭</strong> · 首档仍由主站执行 <button onclick="toggleRotation(true)">开启自动升档</button>';
+}
+
+function render(){const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);const logRowsFiltered=timelineRows(state.request_logs);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;$('log-count').textContent=logRowsFiltered.length;const measuredLogs=logRowsFiltered.filter(item=>item.status==='success'||item.status==='error');const totalRequests=measuredLogs.length;const successfulRequests=measuredLogs.filter(item=>item.status==='success').length;const successRate=totalRequests&&state.sources?.logs?.state!=='unavailable'?successfulRequests/totalRequests*100:null;const successClass=successRate==null?'':successRate>=95?'good':successRate>=90?'warn':'bad';$('success-rate').className='stat-value '+successClass;$('success-rate').textContent=successRate==null?'—':successRate.toFixed(2)+'%';renderProductionAccounts(state.group_stats?.account_ids_by_group, state.rotation?.active);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};renderRotationMode(rotation);$('rotation').innerHTML=rotation.model_policy?modelRotationBanner(rotation):rotation.storage_error?'<strong>自动轮换：状态存储异常，分组写入已暂停</strong> · '+esc(rotation.storage_error):rotation.capability_error?'<strong>新增静置不可用</strong> · '+esc(rotation.capability_error)+' · 恢复能力：'+esc(rotation.restore_error||'已核验')+(rotation.enabled||rotation.network_paused?'<button onclick="toggleRotation(false)">停用新增静置</button>':''):rotation.network_paused?'<strong>自动轮换：网络异常暂停</strong> · 数据源恢复后自动继续<button onclick="toggleRotation(false)">停用自动轮换</button>':rotation.enabled===false?'<strong>自动轮换：已关闭</strong> · 保护上限 80%<button onclick="toggleRotation(true)">启用自动轮换</button>':'<strong>自动轮换：已启用</strong> · 当前静置账号 '+((rotation.active||[]).length)+' 个 · 保护上限 80%<button onclick="toggleRotation(false)">停用自动轮换</button>';if(!settingsDraft)syncProbeInputs(rotation);renderStrategies(rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request');$('logs-body').innerHTML=logRows(logRowsFiltered)}async function saveRotationSettings() {
   if (!state.rotation || savingSettings) return;
   beginSettings();
   const strategies = collectStrategies();
@@ -221,12 +408,12 @@ function render(){const s=state.summary||{};const upstreamRows=timelineRows(stat
     const data = await response.json();
     if (response.status === 409) await loadData();
     if (!response.ok) throw new Error(data.error || '保存失败');
-    state.rotation = data.rotation;
+    state.rotation = {...state.rotation, ...data.rotation};
     settingsVersion++;
     settingsDraft = null;
     renderDraft();
     render();
-    $('rotation-settings-note').textContent = '已保存 · '+time(new Date().toISOString());
+    $('rotation-settings-note').textContent = (state.rotation.model_policy ? '监控策略已保存，请核对主站首档 · ' : '已保存 · ')+time(new Date().toISOString());
   } catch (error) {
     $('rotation-settings-note').textContent = '保存失败：'+error.message+'（草稿已保留）';
   } finally {

@@ -1,0 +1,646 @@
+diff --git a/backend/internal/handler/admin/model_cooldown_handler.go b/backend/internal/handler/admin/model_cooldown_handler.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..44c574c44ed409de9637927e97030b4b2fd9d477
+--- /dev/null
++++ b/backend/internal/handler/admin/model_cooldown_handler.go
+@@ -0,0 +1,36 @@
++package admin
++
++import (
++	"strconv"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++)
++
++func (h *AccountHandler) ModelCooldownCapabilities(c *gin.Context) {
++	response.Success(c, gin.H{
++		"group_id": service.ModelCooldownExtensionGroup(),
++		"protocol": service.ModelCooldownProtocol,
++		"extend":   h.rateLimitService.SupportsModelCooldownExtension(),
++	})
++}
++
++func (h *AccountHandler) ExtendModelCooldown(c *gin.Context) {
++	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
++	if err != nil || accountID <= 0 {
++		response.BadRequest(c, "Invalid account ID")
++		return
++	}
++	var req service.ModelCooldownExtension
++	if err := c.ShouldBindJSON(&req); err != nil {
++		response.BadRequest(c, "Invalid model cooldown request")
++		return
++	}
++	receipt, err := h.rateLimitService.ExtendModelCooldown(c.Request.Context(), accountID, req)
++	if err != nil {
++		response.ErrorFrom(c, err)
++		return
++	}
++	response.Success(c, receipt)
++}
+diff --git a/backend/internal/repository/account_repo.go b/backend/internal/repository/account_repo.go
+index bdbf25219bb25a3c4f0f016f2a578a7424c182a5..14532aadbe884580c5ee8e0aaf75d15b307d9f3e 100644
+--- a/backend/internal/repository/account_repo.go
++++ b/backend/internal/repository/account_repo.go
+@@ -2498,6 +2498,14 @@ func (r *accountRepository) SetRateLimitedIfUnchanged(
+ }
+ 
+ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, reason ...string) error {
++	return r.setModelRateLimit(ctx, id, scope, resetAt, false, reason...)
++}
++
++func (r *accountRepository) SetOverloadModelCooldown(ctx context.Context, id int64, scope string, resetAt time.Time, reason string) error {
++	return r.setModelRateLimit(ctx, id, scope, resetAt, true, reason)
++}
++
++func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, preserveExtension bool, reason ...string) error {
+ 	if scope == "" {
+ 		return nil
+ 	}
+@@ -2517,21 +2525,26 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
+ 	}
+ 
+ 	client := clientFromContext(ctx, r.client)
+-	result, err := client.ExecContext(
+-		ctx,
+-		`UPDATE accounts SET 
++	statement := `UPDATE accounts SET
+ 			extra = jsonb_set(
+ 				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
+ 				ARRAY['model_rate_limits', $1]::text[],
+-				$2::jsonb,
++				COOLDOWN_VALUE,
+ 				true
+ 			),
+ 			updated_at = NOW()
+-		WHERE id = $3 AND deleted_at IS NULL`,
+-		scope,
+-		raw,
+-		id,
+-	)
++		WHERE id = $3 AND deleted_at IS NULL`
++	value := "$2::jsonb"
++	args := []any{scope, raw, id}
++	if preserveExtension {
++		// An in-flight attempt can fail after the controller has extended this model.
++		// Retain the longer current state, using the same UTC format as persisted resets.
++		value = `CASE WHEN extra->'model_rate_limits'->($1::text)->>($4::text) = 'true'
++		  AND extra->'model_rate_limits'->($1::text)->>'rate_limit_reset_at' >= $5
++		  THEN extra->'model_rate_limits'->($1::text) ELSE $2::jsonb END`
++		args = append(args, service.ManagedModelCooldownExtensionKey, resetAt.UTC().Format(time.RFC3339))
++	}
++	result, err := client.ExecContext(ctx, strings.Replace(statement, "COOLDOWN_VALUE", value, 1), args...)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/backend/internal/repository/model_cooldown_extension.go b/backend/internal/repository/model_cooldown_extension.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..383ae70576e48fee79ef70167194feccf3ec75b0
+--- /dev/null
++++ b/backend/internal/repository/model_cooldown_extension.go
+@@ -0,0 +1,40 @@
++package repository
++
++import (
++	"context"
++	"encoding/json"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++)
++
++func (r *accountRepository) CompareAndExtendModelCooldown(ctx context.Context, accountID, groupID int64, model string, previous, next, rules json.RawMessage, activeUntil time.Time) (bool, error) {
++	client := clientFromContext(ctx, r.client)
++	result, err := client.ExecContext(ctx, `
++		WITH changed AS (
++		  UPDATE accounts AS a
++		  SET extra = jsonb_set(a.extra, ARRAY['model_rate_limits', $1]::text[], $3::jsonb, false),
++		      updated_at = NOW()
++		  WHERE a.id = $4 AND a.deleted_at IS NULL AND a.platform = 'openai'
++		    AND a.status = 'active' AND a.schedulable = TRUE
++		    AND a.credentials->>'temp_unschedulable_enabled' = 'true'
++		    AND a.credentials->'temp_unschedulable_rules' = $7::jsonb
++		    AND $6::timestamptz > clock_timestamp()
++		    AND a.extra->'model_rate_limits'->($1::text) = $2::jsonb
++		    AND EXISTS (SELECT 1 FROM account_groups ag WHERE ag.account_id = a.id AND ag.group_id = $5)
++		    AND NOT EXISTS (SELECT 1 FROM account_groups ag WHERE ag.account_id = a.id AND ag.group_id <> $5)
++		  RETURNING a.id
++		)
++		INSERT INTO scheduler_outbox (event_type, account_id)
++		SELECT $8, id FROM changed
++	`, model, string(previous), string(next), accountID, groupID, activeUntil, string(rules), service.SchedulerOutboxEventAccountChanged)
++	if err != nil {
++		return false, err
++	}
++	affected, err := result.RowsAffected()
++	if err != nil || affected != 1 {
++		return false, err
++	}
++	r.syncSchedulerAccountSnapshot(ctx, accountID)
++	return true, nil
++}
+diff --git a/backend/internal/repository/model_cooldown_extension_integration_test.go b/backend/internal/repository/model_cooldown_extension_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f636986ac545fefce29bbcea505a36e2e8006766
+--- /dev/null
++++ b/backend/internal/repository/model_cooldown_extension_integration_test.go
+@@ -0,0 +1,119 @@
++//go:build integration
++
++package repository
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"testing"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func TestModelCooldownNativePostgres(t *testing.T) {
++	ctx := context.Background()
++	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: "model-cooldown-integration", Platform: service.PlatformOpenAI})
++	account := mustCreateAccount(t, integrationEntClient, &service.Account{
++		Name: "model-cooldown-integration", Platform: service.PlatformOpenAI,
++		Credentials: map[string]any{"temp_unschedulable_enabled": true,
++			"temp_unschedulable_rules": []any{map[string]any{"error_code": 503, "duration_minutes": 15,
++				"scope": "model", "keywords": []any{"server_is_overloaded"}}}},
++		Extra: map[string]any{"unrelated": "preserve"},
++	})
++	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(*accountRepository)
++	require.NoError(t, repo.BindGroups(ctx, account.ID, []int64{group.ID}))
++	t.Setenv("SUB2API_MODEL_COOLDOWN_GROUP_ID", fmt.Sprint(group.ID))
++	limits := service.NewRateLimitService(repo, nil, nil, nil, nil)
++	require.True(t, limits.SupportsModelCooldownExtension())
++	handler := admin.NewAccountHandler(nil, nil, nil, nil, nil, nil, limits, nil, nil, nil, nil, nil, nil, nil)
++	router := gin.New()
++	router.GET("/api/v1/admin/accounts/model-cooldown/capabilities", handler.ModelCooldownCapabilities)
++	router.POST("/api/v1/admin/accounts/:id/model-cooldown/extend", handler.ExtendModelCooldown)
++	capResponse := httptest.NewRecorder()
++	router.ServeHTTP(capResponse, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/model-cooldown/capabilities", nil))
++	require.Equal(t, http.StatusOK, capResponse.Code)
++	var caps struct {
++		Data struct {
++			GroupID  int64 `json:"group_id"`
++			Extend   bool
++			Protocol string
++		}
++	}
++	require.NoError(t, json.Unmarshal(capResponse.Body.Bytes(), &caps))
++	require.True(t, caps.Data.Extend)
++	require.Equal(t, group.ID, caps.Data.GroupID)
++	require.Equal(t, service.ModelCooldownProtocol, caps.Data.Protocol)
++
++	const targetModel, otherModel = "gpt-6.1-sol", "gpt-6.2-sol"
++	now := time.Now().UTC().Truncate(time.Second)
++	nativeUntil := now.Add(15 * time.Minute)
++	reason, err := json.Marshal(service.TempUnschedState{
++		Scope: service.TempUnschedScopeModel, Model: targetModel,
++		StatusCode: 503, MatchedKeyword: "server_is_overloaded", TriggeredAtUnix: now.Unix(), UntilUnix: nativeUntil.Unix(),
++	})
++	require.NoError(t, err)
++	require.NoError(t, repo.SetModelRateLimit(ctx, account.ID, otherModel, now.Add(-time.Minute)))
++	require.NoError(t, repo.SetOverloadModelCooldown(ctx, account.ID, targetModel, nativeUntil, string(reason)))
++	before, err := repo.GetByID(ctx, account.ID)
++	require.NoError(t, err)
++
++	req := service.ModelCooldownExtension{GroupID: group.ID, Model: targetModel, TriggeredAtUnix: now.Unix(), Minutes: 30}
++	extend := func(req service.ModelCooldownExtension) service.ModelCooldownReceipt {
++		t.Helper()
++		body, err := json.Marshal(req)
++		require.NoError(t, err)
++		request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/admin/accounts/%d/model-cooldown/extend", account.ID), bytes.NewReader(body))
++		request.Header.Set("Content-Type", "application/json")
++		res := httptest.NewRecorder()
++		router.ServeHTTP(res, request)
++		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
++		var envelope struct {
++			Data service.ModelCooldownReceipt `json:"data"`
++		}
++		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &envelope))
++		return envelope.Data
++	}
++	// CI optionally drives the first extension with the real monitor client.
++	root := os.Getenv("OPS_MONITOR_TEST_ROOT")
++	if root != "" {
++		server := httptest.NewServer(router)
++		defer server.Close()
++		fixture, err := json.Marshal(map[string]any{"id": account.ID, "group_ids": before.GroupIDs,
++			"extra": before.Extra, "credentials": before.Credentials, "platform": "openai"})
++		require.NoError(t, err)
++		cmd := exec.Command("python3", "-B", ".github/scripts/check_model_extension.py", server.URL)
++		cmd.Dir = root
++		cmd.Stdin = bytes.NewReader(fixture)
++		out, err := cmd.CombinedOutput()
++		require.NoError(t, err, string(out))
++	}
++	{
++		receipt := extend(req)
++		require.Equal(t, root == "", receipt.Changed)
++		require.Equal(t, now.Add(30*time.Minute).Unix(), receipt.UntilUnix)
++		repeated := extend(req)
++		require.False(t, repeated.Changed)
++		require.Equal(t, receipt.UntilUnix, repeated.UntilUnix)
++	}
++	require.NoError(t, repo.SetOverloadModelCooldown(ctx, account.ID, targetModel, nativeUntil.Add(time.Second), string(reason)))
++	after, err := repo.GetByID(ctx, account.ID)
++	require.NoError(t, err)
++	require.True(t, after.Schedulable)
++	require.Equal(t, before.GroupIDs, after.GroupIDs)
++	require.Equal(t, before.Extra["unrelated"], after.Extra["unrelated"])
++	require.Equal(t, before.Extra["model_rate_limits"].(map[string]any)[otherModel], after.Extra["model_rate_limits"].(map[string]any)[otherModel])
++	require.Equal(t, time.Duration(0), after.GetModelRateLimitRemainingTime(otherModel))
++	require.Greater(t, after.GetModelRateLimitRemainingTime(targetModel), 29*time.Minute)
++	require.True(t, after.IsSchedulableForModel(otherModel))
++	require.False(t, after.IsSchedulableForModel(targetModel))
++}
+diff --git a/backend/internal/server/routes/admin.go b/backend/internal/server/routes/admin.go
+index 058d52fff445023b6c0d15451a04c577245d038b..0ed9f12b8cc031fdce8bcfeb32bf43fc737bf73c 100644
+--- a/backend/internal/server/routes/admin.go
++++ b/backend/internal/server/routes/admin.go
+@@ -414,6 +414,8 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
+ 		accounts.POST("/:id/reset-quota", h.Admin.Account.ResetQuota)
+ 		accounts.GET("/:id/temp-unschedulable", h.Admin.Account.GetTempUnschedulable)
+ 		accounts.DELETE("/:id/temp-unschedulable", h.Admin.Account.ClearTempUnschedulable)
++		accounts.GET("/model-cooldown/capabilities", h.Admin.Account.ModelCooldownCapabilities)
++		accounts.POST("/:id/model-cooldown/extend", h.Admin.Account.ExtendModelCooldown)
+ 		accounts.POST("/:id/schedulable", h.Admin.Account.SetSchedulable)
+ 		accounts.POST("/models/sync-upstream-preview", h.Admin.Account.SyncUpstreamModelsPreview)
+ 		accounts.GET("/:id/models", h.Admin.Account.GetAvailableModels)
+diff --git a/backend/internal/server/routes/custom_admin_key_access_test.go b/backend/internal/server/routes/custom_admin_key_access_test.go
+index 8563d4274723c59b2b832dbb41640db8b3322d89..01fbbe07af49630d87f2682fd01828a822c047f7 100644
+--- a/backend/internal/server/routes/custom_admin_key_access_test.go
++++ b/backend/internal/server/routes/custom_admin_key_access_test.go
+@@ -111,6 +111,8 @@ func TestScopedAdminRegisteredRoutesEnforceDefaultDenyAndAccountScope(t *testing
+ 				{"GET", "/api/v1/admin/accounts/5"},
+ 				{"GET", "/api/v1/admin/accounts/6"},
+ 				{"DELETE", "/api/v1/admin/accounts/1"},
++				{"GET", "/api/v1/admin/accounts/model-cooldown/capabilities"},
++				{"POST", "/api/v1/admin/accounts/1/model-cooldown/extend"},
+ 				{"GET", "/api/v1/admin/users"},
+ 				{"PUT", "/api/v1/admin/settings"},
+ 				{"GET", "/api/v1/admin/settings/admin-api-keys"},
+diff --git a/backend/internal/service/model_cooldown_extension.go b/backend/internal/service/model_cooldown_extension.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cf2a42ca3f98f055bc23f0ab4475b1a1eaf93a9
+--- /dev/null
++++ b/backend/internal/service/model_cooldown_extension.go
+@@ -0,0 +1,167 @@
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"maps"
++	"net/http"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++)
++
++const ModelCooldownProtocol = "model-cooldown-cas-v1"
++const ManagedModelCooldownExtensionKey = "managed_overload_extension"
++
++var modelCooldownName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`)
++
++type modelCooldownExtensionRepository interface {
++	CompareAndExtendModelCooldown(ctx context.Context, accountID, groupID int64, model string, previous, next, rules json.RawMessage, activeUntil time.Time) (bool, error)
++}
++
++type ModelCooldownExtension struct {
++	GroupID         int64  `json:"group_id"`
++	Model           string `json:"model"`
++	TriggeredAtUnix int64  `json:"triggered_at_unix"`
++	Minutes         int    `json:"minutes"`
++}
++
++type ModelCooldownReceipt struct {
++	AccountID       int64  `json:"account_id"`
++	Model           string `json:"model"`
++	TriggeredAtUnix int64  `json:"triggered_at_unix"`
++	UntilUnix       int64  `json:"until_unix"`
++	Changed         bool   `json:"changed"`
++}
++
++func (s *RateLimitService) SupportsModelCooldownExtension() bool {
++	if s == nil || ModelCooldownExtensionGroup() <= 0 {
++		return false
++	}
++	_, ok := s.accountRepo.(modelCooldownExtensionRepository)
++	return ok
++}
++
++func modelCooldownConflict() error {
++	return infraerrors.New(http.StatusConflict, "MODEL_COOLDOWN_CHANGED", "The model cooldown no longer matches the observed overload")
++}
++
++func (s *RateLimitService) ExtendModelCooldown(ctx context.Context, accountID int64, req ModelCooldownExtension) (*ModelCooldownReceipt, error) {
++	return s.extendModelCooldown(ctx, accountID, req, time.Now())
++}
++
++func (s *RateLimitService) extendModelCooldown(ctx context.Context, accountID int64, req ModelCooldownExtension, now time.Time) (*ModelCooldownReceipt, error) {
++	if accountID <= 0 || req.GroupID <= 0 || req.TriggeredAtUnix <= 0 || req.TriggeredAtUnix > now.Unix() ||
++		!modelCooldownName.MatchString(req.Model) || (req.Minutes != 30 && req.Minutes != 45) {
++		return nil, infraerrors.BadRequest("INVALID_MODEL_COOLDOWN", "Invalid account, group, model, trigger timestamp or cooldown tier")
++	}
++	if !s.SupportsModelCooldownExtension() {
++		return nil, infraerrors.New(http.StatusServiceUnavailable, "MODEL_COOLDOWN_UNAVAILABLE", "Model cooldown extension is unavailable")
++	}
++	account, err := s.accountRepo.GetByID(ctx, accountID)
++	if err != nil {
++		return nil, err
++	}
++	if account == nil || account.Platform != PlatformOpenAI || !account.IsActive() || !account.Schedulable ||
++		!account.IsTempUnschedulableEnabled() {
++		return nil, modelCooldownConflict()
++	}
++	if req.GroupID != ModelCooldownExtensionGroup() || len(account.GroupIDs) != 1 || account.GroupIDs[0] != req.GroupID {
++		return nil, modelCooldownConflict()
++	}
++	entries, _ := account.Extra[modelRateLimitsKey].(map[string]any)
++	entry, _ := entries[req.Model].(map[string]any)
++	reasonText, _ := entry["reason"].(string)
++	resetText, _ := entry["rate_limit_reset_at"].(string)
++	activeUntil, err := time.Parse(time.RFC3339, resetText)
++	var reason TempUnschedState
++	if err != nil || !activeUntil.After(now) || json.Unmarshal([]byte(reasonText), &reason) != nil ||
++		reason.Scope != TempUnschedScopeModel || reason.Model != req.Model ||
++		reason.StatusCode != http.StatusServiceUnavailable || reason.TriggeredAtUnix != req.TriggeredAtUnix ||
++		reason.UntilUnix != activeUntil.Unix() || !modelCooldownOverloadKeyword(reason.MatchedKeyword) {
++		return nil, modelCooldownConflict()
++	}
++	target := time.Unix(reason.TriggeredAtUnix, 0).Add(time.Duration(req.Minutes) * time.Minute).UTC()
++	receipt := &ModelCooldownReceipt{AccountID: accountID, Model: req.Model,
++		TriggeredAtUnix: reason.TriggeredAtUnix, UntilUnix: activeUntil.Unix()}
++	if !target.After(activeUntil) {
++		return receipt, nil
++	}
++	// Extend only a fresh native window with a matching, still enabled rule.
++	hits := 0
++	matched := false
++	for _, rule := range account.GetTempUnschedulableRules() {
++		if rule.ErrorCode != 503 {
++			continue
++		}
++		hits++
++		if rule.Scope != TempUnschedScopeModel || rule.DurationMinutes >= req.Minutes ||
++			int64(rule.DurationMinutes)*60 != reason.UntilUnix-reason.TriggeredAtUnix {
++			continue
++		}
++		for _, keyword := range rule.Keywords {
++			if strings.EqualFold(strings.TrimSpace(keyword), strings.TrimSpace(reason.MatchedKeyword)) {
++				matched = true
++			}
++		}
++	}
++	if hits != 1 || !matched || entry[ManagedModelCooldownExtensionKey] == true {
++		return nil, modelCooldownConflict()
++	}
++	rules, err := json.Marshal(account.Credentials["temp_unschedulable_rules"])
++	if err != nil {
++		return nil, err
++	}
++	previous, err := json.Marshal(entry)
++	if err != nil {
++		return nil, err
++	}
++	var reasonFields map[string]json.RawMessage
++	if err := json.Unmarshal([]byte(reasonText), &reasonFields); err != nil {
++		return nil, modelCooldownConflict()
++	}
++	reasonFields["until_unix"], _ = json.Marshal(target.Unix())
++	nextReason, err := json.Marshal(reasonFields)
++	if err != nil {
++		return nil, err
++	}
++	next := maps.Clone(entry)
++	next["rate_limit_reset_at"] = target.Format(time.RFC3339)
++	next["reason"] = string(nextReason)
++	next[ManagedModelCooldownExtensionKey] = true
++	updated, err := json.Marshal(next)
++	if err != nil {
++		return nil, err
++	}
++	repo := s.accountRepo.(modelCooldownExtensionRepository)
++	changed, err := repo.CompareAndExtendModelCooldown(ctx, accountID, req.GroupID, req.Model, previous, updated, rules, activeUntil)
++	if err != nil {
++		return nil, err
++	}
++	if !changed {
++		return nil, modelCooldownConflict()
++	}
++	receipt.UntilUnix, receipt.Changed = target.Unix(), true
++	return receipt, nil
++}
++
++func ModelCooldownExtensionGroup() int64 {
++	group, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("SUB2API_MODEL_COOLDOWN_GROUP_ID")), 10, 64)
++	if err != nil || group <= 0 {
++		return 0
++	}
++	return group
++}
++
++func modelCooldownOverloadKeyword(value string) bool {
++	switch strings.ToLower(strings.TrimSpace(value)) {
++	case "server_is_overloaded", "our servers are currently overloaded":
++		return true
++	default:
++		return false
++	}
++}
+diff --git a/backend/internal/service/model_cooldown_extension_test.go b/backend/internal/service/model_cooldown_extension_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..217e853f88a45245468b38726f2046dec7e0b4d2
+--- /dev/null
++++ b/backend/internal/service/model_cooldown_extension_test.go
+@@ -0,0 +1,152 @@
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"reflect"
++	"testing"
++	"time"
++
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++)
++
++type modelCooldownTestRepo struct {
++	AccountRepository
++	account *Account
++	writes  int
++	reject  bool
++}
++
++func (r *modelCooldownTestRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
++	return r.account, nil
++}
++
++func (r *modelCooldownTestRepo) CompareAndExtendModelCooldown(_ context.Context, accountID, groupID int64, model string, before, after, _ json.RawMessage, _ time.Time) (bool, error) {
++	if r.reject || accountID != r.account.ID || groupID != r.account.GroupIDs[0] {
++		return false, nil
++	}
++	limits := r.account.Extra[modelRateLimitsKey].(map[string]any)
++	expected, _ := json.Marshal(limits[model])
++	if string(expected) != string(before) {
++		return false, nil
++	}
++	var updated map[string]any
++	if err := json.Unmarshal(after, &updated); err != nil {
++		return false, err
++	}
++	limits[model] = updated
++	r.writes++
++	return true, nil
++}
++
++func cooldownFixture(t *testing.T) (*RateLimitService, *modelCooldownTestRepo, ModelCooldownExtension, time.Time) {
++	t.Helper()
++	t.Setenv("SUB2API_MODEL_COOLDOWN_GROUP_ID", "19")
++	now := time.Now().UTC().Truncate(time.Second)
++	triggered := now.Add(-time.Minute)
++	resets := triggered.Add(15 * time.Minute)
++	reason, err := json.Marshal(TempUnschedState{
++		Scope: TempUnschedScopeModel, Model: "gpt-6.1-sol",
++		StatusCode: 503, MatchedKeyword: "server_is_overloaded",
++		TriggeredAtUnix: triggered.Unix(), UntilUnix: resets.Unix(),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	repo := &modelCooldownTestRepo{account: &Account{
++		ID: 102, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true,
++		GroupIDs: []int64{19},
++		Credentials: map[string]any{"temp_unschedulable_enabled": true,
++			"temp_unschedulable_rules": []any{map[string]any{"error_code": 503, "duration_minutes": 15,
++				"scope": "model", "keywords": []any{"server_is_overloaded"}}}},
++		Extra: map[string]any{
++			"unrelated_extra": "unchanged",
++			modelRateLimitsKey: map[string]any{
++				"gpt-6.1-sol": map[string]any{
++					"rate_limited_at":     triggered.Format(time.RFC3339),
++					"rate_limit_reset_at": resets.Format(time.RFC3339), "reason": string(reason),
++				},
++				"gpt-5.6-sol": map[string]any{"rate_limit_reset_at": triggered.Format(time.RFC3339)},
++			},
++		},
++	}}
++	return &RateLimitService{accountRepo: repo}, repo,
++		ModelCooldownExtension{GroupID: 19, Model: "gpt-6.1-sol", TriggeredAtUnix: triggered.Unix(), Minutes: 30}, now
++}
++
++func TestModelCooldownExtendsOnlyTheMatchedModel(t *testing.T) {
++	svc, repo, req, now := cooldownFixture(t)
++	other := repo.account.Extra[modelRateLimitsKey].(map[string]any)["gpt-5.6-sol"]
++	for attempt := range 2 {
++		receipt, err := svc.extendModelCooldown(context.Background(), 102, req, now)
++		if err != nil || receipt == nil || receipt.UntilUnix != req.TriggeredAtUnix+1800 || receipt.Changed != (attempt == 0) {
++			t.Fatalf("attempt %d: receipt %+v, error %v", attempt, receipt, err)
++		}
++	}
++	if repo.writes != 1 || !repo.account.Schedulable ||
++		!reflect.DeepEqual(other, repo.account.Extra[modelRateLimitsKey].(map[string]any)["gpt-5.6-sol"]) ||
++		repo.account.Extra["unrelated_extra"] != "unchanged" {
++		t.Fatal("the other model or account was modified")
++	}
++	if repo.account.GetModelRateLimitRemainingTime("gpt-6.1-sol") < 28*time.Minute ||
++		repo.account.GetModelRateLimitRemainingTime("gpt-5.6-sol") != 0 {
++		t.Fatal("runtime scheduling state is not isolated by model")
++	}
++	req.Minutes = 45
++	if _, err := svc.extendModelCooldown(context.Background(), 102, req, now); err == nil {
++		t.Fatal("re-extended same window")
++	}
++	svc, _, req, now = cooldownFixture(t)
++	req.Minutes = 45
++	receipt, err := svc.extendModelCooldown(context.Background(), 102, req, now)
++	if err != nil || receipt == nil || !receipt.Changed || receipt.UntilUnix != req.TriggeredAtUnix+2700 {
++		t.Fatalf("45-minute tier: receipt %+v, error %v", receipt, err)
++	}
++}
++
++func TestModelCooldownRejectsOldUnrelatedAndExpiredState(t *testing.T) {
++	for _, scenario := range []string{"shared", "wrong-entry", "rule-changed", "stale", "wrong-model", "wrong-group", "expired", "concurrent-update", "disabled"} {
++		t.Run(scenario, func(t *testing.T) {
++			svc, repo, req, now := cooldownFixture(t)
++			switch scenario {
++			case "shared":
++				repo.account.GroupIDs = []int64{19, 39}
++			case "wrong-entry":
++				entries := repo.account.Extra[modelRateLimitsKey].(map[string]any)
++				entries["other"] = entries[req.Model]
++				req.Model = "other"
++			case "rule-changed":
++				delete(repo.account.Credentials, "temp_unschedulable_rules")
++			case "stale":
++				req.TriggeredAtUnix--
++			case "wrong-model":
++				req.Model = "gpt-6.2-sol"
++			case "wrong-group":
++				req.GroupID = 39
++			case "expired":
++				now = now.Add(16 * time.Minute)
++			case "concurrent-update":
++				repo.reject = true
++			case "disabled":
++				repo.account.Credentials["temp_unschedulable_enabled"] = false
++			}
++			got, err := svc.extendModelCooldown(context.Background(), 102, req, now)
++			if got != nil || infraerrors.Reason(err) != "MODEL_COOLDOWN_CHANGED" || repo.writes != 0 {
++				t.Fatalf("unexpected write or receipt: %+v, %v", got, err)
++			}
++		})
++	}
++}
++
++func TestModelCooldownRequiresExplicitGroup(t *testing.T) {
++	svc, repo, req, now := cooldownFixture(t)
++	for _, input := range []string{"", "-1", "oops", "0", "999999999999999999999"} {
++		t.Setenv("SUB2API_MODEL_COOLDOWN_GROUP_ID", input)
++		if svc.SupportsModelCooldownExtension() {
++			t.Fatal("invalid group enabled")
++		}
++		if _, err := svc.extendModelCooldown(context.Background(), 102, req, now); err == nil || repo.writes != 0 {
++			t.Fatal("disabled group wrote")
++		}
++	}
++}
+diff --git a/backend/internal/service/ratelimit_service.go b/backend/internal/service/ratelimit_service.go
+index c3cacf7603326f7380acd51a6561ec2f8f434303..91875c92977f57a485a8fdda9055807f247dd8ce 100644
+--- a/backend/internal/service/ratelimit_service.go
++++ b/backend/internal/service/ratelimit_service.go
+@@ -2943,7 +2943,15 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
+ 	// Persist model-scoped hits under the model key so the scheduler excludes
+ 	// only this (account, model) pair; every other hit pauses the whole account below.
+ 	if modelScoped {
+-		if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, until, reason); err != nil {
++		var err error
++		if repo, ok := s.accountRepo.(interface {
++			SetOverloadModelCooldown(context.Context, int64, string, time.Time, string) error
++		}); ok && ModelCooldownExtensionGroup() > 0 && account.Platform == PlatformOpenAI && statusCode == http.StatusServiceUnavailable && modelCooldownOverloadKeyword(matchedKeyword) {
++			err = repo.SetOverloadModelCooldown(ctx, account.ID, modelKey, until, reason)
++		} else {
++			err = s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, until, reason)
++		}
++		if err != nil {
+ 			slog.Warn("temp_unsched_model_rate_limit_set_failed", "account_id", account.ID, "model", modelKey, "error", err)
+ 			// The rule matched, so fail over the current request even if persistence
+ 			// failed; never widen a model-scoped failure into an account-wide block.

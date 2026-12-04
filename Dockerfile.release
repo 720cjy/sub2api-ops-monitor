@@ -6,7 +6,7 @@ WORKDIR /app
 RUN addgroup --system --gid 10001 monitor \
     && adduser --system --uid 10001 --gid 10001 --home /app --no-create-home monitor \
     && install -d -m 0750 -o 10001 -g 10001 /app/data
-COPY app.py quality.py index.html quality.js ./
+COPY app.py quality.py model_cooldown.py index.html quality.js ./
 ENV OPS_MONITOR_PORT=8095
 EXPOSE 8095
 USER 10001:10001

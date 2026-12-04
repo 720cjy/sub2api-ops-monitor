@@ -1,6 +1,7 @@
 name: Monitor release CI
 
 on:
+  pull_request:
   push:
     tags:
       - 'monitor-v*'
@@ -14,12 +15,38 @@ defaults:
     shell: bash
 
 jobs:
+  model-extension:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out the exact Sub2API base
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Wei-Shaw/sub2api
+          ref: 4f41f253f4422753ce7ba16f7ad7ab5d0bdf05e5
+          path: upstream
+          persist-credentials: false
+      - name: Check the native extension and admin routes
+        working-directory: upstream
+        run: |
+          git apply --whitespace=error ../patches/sub2api-v0.2.27-model-extend.patch
+          cd backend
+          go test -count=1 -tags unit ./internal/service ./internal/server/routes -run '^Test(ModelCooldown|ScopedAdminRegisteredRoutes|AdminFullAccessRegisteredRoutes)'
+      - name: Verify monitor writes against isolated PostgreSQL
+        working-directory: upstream/backend
+        run: |
+          OPS_MONITOR_TEST_ROOT="$GITHUB_WORKSPACE" go test -count=1 -v -tags integration ./internal/repository -run '^TestModelCooldownNativePostgres$' | tee "$RUNNER_TEMP/cooldown.log"
+          grep -q '^--- PASS: TestModelCooldownNativePostgres' "$RUNNER_TEMP/cooldown.log"
+
   release:
-    if: startsWith(github.ref, 'refs/tags/monitor-v')
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/monitor-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: Check out the release tag
+      - name: Check out the revision under test
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -40,7 +67,7 @@ jobs:
 
       - name: Build and check the release image
         run: |
-          image="sub2api-ops-monitor:$GITHUB_REF_NAME"
+          image="sub2api-ops-monitor:$GITHUB_SHA"
           docker build --platform linux/amd64 --network none --file Dockerfile.release --tag "$image" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$GITHUB_REF_NAME" .
@@ -51,10 +78,15 @@ jobs:
             --env ROTATION_PROBE_ENABLED=false --env AUTO_ROTATION_STATE_FILE=/tmp/state.json \
             --env OPS_AUDIT_PROXY_SECRET=synthetic-only-at-least-32-characters \
             -i "$image" python -B - < .github/scripts/smoke_release.py
+          docker run --rm --pull never --network none --read-only --cap-drop ALL \
+            --pids-limit 64 --memory 128m --tmpfs /tmp:rw,nosuid,nodev,size=8m,mode=1777 \
+            -i "$image" python -B - < test_model_cooldown.py
 
       - name: Package the tested image
+        if: startsWith(github.ref, 'refs/tags/monitor-v')
         run: |
           image="sub2api-ops-monitor:$GITHUB_REF_NAME"
+          docker tag "sub2api-ops-monitor:$GITHUB_SHA" "$image"
           package="$RUNNER_TEMP/monitor-release"
           mkdir -p "$package"
           docker image save "$image" | gzip -1 > "$package/monitor-amd64.tar.gz"
@@ -63,6 +95,7 @@ jobs:
           (cd "$package" && sha256sum monitor-amd64.tar.gz > SHA256SUMS)
 
       - name: Upload the release image
+        if: startsWith(github.ref, 'refs/tags/monitor-v')
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ github.ref_name }}-amd64
