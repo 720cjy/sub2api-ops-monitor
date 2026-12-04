@@ -211,6 +211,7 @@ class Cycle:
     strategy_id: str | None = None
     base_minutes: int = BASE_MINUTES
     native_key: str = ""
+    confirmed_until: float | None = None
 
 
 @dataclass
@@ -245,15 +246,14 @@ class Replay:
                 return model, match[1], -match[2]
         return None
 
-    def capacity(self, call: Call) -> tuple[int, int]:
-        now, name = call.timestamp, call.model
+    def capacity(self, now: float, name: str, target: int) -> tuple[int, int]:
         burst = self.recent_overload[name]
         while burst and burst[0][0] < now - SHARED_FAILURE_SECONDS:
             burst.popleft()
         recently_overloaded = len({account for _, account in burst})
         spare = 0
         for account, seen in self.recent_success[name].items():
-            if account == call.account or not now - CAPACITY_LOOKBACK <= seen <= now:
+            if account == target or not now - CAPACITY_LOOKBACK <= seen <= now:
                 continue
             profile = self.accounts.get(account, {})
             if profile.get("schedulable") is not True or profile.get("status") != "active":
@@ -349,6 +349,8 @@ class Replay:
             self.unavailable[key].append((at, actual_end))
             if cycle.failures and at < cycle.until:
                 cycle.until = max(cycle.until, actual_end)
+                if actual and actual_end == cycle.until:
+                    cycle.confirmed_until = actual_end
                 decisions.append(self.decision(call, "during_native_cooldown", None, cycle, basis=basis))
                 continue
             mismatch = strategy and (len(rules) != 1 or cycle.base_minutes * 60 != strategy["cooldowns"][0])
@@ -368,12 +370,14 @@ class Replay:
             )
             retains_tier = (same_strategy and cycle.successes == 1
                             and cycle.confirmed_minutes > cycle.base_minutes and at <= cycle.until + seconds)
+            previous_confirmed = cycle.confirmed_until == cycle.until
+            cycle.confirmed_until = actual_end if actual else None
             cycle.failures = cycle.failures + 1 if consecutive else 1
             cycle.successes, cycle.until, cycle.previous_attempt = 0, actual_end, call.request
             cycle.first_return_seen = False
             cycle.strategy_id = strategy_id
             cycle.confirmed_minutes = round((actual[2] - actual[1]) / 60) if actual else 0
-            spare, burst = self.capacity(call)
+            spare, burst = self.capacity(at, call.model, call.account)
             minutes = cycle.confirmed_minutes or cycle.base_minutes
             event = "native_rule_mismatch" if mismatch else "native_cooldown"
             if strategy and (cycle.failures >= 2 or retains_tier):
@@ -385,9 +389,13 @@ class Replay:
             decision = self.decision(call, event, minutes, cycle, spare, burst, basis)
             if strategy:
                 decision["strategy_name"] = strategy.get("name", "模型级 503 静置")
+                decision["minimum_spare"] = max(self.minimum_spare, int_value(strategy.get("minimum_spare")))
             if actual:
                 decision.update(cooldown_key=actual[0], triggered_at_unix=int(actual[1]),
-                                can_extend=bool(strategy and actual[2] - actual[1] == strategy["cooldowns"][0]))
+                                can_extend=bool(strategy and previous_confirmed
+                                                and actual[2] - actual[1] == strategy["cooldowns"][0]))
+                if event.startswith("recommend_") and not previous_confirmed:
+                    decision["application"] = "previous_window_unconfirmed"
             decisions.append(decision)
         return decisions
 
@@ -420,15 +428,18 @@ class Observer:
         self.names: dict[int, str] = {}
         self.rule_summary = []
         self.receipts: dict[tuple, dict] = {}
+        self.failed_writes: dict[tuple, str] = {}
         self.writing = False
 
-    def refresh(self, upstream, usage, accounts, through, read_detail, extend=None, *, strategies=None, enabled_since=None, capability=None):
+    def refresh(self, upstream, usage, accounts, through, read_detail, extend=None, *,
+                strategies=None, enabled_since=None, capability=None, writable_accounts=None):
         lower = through - LOOKBACK_SECONDS
         accounts = {int(i): value for i, value in accounts.items()}
         self.details = {i: item for i, item in self.details.items() if item[0] >= lower}
         self.native = {x for x in self.native if x[3] >= lower}
         self.native.update(x for x in native_windows(accounts) if x[3] >= lower)
         self.receipts = {key: receipt for key, receipt in self.receipts.items() if receipt["until_unix"] >= lower}
+        self.failed_writes = {key: error for key, error in self.failed_writes.items() if key[2] >= lower}
         candidates = [
             (str(r["id"]), r) for r in upstream
             if int_value(r.get("group_id")) == self.group_id and r.get("ts") is not None
@@ -454,8 +465,13 @@ class Observer:
         for id, _ in candidates:
             calls.extend(x for x in self.details.get(int(id), (None, []))[1] if lower <= x.observed_at <= through)
         labels = {i: str(a.get("name") or i)[:140] for i, a in accounts.items()}
-        decisions = Replay(accounts, list(self.native), self.min_spare, strategies).run(calls) if not pending else []
-        self.apply_decisions(decisions, extend if self.enforce else None, time.time(), enabled_since)
+        replay = Replay(accounts, list(self.native), self.min_spare, strategies)
+        decisions = replay.run(calls) if not pending else []
+        if writable_accounts is not None:
+            for item in decisions:
+                if item.get("can_extend") and str(item["account_id"]) not in writable_accounts:
+                    item.update(can_extend=False, application="shared_account")
+        self.apply_decisions(decisions, extend if self.enforce else None, time.time(), enabled_since, replay)
         with self.lock:
             self.writing = bool(self.enforce and extend and not pending)
             self.calls = sorted(calls, key=lambda x: (x.observed_at, x.id), reverse=True)
@@ -472,10 +488,11 @@ class Observer:
                 "state": "partial" if detail_error else "loading" if pending else "ready",
                 "pending_details": pending,
                 "detail_error": detail_error or None,
+                "unconfirmed_writes": len(self.failed_writes),
                 "through": stamp(through), "write_capability": capability,
             }
 
-    def apply_decisions(self, decisions, extend, now, enabled_since=None):
+    def apply_decisions(self, decisions, extend, now, enabled_since=None, replay=None):
         for item in decisions:
             if "cooldown_key" not in item:
                 continue
@@ -485,30 +502,42 @@ class Observer:
                 item.update(applied=True, applied_until=receipt["until_unix"], application="confirmed",
                             cooldown_level=2, cooldown_levels=2)
                 continue
+            if key in self.failed_writes:
+                item["application"] = self.failed_writes[key]
+                continue
             if not extend:
                 continue
             minutes = item.get("suggested_minutes")
             if minutes not in SUPPORTED_SECOND_MINUTES or item["event"] != f"recommend_{minutes}":
                 continue
             if not item.get("can_extend"):
-                item["application"] = "native_rule_mismatch"
+                item.setdefault("application", "native_rule_mismatch")
                 continue
+            if replay is not None:
+                now = time.time()
             if (min(key[2], item["timestamp"]) < max(self.started, enabled_since or 0)
                     or item["native_until"] <= now):
                 item["application"] = "outside_active_window"
                 continue
+            if replay is not None:
+                spare, burst = replay.capacity(now, item["model"], key[0])
+                if spare < item["minimum_spare"] + int(burst >= 3):
+                    item["application"] = "capacity_changed"
+                    item["spare_accounts_estimate"] = spare
+                    continue
             request = {"group_id": self.group_id, "model": key[1], "triggered_at_unix": key[2], "minutes": minutes}
             try:
                 result = extend(key[0], request)
             except Exception as exc:
-                item["application"] = type(exc).__name__
+                # A timeout can follow a committed write. Never resubmit this window blindly.
+                item["application"] = self.failed_writes[key] = type(exc).__name__
                 continue
             target = key[2] + minutes * 60
             until = result.get("until_unix") if isinstance(result, dict) else None
             if (not isinstance(result, dict) or result.get("account_id") != key[0]
                     or result.get("model") != key[1] or result.get("triggered_at_unix") != key[2]
                     or type(until) is not int or until != target):
-                item["application"] = "unconfirmed_receipt"
+                item["application"] = self.failed_writes[key] = "unconfirmed_receipt"
                 continue
             self.receipts[key] = result
             self.native.add((*key, until))

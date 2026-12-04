@@ -349,6 +349,13 @@ async function loadModelPreview(force = false) {
     hold_for_capacity:'备用容量不足', during_native_cooldown:'静置期内事件', first_success:'首次成功',
     native_rule_mismatch:'主站首档不符，暂停升档', reset_base:'连续成功两次，恢复首档', other_error:'到期后出现其他错误'
   };
+  const applicationNotes = {
+    shared_account: '跨分组账号，仅预览',
+    native_rule_mismatch: '当前主站窗口不符',
+    previous_window_unconfirmed: '上一轮到期时间未核实，仅预览',
+    outside_active_window: '超出执行窗口',
+    capacity_changed: '写入前备用容量不足，暂缓升档'
+  };
   try {
     const response = await fetch('./api/model-cooldown?' + query, {cache:'no-store'});
     const data = await response.json();
@@ -356,12 +363,13 @@ async function loadModelPreview(force = false) {
     if (!response.ok) throw new Error(data.error || '预览读取失败');
     const phase = data.state === 'ready' ? '数据已就绪' : data.pending_details ? `尚有 ${data.pending_details} 条详情待加载` : '等待数据同步';
     const capability = data.write_capability === false ? '主站未开放模型扩展接口' : data.enforcement ? '写入已启用' : '只读预览';
-    status.textContent = `${data.source_error || data.detail_error || phase} · ${capability} · ${data.decisions_total} 条判断`;
+    const failures = data.unconfirmed_writes ? ` · 最近 ${data.unconfirmed_writes} 次写入未确认，请核对主站` : '';
+    status.textContent = `${data.source_error || data.detail_error || phase} · ${capability} · ${data.decisions_total} 条判断${failures}`;
     $('model-preview-body').innerHTML = data.decisions.length ? data.decisions.map(row => `<tr>
       <td>${time(row.time)}</td><td>${text(row.account_name)}</td><td>${text(row.model)}</td>
       <td>${text(row.applied ? '第二档已确认' : labels[row.event] || row.event)}
         ${row.native_until_basis === 'estimated_from_rule' ? '<br><span class="muted">按主站规则估算</span>' : ''}
-        ${row.application && !row.applied ? '<br><span class="warn">'+text({native_rule_mismatch:'主站窗口不符', outside_active_window:'超出执行窗口'}[row.application] || '写入未确认')+'</span>' : ''}</td>
+        ${row.application && !row.applied ? '<br><span class="warn">'+text(applicationNotes[row.application] || '写入未确认，本轮停止重试，请核对主站')+'</span>' : ''}</td>
       <td>${row.suggested_minutes == null ? '—' : esc(row.suggested_minutes) + ' 分钟'}</td><td>${time(row.applied_until || row.native_until)}</td><td>${text(row.spare_accounts_estimate)}</td>
     </tr>`).join('') : '<tr><td colspan="7" class="empty">在当前条件下未见模型静置判断</td></tr>';
   } catch (error) {

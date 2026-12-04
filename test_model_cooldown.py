@@ -68,7 +68,8 @@ class CooldownTest(unittest.TestCase):
         first = replace(event("first", 0), messages=("server_is_overloaded capacity",))
         second = replace(event("second", 930), messages=("server_is_overloaded capacity",))
         spare = [event("spare-2", 920, "success", 2), event("spare-3", 921, "success", 3)]
-        replay = Replay(self.accounts, [(1, MODEL, ORIGIN + 930, ORIGIN + 1830)], 2, [strategy])
+        replay = Replay(self.accounts, [(1, MODEL, ORIGIN, ORIGIN + 900),
+                                       (1, MODEL, ORIGIN + 930, ORIGIN + 1830)], 2, [strategy])
         first_decision, second_decision = replay.run([first, *spare, second])
         self.assertEqual(first_decision["event"], "native_cooldown")
         self.assertEqual(second_decision["event"], "recommend_45")
@@ -79,6 +80,21 @@ class CooldownTest(unittest.TestCase):
         result = replay.run([first, *spare, replace(second, messages=("server_is_overloaded",))])
         self.assertEqual(len(result), 1)
 
+    def test_model_mode_stock_defaults_and_write_health(self):
+        with tempfile.TemporaryDirectory() as td, patch.multiple(
+                app, AUTO_ROTATION_STATE_FILE=Path(td) / "state.json",
+                MODEL_COOLDOWN_GROUP_ID=19, STOCK_ROTATION=True, PROBE_ENABLED=True):
+            store = app.Store()
+            rotation = store.rotation
+            self.assertFalse(rotation.probe_enabled)
+            rotation.set_settings(rotation.strategies, rotation.probe_enabled,
+                                  rotation.probe_model, rotation.settings_revision)
+            rotation.enabled = True
+            rotation.capability_error = ""
+            store.model_cooldown.value["unconfirmed_writes"] = 1
+            store.update_rotation_readiness()
+            self.assertIn("未确认", store.rotation_readiness["error"])
+
     def test_custom_first_duration_and_native_conflicts(self):
         rule = self.accounts[1]["credentials"]["temp_unschedulable_rules"][0]
         rule["duration_minutes"] = 20
@@ -86,7 +102,7 @@ class CooldownTest(unittest.TestCase):
         calls = [replace(event("first", 0), messages=("server_is_overloaded",)),
                  event("spare-2", 1198, "success", 2), event("spare-3", 1199, "success", 3),
                  replace(event("second", 1200), messages=("server_is_overloaded",))]
-        windows = [(1, MODEL, ORIGIN + 1200, ORIGIN + 2400)]
+        windows = [(1, MODEL, ORIGIN, ORIGIN + 1200), (1, MODEL, ORIGIN + 1200, ORIGIN + 2400)]
         def run():
             return Replay(self.accounts, windows, 2, [strategy]).run(calls)
         self.assertEqual(run()[-1]["event"], "recommend_30")
@@ -165,6 +181,7 @@ class CooldownTest(unittest.TestCase):
             }}}}
             store.rotation.enabled = True
             store.rotation.started_at = store.model_cooldown.started = now - 1100
+            store.model_cooldown.native.add((1, MODEL, started - 915, started - 15))
             store.history_done = True
             store.usage_history_before = datetime.fromtimestamp(now - 6000, timezone.utc)
             store.value["sources"] = {k: {"state": "ok"} for k in ("accounts", "usage", "upstream")}
@@ -275,12 +292,38 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(item["application"], "unconfirmed_receipt")
         self.assertFalse(item["applied"])
         observer.apply_decisions([item], extend, ORIGIN + 13)
+        self.assertEqual(len(calls), 1)
+        item = item | {"triggered_at_unix": ORIGIN + 1, "native_until": ORIGIN + 901}
+        observer.apply_decisions([item], extend, ORIGIN + 13)
         self.assertTrue(item["applied"])
-        self.assertEqual(item["applied_until"], ORIGIN + 1800)
+        self.assertEqual(item["applied_until"], ORIGIN + 1801)
         repeated = item | {"applied": False}
         observer.apply_decisions([repeated], extend, ORIGIN + 14)
         self.assertTrue(repeated["applied"])
-        self.assertEqual(calls, [(1, {"group_id": 19, "model": MODEL, "triggered_at_unix": ORIGIN, "minutes": 30})] * 2)
+        self.assertEqual([r["triggered_at_unix"] for _, r in calls], [ORIGIN, ORIGIN + 1])
+
+    def test_write_requires_previous_window_and_spare_capacity_at_dispatch(self):
+        calls = [event("first", 0), event("s2", 914, "success", 2),
+                 event("s3", 915, "success", 3), event("repeat", 920)]
+        windows = [(1, MODEL, ORIGIN + 920, ORIGIN + 1820)]
+        observer = Observer(19, 2, True)
+        observer.started = ORIGIN - 1
+        post = Mock(side_effect=TimeoutError)
+        def dispatch():
+            replay = Replay(self.accounts, windows, 2)
+            decisions = replay.run(calls)
+            with patch("model_cooldown.time.time", return_value=ORIGIN + 925):
+                observer.apply_decisions(decisions, post, ORIGIN + 925, replay=replay)
+            return decisions[1]["application"]
+        self.assertEqual(dispatch(), "previous_window_unconfirmed")
+        windows.append((1, MODEL, ORIGIN, ORIGIN + 900))
+        calls.append(event("spare-overload", 921, account=2))
+        self.assertEqual(dispatch(), "capacity_changed")
+        post.assert_not_called()
+        calls.pop()
+        self.assertEqual(dispatch(), "TimeoutError")
+        self.assertEqual(dispatch(), "TimeoutError")
+        post.assert_called_once()
 
     def test_rotation_log_merges_confirmed_model_cooldowns_with_legacy_events(self):
         with tempfile.TemporaryDirectory() as data:

@@ -807,7 +807,7 @@ class RotationStore:
         self.seen_error_ids: dict[str, float] = {}
         self.entries: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
-        self.probe_enabled = PROBE_ENABLED
+        self.probe_enabled = PROBE_ENABLED and not (MODEL_COOLDOWN_GROUP_ID > 0 and STOCK_ROTATION)
         self.probe_model = PROBE_MODEL if PROBE_MODEL in PROBE_MODELS else PROBE_MODELS[0]
         self.strategies = default_strategies()
         self.recent_failures = {}
@@ -875,6 +875,8 @@ class RotationStore:
         self.legacy_settings = raw.get("legacy_settings", {}) if saved_model_mode else {}
         if MODEL_COOLDOWN_GROUP_ID > 0:
             self.enabled = saved_model_mode and MODEL_COOLDOWN_ENFORCE and raw.get("enabled") is True
+            if STOCK_ROTATION:
+                self.probe_enabled = False
             self.resume_after_network = False
             if saved_model_mode and any(s.get("group_ids") != [MODEL_COOLDOWN_GROUP_ID] for s in self.strategies):
                 self.enabled = False
@@ -1248,6 +1250,8 @@ class RotationStore:
             self.baseline_complete = True
 
     def recover(self, client: Client, accounts: dict[str, dict[str, Any]], current: float) -> None:
+        if MODEL_COOLDOWN_GROUP_ID > 0 and not self.entries:
+            return
         if STOCK_ROTATION:
             try:
                 self.check_support(client, "restore")
@@ -2015,6 +2019,12 @@ class Store:
         error = ""
         if rotation["enabled"] or rotation["network_paused"]:
             error = rotation["capability_error"]
+            if self.model_cooldown and not error:
+                with self.model_cooldown.lock:
+                    model_status = self.model_cooldown.value
+                    error = model_status.get("source_error") or model_status.get("detail_error") or ""
+                    if model_status.get("unconfirmed_writes"):
+                        error = "模型升档写入未确认，请核对主站状态"
         if rotation["active"] or rotation["pending"]:
             error = error or rotation["restore_error"]
         if review and not error:
@@ -2228,7 +2238,8 @@ class Store:
 
                 observer.refresh(upstream, usage, accounts, through, read_detail,
                                  extend if enabled and capability[1] and complete_for_write else None,
-                                 strategies=strategies, enabled_since=started, capability=capability[1])
+                                 strategies=strategies, enabled_since=started, capability=capability[1],
+                                 writable_accounts=exclusive_accounts)
                 with self.lock:
                     self.revision += 1
             except Exception as exc:
@@ -2236,6 +2247,8 @@ class Store:
                 with self.rotation.lock:
                     if self.rotation.enabled:
                         self.rotation.capability_error = friendly_error(exc)
+            finally:
+                self.update_rotation_readiness()
 
         self.model_cooldown_thread = threading.Thread(target=collect, daemon=True, name="model-cooldown")
         self.model_cooldown_thread.start()
