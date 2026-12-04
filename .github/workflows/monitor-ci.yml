@@ -15,6 +15,32 @@ defaults:
     shell: bash
 
 jobs:
+  model-extension:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out the exact Sub2API base
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Wei-Shaw/sub2api
+          ref: 4f41f253f4422753ce7ba16f7ad7ab5d0bdf05e5
+          path: upstream
+          persist-credentials: false
+      - name: Check the native extension and admin routes
+        working-directory: upstream
+        run: |
+          git apply --whitespace=error ../patches/sub2api-v0.2.27-model-extend.patch
+          cd backend
+          go test -count=1 -tags unit ./internal/service ./internal/server/routes -run '^Test(ModelCooldown|ScopedAdminRegisteredRoutes|AdminFullAccessRegisteredRoutes)'
+      - name: Verify monitor writes against isolated PostgreSQL
+        working-directory: upstream/backend
+        run: |
+          OPS_MONITOR_TEST_ROOT="$GITHUB_WORKSPACE" go test -count=1 -v -tags integration ./internal/repository -run '^TestModelCooldownNativePostgres$' | tee "$RUNNER_TEMP/cooldown.log"
+          grep -q '^--- PASS: TestModelCooldownNativePostgres' "$RUNNER_TEMP/cooldown.log"
+
   release:
     if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/monitor-v')
     runs-on: ubuntu-24.04

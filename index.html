@@ -382,15 +382,17 @@ $('model-preview-filter').addEventListener('submit', event => { event.preventDef
 $('model-cooldown-preview').addEventListener('toggle', event => { if (event.target.open) loadModelPreview(true); });
 
 function modelRotationBanner(rotation) {
-  if (rotation.storage_error) return '<strong>模型轮换：状态存储异常</strong> · '+esc(rotation.storage_error);
+  if (rotation.storage_error) return '<strong>自动升档暂停</strong> · '+esc(rotation.storage_error);
   if (!rotation.model_policy_can_enable) {
-    return '<strong>第二档仅预览</strong> · 部署未开启自动升档 <button disabled>启用模型轮换</button>';
+    return '<strong>第二档仅预览</strong> · 部署未允许写入 <button disabled>开启自动升档</button>';
   }
   if (rotation.enabled) {
-    const problem = rotation.capability_error ? ' · '+esc(rotation.capability_error) : '';
-    return '<strong>模型轮换：已启用</strong>'+problem+' <button onclick="toggleRotation(false)">停用模型轮换</button>';
+    const status = rotation.capability_error ? '写入暂停 · '+esc(rotation.capability_error)
+      : rotation.model_writing ? '同步就绪，满足条件时延长当前模型冷却' : '等待日志和主站状态同步';
+    const warning = rotation.model_unconfirmed ? ' · 有未确认写入，请核对主站' : '';
+    return '<strong>自动升档已开启</strong> · '+status+warning+' <button onclick="toggleRotation(false)">关闭自动升档</button>';
   }
-  return '<strong>模型轮换：已关闭</strong> <button onclick="toggleRotation(true)">启用模型轮换</button>';
+  return '<strong>自动升档已关闭</strong> · 首档仍由主站执行 <button onclick="toggleRotation(true)">开启自动升档</button>';
 }
 
 function render(){const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);const logRowsFiltered=timelineRows(state.request_logs);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;$('log-count').textContent=logRowsFiltered.length;const measuredLogs=logRowsFiltered.filter(item=>item.status==='success'||item.status==='error');const totalRequests=measuredLogs.length;const successfulRequests=measuredLogs.filter(item=>item.status==='success').length;const successRate=totalRequests&&state.sources?.logs?.state!=='unavailable'?successfulRequests/totalRequests*100:null;const successClass=successRate==null?'':successRate>=95?'good':successRate>=90?'warn':'bad';$('success-rate').className='stat-value '+successClass;$('success-rate').textContent=successRate==null?'—':successRate.toFixed(2)+'%';renderProductionAccounts(state.group_stats?.account_ids_by_group, state.rotation?.active);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};renderRotationMode(rotation);$('rotation').innerHTML=rotation.model_policy?modelRotationBanner(rotation):rotation.storage_error?'<strong>自动轮换：状态存储异常，分组写入已暂停</strong> · '+esc(rotation.storage_error):rotation.capability_error?'<strong>新增静置不可用</strong> · '+esc(rotation.capability_error)+' · 恢复能力：'+esc(rotation.restore_error||'已核验')+(rotation.enabled||rotation.network_paused?'<button onclick="toggleRotation(false)">停用新增静置</button>':''):rotation.network_paused?'<strong>自动轮换：网络异常暂停</strong> · 数据源恢复后自动继续<button onclick="toggleRotation(false)">停用自动轮换</button>':rotation.enabled===false?'<strong>自动轮换：已关闭</strong> · 保护上限 80%<button onclick="toggleRotation(true)">启用自动轮换</button>':'<strong>自动轮换：已启用</strong> · 当前静置账号 '+((rotation.active||[]).length)+' 个 · 保护上限 80%<button onclick="toggleRotation(false)">停用自动轮换</button>';if(!settingsDraft)syncProbeInputs(rotation);renderStrategies(rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request');$('logs-body').innerHTML=logRows(logRowsFiltered)}async function saveRotationSettings() {

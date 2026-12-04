@@ -21,13 +21,46 @@
 
 本地预览可将监听地址设为 `127.0.0.1`，保持两个写入开关关闭，在「轮换调度 → 模型静置预览」查看最近 90 分钟的判断。使用独立的 `AUTO_ROTATION_STATE_FILE`。历史原生状态缺失时，用当前规则估算到期时间。进程重启、日志延迟或更改策略后，历史判断可能变化。
 
-实际延长需主站的 `GET /api/v1/admin/accounts/model-cooldown/capabilities` 返回 `model-cooldown-cas-v1` 且 `extend: true`。具备接口后还需要显式设置 `OPS_MODEL_COOLDOWN_ENFORCE=true`，并在前端启用轮换。工具只延长已确认的原生模型停调窗口。写入时由主站比较账号、模型键、分组和触发时间。缺少能力、停调状态不匹配或日志不完整时不执行写入。已写入的静置按各自到期时间结束。
+实际延长需主站的 `GET /api/v1/admin/accounts/model-cooldown/capabilities` 返回协议 `model-cooldown-cas-v1`、`extend: true` 和与监控一致的整数 `group_id`。旧接口缺少分组时也只预览。工具只延长已确认的原生模型停调窗口。
 
 ```sh
 curl 'http://127.0.0.1:8095/api/model-cooldown?account=account36&model=gpt-6.1-sol&limit=30'
 ```
 
 接口继承原服务的 Host 和操作员校验。预测和已经生效的静置在页面分别显示。
+
+## 在 Sub2API v0.2.27 开启自动升档
+
+主站和监控分别构建、分别部署。监控镜像不会给主站安装路由。[主站补丁](../patches/sub2api-v0.2.27-model-extend.patch) 基于 Wei-Shaw/sub2api 的 v0.2.27。无数据库迁移。在干净的 Sub2API 仓库根目录执行，先将 `MONITOR_DIR` 设为本监控仓库的绝对路径。
+
+```sh
+set -eu
+test "$(git rev-parse HEAD)" = 4f41f253f4422753ce7ba16f7ad7ab5d0bdf05e5
+test -z "$(git status --porcelain)"
+patch="$MONITOR_DIR/patches/sub2api-v0.2.27-model-extend.patch"
+git apply --check "$patch"
+git apply "$patch"
+cd backend
+go test -count=1 -tags unit ./internal/service ./internal/server/routes -run '^Test(ModelCooldown|ScopedAdminRegisteredRoutes|AdminFullAccessRegisteredRoutes)'
+CI=true OPS_MONITOR_TEST_ROOT="$MONITOR_DIR" go test -count=1 -v -tags integration ./internal/repository -run '^TestModelCooldownNativePostgres$'
+```
+
+集成测试需要 Docker 和 Python 3，使用虚构的上游日志和隔离数据库。主站如有其他定制，先在定制分支上移植并复测。下文以分组 19 为例。
+
+1. 按主站发布流程构建新镜像。在每个主站容器内设置 `SUB2API_MODEL_COOLDOWN_GROUP_ID=19`，确认全部实例已更新。未指定或值无效时禁写。主站在同一条数据库语句中比对模型原状态、当前规则、分组和到期时间，并写入调度变更通知。
+2. 使用监控实际身份只读核对能力和账号模型状态。404 时检查主站镜像和转发路径，403 时检查授权。补丁沿用主站管理员权限，未给受限管理密钥加权限。受限密钥默认无法访问新路由且可能看不到冷却数据。不要为通过检测而放开公网或直接扩大密钥权限。
+3. 预览核对首档、关键词和备用容量后，在监控容器设置以下变量并重启。
+
+```dotenv
+OPS_MODEL_COOLDOWN_GROUP_ID=19
+OPS_MODEL_COOLDOWN_ENFORCE=true
+OPS_MODEL_RULE_EDIT=false
+AUTO_ROTATION_ENABLED=false
+ROTATION_PROBE_ENABLED=false
+```
+
+4. 在「轮换调度」点击「开启自动升档」，等待“同步就绪”。满足复发条件时，监控向 `POST /api/v1/admin/accounts/{id}/model-cooldown/extend` 提交本次触发时间和目标总分钟数。核对回执及主站目标模型的到期时间，检查同账号其他模型和调度开关保持原状。监控判断复发和备用容量，主站核验当前窗口。能力查询成功本身不能证明写入成功。
+5. 紧急停写可在监控点击「关闭自动升档」，或设置 `OPS_MODEL_COOLDOWN_ENFORCE=false` 并重启。主站撤下分组变量并重启所有实例也会禁止新延长。既有冷却自然到期。
 
 ## 上线和回滚
 

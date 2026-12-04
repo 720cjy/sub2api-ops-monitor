@@ -800,6 +800,9 @@ def check_model_policy_support(client: Client) -> None:
     if (not isinstance(capability, dict) or capability.get("protocol") != "model-cooldown-cas-v1"
             or capability.get("extend") is not True):
         raise APIError("主站未开放原生模型静置扩展，第二档仅供预览")
+    if (type(capability.get("group_id")) is not int or MODEL_COOLDOWN_GROUP_ID <= 0
+            or capability["group_id"] != MODEL_COOLDOWN_GROUP_ID):
+        raise APIError("主站自动升档分组缺失或与监控不一致")
 
 
 class RotationStore:
@@ -1943,7 +1946,10 @@ class Store:
         out["window"] = {"start": start, "end": end, "retained_after": time.time() - DATA_RETENTION_HOURS * 3600}
         out["rotation"] = self.rotation.snapshot()
         if self.model_cooldown:
-            out["rotation"]["model_accounts"] = self.model_cooldown.rule_summary
+            with self.model_cooldown.lock:
+                out["rotation"]["model_accounts"] = self.model_cooldown.rule_summary
+                out["rotation"]["model_writing"] = self.model_cooldown.writing
+                out["rotation"]["model_unconfirmed"] = self.model_cooldown.value.get("unconfirmed_writes", 0)
             model_events = self.model_cooldown.rotation_events(EVENTS_LIMIT)
             if model_events:
                 out["rotation"]["events"] = sorted(
@@ -2223,18 +2229,18 @@ class Store:
                     started = self.rotation.started_at
                     strategies = self.rotation.strategies
                     revision = self.rotation.settings_revision
-                capability = getattr(self, "model_extension_capability", (0, None))
+                capability = getattr(self, "model_extension_capability", (0, False, ""))
                 if time.monotonic() >= capability[0]:
                     try:
                         check_model_policy_support(client)
-                        writable = True
-                    except APIError:
-                        writable = False
-                    capability = time.monotonic() + ROTATION_CAPABILITY_CACHE_SECONDS, writable
+                        writable, reason = True, ""
+                    except APIError as exc:
+                        writable, reason = False, friendly_error(exc)
+                    capability = time.monotonic() + ROTATION_CAPABILITY_CACHE_SECONDS, writable, reason
                     self.model_extension_capability = capability
                 if enabled:
                     with self.rotation.lock:
-                        self.rotation.capability_error = "" if capability[1] else "主站未开放原生模型静置扩展"
+                        self.rotation.capability_error = capability[2]
 
                 def extend(account_id: int, request: dict) -> Any:
                     if str(account_id) not in exclusive_accounts:

@@ -198,6 +198,14 @@ class CooldownTest(unittest.TestCase):
             with self.assertRaises(app.APIError):
                 app.check_model_policy_support(client)
 
+    def test_capability_requires_exact_positive_group(self):
+        client = Mock()
+        with patch.object(app, "MODEL_COOLDOWN_GROUP_ID", 19):
+            for group in (None, 0, 39, True, "19", 19.0):
+                client.get.return_value = {"protocol": "model-cooldown-cas-v1", "extend": True, "group_id": group}
+                with self.assertRaises(app.APIError):
+                    app.check_model_policy_support(client)
+
     def test_poll_extends_only_confirmed_repeat_once(self):
         with tempfile.TemporaryDirectory() as td, patch.multiple(
                 app, AUTO_ROTATION_STATE_FILE=Path(td) / "state.json",
@@ -228,7 +236,7 @@ class CooldownTest(unittest.TestCase):
             client = Mock()
             def get(path):
                 if path.endswith("/capabilities"):
-                    return {"protocol": "model-cooldown-cas-v1", "extend": True}
+                    return {"protocol": "model-cooldown-cas-v1", "extend": True, "group_id": 19}
                 if path.endswith("/accounts/1"):
                     return accounts["1"]
                 return {"upstream_errors": [
