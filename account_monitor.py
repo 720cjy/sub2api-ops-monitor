@@ -29,6 +29,7 @@ CACHE_STATS_TIMEOUT = 40
 OVERLOAD_STATS_TIMEOUT = 15 * 60
 RESPONSE_LIMIT = 8 * 1024 * 1024
 DAILY_LOG_LIMIT = 16_384
+DAILY_ATTEMPT_CACHE_LIMIT = 32_768
 OVERLOAD_MARKERS = ('server_is_overloaded', 'our servers are currently overloaded')
 _condition = threading.Condition()
 _refreshing = False
@@ -146,6 +147,14 @@ def normalize(account, availability=None, proxy_record=None):
     raw_groups = account.get('groups') if isinstance(account.get('groups'), list) else []
     groups = [name for g in raw_groups if isinstance(g, dict)
               if (name := _label(g.get('name')) or _label(g.get('id')))]
+    if not groups and isinstance(account.get('group_ids'), list):
+        # Stock Sub2API scoped Admin Keys return only IDs filtered by account.read.
+        group_ids = dict.fromkeys(g for g in account['group_ids'] if type(g) is int and g > 0)
+        groups = [f'#{g}' for g in group_ids]
+    groups_scope = ('full' if isinstance(account.get('groups'), list) else
+                    'visible' if isinstance(account.get('group_ids'), list) else 'unknown')
+    proxy_state = ('visible' if _label(proxy.get('name')) else
+                   'not_configured' if 'proxy_id' in account and account['proxy_id'] is None else 'unknown')
     used = extra.get('codex_7d_used_percent', extra.get('used_7d_percent'))
     try:
         used = round(float(used), 1) if used is not None else None
@@ -174,7 +183,9 @@ def normalize(account, availability=None, proxy_record=None):
         'email': _label(extra.get('email')) or _label(credentials.get('email')),
         **_account_state(account, availability),
         'groups': groups,
+        'groups_scope': groups_scope,
         'proxy_name': _label(proxy.get('name')),
+        'proxy_state': proxy_state,
         'proxy_expires_at': _timestamp(proxy.get('expires_at')),
         'used_7d_percent': used,
         'quota_7d_sampled_at': quota_sampled_at,
@@ -353,9 +364,46 @@ def _failed_attempts(detail, start, end):
     return attempts
 
 
-_attempt_detail_cache = OrderedDict()
-_attempt_detail_cache_lock = threading.Lock()
-_attempt_detail_limit = 1024
+class _AttemptDetailCache:
+    """Bound parsed metadata by both row count and attempt count; retain no raw details."""
+
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.attempts = 0
+        self.lock = threading.Lock()
+
+    def _discard(self, key):
+        _, entries = self.entries.pop(key)
+        self.attempts -= len(entries)
+
+    def partition(self, site, ids, start):
+        hits, missing = [], []
+        with self.lock:
+            for key in list(self.entries):
+                if key[0] == site and key[1] not in ids:
+                    self._discard(key)
+            for log_id in sorted(ids, reverse=True):
+                key = (site, log_id)
+                cached = self.entries.get(key)
+                if cached is not None and cached[0] <= start:
+                    self.entries.move_to_end(key)
+                    hits.append(cached[1])
+                else:
+                    missing.append(log_id)
+        return hits, missing
+
+    def remember(self, site, log_id, start, attempts):
+        key = (site, log_id)
+        with self.lock:
+            if key in self.entries:
+                self._discard(key)
+            self.entries[key] = (start, attempts)
+            self.attempts += len(attempts)
+            while len(self.entries) > DAILY_LOG_LIMIT or self.attempts > DAILY_ATTEMPT_CACHE_LIMIT:
+                self._discard(next(iter(self.entries)))
+
+
+_attempt_detail_cache = _AttemptDetailCache()
 
 
 def _overload_failures(opener, base, key, end, *, read=None):
@@ -368,23 +416,13 @@ def _overload_failures(opener, base, key, end, *, read=None):
     site = hashlib.sha256((base + '\0' + key).encode()).digest()
 
     def read_attempts(log_id):
-        cache_key = (site, log_id)
-        with _attempt_detail_cache_lock:
-            cached = _attempt_detail_cache.get(cache_key)
-            if cached is not None and cached[0] <= start_ts:
-                _attempt_detail_cache.move_to_end(cache_key)
-                return cached[1]
         detail = read(f'{path}/{log_id}')
         entries = []
         for (account, stamp, status, request), overloaded in _failed_attempts(detail, start_ts, math.inf):
             if isinstance(request, str):
                 request = hashlib.blake2s(request.encode(), digest_size=16).digest()
             entries.append(((account, stamp, status, request), overloaded))
-        with _attempt_detail_cache_lock:
-            _attempt_detail_cache[cache_key] = (start_ts, entries)
-            _attempt_detail_cache.move_to_end(cache_key)
-            if len(_attempt_detail_cache) > _attempt_detail_limit:
-                _attempt_detail_cache.popitem(last=False)
+        _attempt_detail_cache.remember(site, log_id, start_ts, entries)
         return entries
 
     ids = set()
@@ -402,15 +440,22 @@ def _overload_failures(opener, base, key, end, *, read=None):
             break
         page += 1
 
+    hits, missing = _attempt_detail_cache.partition(site, ids, start_ts)
     attempts = {}
+
+    def collect(batch):
+        for identity, overloaded in batch:
+            if start_ts <= identity[1] < end_ts:
+                attempts[identity] = overloaded or attempts.get(identity, False)
+        if len(attempts) > 100_000:
+            raise ValueError('上游尝试记录超过上限')
+
+    for batch in hits:
+        collect(batch)
     pool = ThreadPoolExecutor(max_workers=8)
     try:
-        for batch in pool.map(read_attempts, ids):
-            for identity, overloaded in batch:
-                if start_ts <= identity[1] < end_ts:
-                    attempts[identity] = overloaded or attempts.get(identity, False)
-            if len(attempts) > 100_000:
-                raise ValueError('上游尝试记录超过上限')
+        for batch in pool.map(read_attempts, missing):
+            collect(batch)
     finally:
         pool.shutdown(cancel_futures=True)
 
@@ -537,27 +582,39 @@ def _collect():
         return {str(p['id']): {'name': _label(p.get('name')), 'expires_at': _timestamp(p.get('expires_at'))}
                 for p in _directory(fetch, '/api/v1/admin/proxies', 'proxies')}
 
+    def group_directory():
+        return {f"#{g['id']}": _label(g.get('name'))
+                for g in _directory(fetch, '/api/v1/admin/groups', 'groups')}
+
     # Get the required directory before optional lookups spend the shared time budget.
     # Only retain the normalized row, status and proxy reference from each raw account.
-    directory = [(normalize(a), _label(a.get('status')), _label(a.get('proxy_id')))
+    directory = [(normalize(a), _label(a.get('status')), _label(a.get('proxy_id')),
+                  bool(not a.get('groups') and a.get('group_ids')))
                  for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
     warnings = []
     sampled = datetime.now(timezone.utc)
+    overload_enabled = os.getenv('OPS_ACCOUNT_OVERLOAD_ENABLED', 'false').strip().lower() == 'true'
     if not directory:
         return {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': [], 'total': 0,
-                'overload_503_pending': False}
+                'overload_503_enabled': overload_enabled, 'overload_503_pending': False}
     states = _sample_result(availability, '账号可用性', '可用性', warnings) or {}
-    proxies = _sample_result(proxy_directory, '代理信息', '代理', warnings) or {}
+    names = (_sample_result(group_directory, '分组名称', '分组目录', warnings) or {}
+             if any(needs_names for _, _, _, needs_names in directory) else {})
+    proxies = (_sample_result(proxy_directory, '代理信息', '代理', warnings) or {}
+               if any(proxy_id for _, _, proxy_id, _ in directory) else {})
     rows = []
-    for row, status, proxy_id in directory:
+    for row, status, proxy_id, needs_names in directory:
         state = states.get(str(row['id']))
         row.update(_account_state({'status': status, 'schedulable': row['schedulable']},
                                   state if isinstance(state, dict) else {}))
-        proxy = proxies.get(proxy_id, {})
-        row.update(proxy_name=proxy.get('name', ''), proxy_expires_at=proxy.get('expires_at'))
+        if needs_names:
+            row['groups'] = [names.get(g) or g for g in row['groups']]
+        proxy = proxies.get(proxy_id)
+        if proxy and proxy['name']:
+            row.update(proxy_name=proxy['name'], proxy_expires_at=proxy['expires_at'], proxy_state='visible')
         rows.append(row)
     result = {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': rows, 'total': len(rows),
-              'overload_503_pending': bool(rows)}
+              'overload_503_enabled': overload_enabled, 'overload_503_pending': overload_enabled}
     samples = _sample_result(lambda: _cache_stats(opener, base, key, sampled), '缓存命中率', '用量日志', warnings)
     if warnings:
         result['warning'] = '；'.join(warnings)
@@ -569,7 +626,8 @@ def _collect():
         row['cache_hit_rate_1h'] = (round(100 * sample['cache_read_tokens'] / sample['input_tokens'], 1)
                                    if sample and sample['input_tokens'] else None)
         row['overload_503_sample_24h'] = row['overload_503_rate_24h'] = None
-    _start_daily_overload(opener, base, key, sampled, rows)
+    if overload_enabled:
+        _start_daily_overload(opener, base, key, sampled, rows)
     return result
 
 
