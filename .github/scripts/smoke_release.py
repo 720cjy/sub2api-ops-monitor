@@ -92,7 +92,7 @@ def check_http():
                 raise AssertionError("Expected missing operator identity to be rejected")
             headers = {"Host": host, "X-Ops-Proxy-Secret": app.AUDIT_PROXY_SECRET, "X-Ops-Operator": "local-test"}
             rotation = None
-            for path in ("/", "/api/status", "/api/quality"):
+            for path in ("/", "/accounts", "/accounts.js", "/monitor-shell.css", "/monitor-shell.js", "/api/status", "/api/quality"):
                 with urllib.request.urlopen(urllib.request.Request(endpoint + path, headers=headers), timeout=3) as resp:
                     assert resp.status == 200
                     if path == "/api/status":

@@ -1,5 +1,18 @@
 # Sub2API 运维监控
 
+侧栏可以切换「运维监控」与「账号 Monitor」，底部可切换日间和夜间主题。账号页位于 `/accounts`，支持按名称、邮箱、IP、分组和状态筛选，向右滚动表格可查看近 1 小时缓存命中率和近 24 小时 503 过载率。
+
+账号列表使用服务端进程内的一小时快照，多人反复打开可复用同一份数据。手动点击「刷新账号」可重新采集，一分钟内的刷新会合并。24 小时统计在后台限速计算。缓存命中率按缓存读取 token 占全部输入 token 的比例计算。503 过载率按有明确过载标记的上游 503 次数除以该账号已记录的上游尝试总数计算，包含重试。百分比可悬停查看样本量。
+
+上线观察时，原运维视图的 `/health` 反映其采集状态。账号采集可通过认证后的 `/api/accounts` 检查 `updated_at`、`stale`、`warning` 和 `overload_503_sampled_at`。账号目录读取失败时，页面标注上次成功时间；超过 24 小时仍未更新时清空旧账号数据。
+
+### 账号调度与上线
+
+1. 首次部署保留 `OPS_ACCOUNT_MONITOR_ENABLED=true` 和 `OPS_ACCOUNT_SCHEDULING_ENABLED=false`。使用现有认证反代访问两个入口，核对账号总数、状态和已完成采集的样本，在一个小时边界前后观察更新时间、管理 API 的响应时间及 429。账号邮箱和代理名称仅供获准查看账号信息的操作员使用。
+2. 需要写入时，确认所有可通过该反代的操作员均有调度权限，或由代理限制 `POST /api/accounts/*/schedulable` 的访问角色。设置 `OPS_ACCOUNT_SCHEDULING_ENABLED=true` 并重新创建容器。在专用测试账号上暂停、开启各一次，与 Sub2API 管理页核对。开关控制账号的全局调度资格，各分组都会受影响；账号健康、额度和既有分组静置仍独立生效。
+3. 写操作检查当前值，只发送该账号的 `POST /api/v1/admin/accounts/{id}/schedulable`，随后回读。页面数据过期会提示重新核对。容器标准输出的 `account_schedulable` 事件包含操作员、账号 ID、目标值和结果。若出现 `unconfirmed`，先核对主站实际值。上游原生接口未提供原子比较更新，操作同一账号时应与直接使用主站的管理员协调。
+4. 要停止通过本服务更改调度，将 `OPS_ACCOUNT_SCHEDULING_ENABLED` 设为 `false` 后重新创建容器。需要撤下账号页时，将 `OPS_ACCOUNT_MONITOR_ENABLED` 也设为 `false`。已提交的调度状态保存在上游，需要恢复时按操作记录逐账号核对。回退镜像可继续使用原有运维监控数据卷。
+
 轮询 Sub2API Admin API，展示上游错误、请求错误和请求日志，并可按错误次数自动隔离和恢复账号分组。页面中的静置时长统一按小时显示和编辑。
 
 自动轮换按账号和分组独立计数，上游错误和请求错误都会参与判断。同一条错误必须同时命中同一策略的状态码和错误文本关键词才会执行静置。默认策略要求状态码为 500、502 或 503，且文本包含 overloaded、Service temporarily unavailable、upstream response failed、Upstream service temporarily unavailable、Upstream response stream was interrupted、bad response status 等关键词之一。首次错误静置约 0.17 小时，24 小时内第二次静置 3 小时，第三次静置 6 小时，第四次及以后静置 24 小时。静置到期恢复后，达到最后一个配置档位的记录会清零。启用时间会持久化。首次完整同步处理启用后的错误，新摘除最多回看 10 分钟。

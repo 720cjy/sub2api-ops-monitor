@@ -22,10 +22,12 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import account_monitor
 import quality
 
 ROOT = Path(__file__).resolve().parent
@@ -38,6 +40,9 @@ BIND_HOST = os.getenv("OPS_MONITOR_BIND_HOST", "127.0.0.1")
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_HOSTS.update(host.strip() for host in os.getenv("OPS_MONITOR_ALLOWED_HOSTS", "").split(",") if host.strip())
 WRITE_TOKEN = secrets.token_urlsafe(32)
+ACCOUNT_MONITOR_ENABLED = os.getenv("OPS_ACCOUNT_MONITOR_ENABLED", "true").lower() == "true"
+ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "false").lower() == "true"
+_schedule_locks = tuple(threading.Lock() for _ in range(32))
 AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
@@ -2194,7 +2199,7 @@ def recovery_loop() -> None:
 def read_html() -> str:
     # Read per request so UI edits show up on a browser refresh without restarting.
     html = (ROOT / "index.html").read_text(encoding="utf-8")
-    return html.replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN).replace(
+    return html.replace("__ACCOUNT_NAV_HIDDEN__", "" if ACCOUNT_MONITOR_ENABLED else "hidden").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN).replace(
         "</body>", '<script src="/quality.js"></script></body>')
 
 
@@ -2205,6 +2210,71 @@ def query_number(query: dict[str, list[str]], key: str) -> float | None:
     except ValueError:
         return None
     return value / 1000 if math.isfinite(value) else None
+
+
+def read_schedule(client: Client, path: str, account_id: int) -> dict[str, Any]:
+    response = client.get(path)
+    if isinstance(response, dict) and response.get("code") not in (None, 0, 200):
+        raise APIError("读取账号调度失败")
+    row = unwrap(response)
+    if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] != account_id
+            or type(row.get("schedulable")) is not bool):
+        raise APIError("上游未返回该账号的调度状态")
+    return row
+
+
+def set_account_schedule(account_id: int, expected: bool, desired: bool, actor: str) -> tuple[int, dict[str, Any]]:
+    path = f"/api/v1/admin/accounts/{account_id}"
+
+    def audit(outcome: str) -> None:
+        print(json.dumps({"at": now(), "action": "account_schedulable", "operator": redact_text(actor),
+                          "account_id": account_id, "expected": expected, "desired": desired,
+                          "outcome": outcome}, ensure_ascii=False), flush=True)
+
+    with _schedule_locks[account_id % len(_schedule_locks)]:
+        if not API_KEY:
+            return 503, {"error": "未配置 Sub2API 管理密钥"}
+        try:
+            client = Client(BASE_URL, API_KEY)
+            row = read_schedule(client, path, account_id)
+        except (APIError, HTTPException, OSError):
+            audit("precheck_failed")
+            return 502, {"error": "无法读取上游账号，调度操作尚未执行"}
+        if row["schedulable"] != expected:
+            state = account_monitor.update_account(row)
+            audit("conflict")
+            return 409, {**state, "error": "调度状态已变化，请核对后再操作"}
+        if desired == expected:
+            return 200, account_monitor.update_account(row)
+
+        audit("requested")
+        try:
+            client.post(path + "/schedulable", {"schedulable": desired})
+        except (APIError, HTTPException, OSError):
+            # A transport failure can occur after the upstream commits. Resolve by reading, never by replaying.
+            pass
+        try:
+            row = read_schedule(client, path, account_id)
+        except (APIError, HTTPException, OSError):
+            state = account_monitor.mark_schedule_unknown(account_id)
+            audit("unconfirmed")
+            return 502, {**state, "error": "无法确认调度结果，请刷新账号并核对后再操作"}
+        if row["schedulable"] != desired:
+            state = account_monitor.update_account(row)
+            audit("not_applied")
+            return 502, {**state, "error": "上游回读显示调度变更未生效"}
+        availability = None
+        if desired:
+            try:
+                data = unwrap(client.get("/api/v1/admin/ops/account-availability"))
+                states = data.get("account") if isinstance(data, dict) else None
+                if isinstance(states, dict):
+                    availability = states.get(str(account_id))
+            except (APIError, HTTPException, OSError):
+                pass  # The scheduling flag was verified independently of health.
+        state = account_monitor.update_account(row, availability)
+        audit("confirmed")
+        return 200, state
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2261,6 +2331,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(304, b"", "application/json; charset=utf-8", {"ETag": tag})
         self.send_json(200, payload, {"ETag": tag})
 
+    def send_accounts(self, *, force: bool = False) -> None:
+        try:
+            snapshot = account_monitor.snapshot(force=force)
+        except account_monitor.SnapshotUnavailable as exc:
+            return self.send_json(503, {"error": str(exc)})
+        self.send_json(200, {**snapshot, "scheduling_enabled": ACCOUNT_SCHEDULING_ENABLED})
+
     def do_GET(self) -> None:
         if not self.allowed_host():
             return self.send_json(403, {"error": "仅允许已配置的本机地址"})
@@ -2276,6 +2353,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
         if parsed.path == "/quality.js":
             return self.send_bytes(200, (ROOT / "quality.js").read_bytes(), "application/javascript; charset=utf-8")
+        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
+            content_type = "text/css" if parsed.path.endswith(".css") else "application/javascript"
+            return self.send_bytes(200, (ROOT / parsed.path[1:]).read_bytes(), content_type + "; charset=utf-8")
+        if ACCOUNT_MONITOR_ENABLED and parsed.path in {"/accounts", "/accounts/"}:
+            page = (ROOT / "accounts.html").read_text(encoding="utf-8").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN)
+            policy = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                      "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            return self.send_bytes(200, page.encode(), "text/html; charset=utf-8", {"Content-Security-Policy": policy})
+        if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts":
+            return self.send_accounts()
         if parsed.path == "/health":
             health = store.health()
             return self.send_json(200 if health["ok"] else 503, health)
@@ -2321,6 +2408,21 @@ class Handler(BaseHTTPRequestHandler):
             actor = self.operator()
         except ValueError as exc:
             return self.send_json(403, {"error": str(exc)})
+        if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts/refresh":
+            self.read_write_payload()
+            return self.send_accounts(force=True)
+        schedule = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/schedulable", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and schedule:
+            if not ACCOUNT_SCHEDULING_ENABLED:
+                return self.send_json(403, {"error": "账号调度处于只读模式"})
+            account_id = int(schedule[1])
+            if account_id > 2**63 - 1:
+                return self.send_json(400, {"error": "无效账号 ID"})
+            payload = self.read_write_payload()
+            if set(payload) != {"schedulable", "expected"} or any(type(v) is not bool for v in payload.values()):
+                return self.send_json(400, {"error": "请提供调度开关的新值和修改前的布尔值"})
+            status, result = set_account_schedule(account_id, payload["expected"], payload["schedulable"], actor)
+            return self.send_json(status, result)
         if parsed.path == "/api/refresh":
             store.poll()
             return self.send_status(query)

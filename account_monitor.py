@@ -1,0 +1,681 @@
+"""Read-only account snapshots for the authenticated operations dashboard."""
+
+from __future__ import annotations
+
+from collections import OrderedDict, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import gzip
+import hashlib
+from http.client import HTTPException
+import ipaddress
+import json
+import logging
+import math
+import os
+import ssl
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, build_opener, ProxyHandler, HTTPSHandler, HTTPRedirectHandler
+
+SNAPSHOT_TTL_SECONDS = 60 * 60
+STALE_TTL_SECONDS = 24 * 60 * 60
+REFRESH_COOLDOWN = 60
+DIRECTORY_TIMEOUT = 35
+CACHE_STATS_TIMEOUT = 40
+OVERLOAD_STATS_TIMEOUT = 15 * 60
+RESPONSE_LIMIT = 8 * 1024 * 1024
+DAILY_LOG_LIMIT = 16_384
+OVERLOAD_MARKERS = ('server_is_overloaded', 'our servers are currently overloaded')
+_condition = threading.Condition()
+_refreshing = False
+_retry_after = 0.0
+_last_error = ''
+_snapshot = None
+_daily_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='monitor-overload')
+_daily_future = None
+_daily_scope = None
+_daily_started = 0.0
+
+
+class SnapshotUnavailable(RuntimeError):
+    """An operator-facing error which contains no upstream response body."""
+
+
+def _config():
+    base = os.getenv('SUB2API_BASE_URL', '').strip().rstrip('/')
+    key = os.getenv('SUB2API_ADMIN_API_KEY', '').strip()
+    if not key:
+        raise SnapshotUnavailable('未配置 Sub2API 管理密钥')
+    try:
+        parsed = urlsplit(base)
+        host = parsed.hostname
+        parsed.port
+    except ValueError:
+        raise SnapshotUnavailable('Sub2API 地址格式无效') from None
+    if (parsed.scheme not in ('http', 'https') or not host or parsed.username is not None
+            or parsed.query or parsed.fragment):
+        raise SnapshotUnavailable('Sub2API 地址格式无效')
+    if parsed.scheme == 'http':
+        try:
+            local = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            local = host.lower().rstrip('.') == 'localhost'
+        if not local:
+            raise SnapshotUnavailable('远程 Sub2API 管理接口需要 HTTPS')
+    return base, key
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _opener():
+    context = ssl.create_default_context()
+    try:
+        import certifi
+        context.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    return build_opener(ProxyHandler({}), HTTPSHandler(context=context), _NoRedirect())
+
+
+def _get(opener, base, key, path, params=None, *, timeout=25):
+    url = base + path + ('?' + urlencode(params) if params else '')
+    request = Request(url, headers={'Accept': 'application/json', 'Accept-Encoding': 'gzip', 'x-api-key': key})
+    with opener.open(request, timeout=timeout) as response:
+        if response.headers.get('Content-Encoding', '').lower() == 'gzip':
+            with gzip.GzipFile(fileobj=response) as decoded:
+                raw = decoded.read(RESPONSE_LIMIT + 1)
+        else:
+            raw = response.read(RESPONSE_LIMIT + 1)
+    if len(raw) > RESPONSE_LIMIT:
+        raise ValueError('Sub2API 响应超过大小限制')
+    value = json.loads(raw)
+    if isinstance(value, dict) and value.get('code') not in (None, 0, 200):
+        raise RuntimeError('Sub2API 管理接口返回错误')
+    return value.get('data', value) if isinstance(value, dict) else value
+
+
+def _timestamp(value):
+    if value in (None, '', 0):
+        return None
+    try:
+        if isinstance(value, (int, float)) or str(value).isdigit():
+            number = float(value)
+            if number > 10**12:
+                number /= 1000
+            return datetime.fromtimestamp(number, timezone.utc).isoformat()
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError, TypeError, OSError):
+        return None
+
+
+def _account_state(account, availability):
+    status = str(account.get('status') or 'unknown').lower()
+    if status != 'active':
+        state = '账号关闭' if status in {'disabled', 'inactive', 'paused', 'closed'} else '异常'
+        category = 'error'
+    elif account.get('schedulable') is False:
+        state, category = '调度停止', 'stopped'
+    elif availability.get('is_rate_limited'):
+        state, category = '429 / 限流', 'limited'
+    elif availability.get('is_overloaded'):
+        state, category = '上游拥载', 'error'
+    elif availability.get('has_error'):
+        state, category = '异常', 'error'
+    elif availability.get('is_available') is False:
+        state, category = '不可用', 'error'
+    elif availability.get('is_available') is True:
+        state, category = '正常', 'normal'
+    else:
+        state, category = '状态待确认', 'error'
+    return {'status': state, 'status_category': category, 'healthy': category == 'normal',
+            'schedulable': account.get('schedulable') if type(account.get('schedulable')) is bool else None}
+
+
+def normalize(account, availability=None, proxy_record=None):
+    availability = availability if isinstance(availability, dict) else {}
+    credentials = account.get('credentials') if isinstance(account.get('credentials'), dict) else {}
+    extra = account.get('extra') if isinstance(account.get('extra'), dict) else {}
+    proxy = proxy_record if isinstance(proxy_record, dict) else {}
+    raw_groups = account.get('groups') if isinstance(account.get('groups'), list) else []
+    groups = [name for g in raw_groups if isinstance(g, dict)
+              if (name := _label(g.get('name')) or _label(g.get('id')))]
+    used = extra.get('codex_7d_used_percent', extra.get('used_7d_percent'))
+    try:
+        used = round(float(used), 1) if used is not None else None
+        if used is not None and not math.isfinite(used):
+            used = None
+    except (ValueError, TypeError):
+        used = None
+    quota_sampled_at = _timestamp(extra.get('codex_usage_updated_at'))
+    quota_resets_at = _timestamp(extra.get('codex_7d_reset_at'))
+    if quota_resets_at is None and quota_sampled_at:
+        try:
+            seconds = int(extra.get('codex_7d_reset_after_seconds', 0))
+            if seconds > 0:
+                quota_resets_at = (datetime.fromisoformat(quota_sampled_at) + timedelta(seconds=seconds)).isoformat()
+        except (ValueError, TypeError, OverflowError):
+            pass
+    expiry = (
+        _timestamp(credentials.get('subscription_expires_at'))
+        or _timestamp(account.get('subscription_expires_at'))
+        or _timestamp(extra.get('subscription_expires_at'))
+        or _timestamp(account.get('expires_at'))
+    )
+    return {
+        'id': account.get('id'),
+        'name': _label(account.get('name')) or '未命名账号',
+        'email': _label(extra.get('email')) or _label(credentials.get('email')),
+        **_account_state(account, availability),
+        'groups': groups,
+        'proxy_name': _label(proxy.get('name')),
+        'proxy_expires_at': _timestamp(proxy.get('expires_at')),
+        'used_7d_percent': used,
+        'quota_7d_sampled_at': quota_sampled_at,
+        'quota_7d_resets_at': quota_resets_at,
+        'expires_at': expiry,
+    }
+
+
+def _label(value):
+    return str(value)[:512] if type(value) in (int, str) else ''
+
+
+class _DailyOverloadReader:
+    """Pace the success and failure collectors against the same upstream quota."""
+
+    def __init__(self, opener, base, key):
+        self.opener, self.base, self.key = opener, base, key
+        self.deadline = time.monotonic() + OVERLOAD_STATS_TIMEOUT
+        self.next_request = 0.0
+        self.lock = threading.Lock()
+
+    def _wait_for_slot(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                if max(now, self.next_request) >= self.deadline:
+                    raise TimeoutError('上游尝试统计采样超时')
+                delay = self.next_request - now
+                if delay <= 0:
+                    self.next_request = now + 0.6
+                    return min(25, self.deadline - now)
+            time.sleep(delay)
+
+    @staticmethod
+    def _retry_after(headers):
+        value = (headers.get('Retry-After', '') if headers else '').strip()
+        if value.isdecimal():
+            return float(value)
+        if value:
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                return max(0, date.timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError):
+                pass
+        return 60
+
+    def get(self, path, params=None):
+        retries = 0
+        while True:
+            timeout = self._wait_for_slot()
+            try:
+                return _get(self.opener, self.base, self.key, path, params, timeout=timeout)
+            except (OSError, HTTPException, EOFError) as exc:
+                if isinstance(exc, HTTPError):
+                    exc.close()
+                    if exc.code == 429:
+                        resume = time.monotonic() + self._retry_after(exc.headers) + 1
+                        with self.lock:
+                            self.next_request = max(self.next_request, resume)
+                        continue
+                    if exc.code not in (408, 500, 502, 503, 504):
+                        raise
+                if retries == 2:
+                    raise
+                time.sleep(min(2 ** retries, max(0, self.deadline - time.monotonic())))
+                retries += 1
+
+
+def _overload_successes(opener, base, key, end, account_ids, *, read=None):
+    """Count usage log rows in the same rolling window as failed upstream attempts."""
+    if read is None:
+        read = _DailyOverloadReader(opener, base, key).get
+    params = {'start_time': (end - timedelta(hours=24)).isoformat(), 'end_time': end.isoformat(),
+              'kind': 'success', 'page_size': 1, 'page': 1}
+
+    def count(account_id):
+        data = read('/api/v1/admin/ops/requests', {**params, 'account_id': account_id})
+        total = data.get('total')
+        if type(total) is not int or total < 0:
+            raise ValueError('账号成功尝试总数无效')
+        return str(account_id), total
+
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        return dict(pool.map(count, dict.fromkeys(account_ids)))
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+def _cache_stats(opener, base, key, end):
+    start = end - timedelta(hours=1)
+    params = {
+        'start_date': start.date().isoformat(), 'end_date': end.date().isoformat(),
+        'timezone': 'UTC', 'sort_by': 'created_at', 'sort_order': 'desc', 'page_size': 1000, 'exact_total': 'false',
+    }
+    deadline = time.monotonic() + CACHE_STATS_TIMEOUT
+    totals = defaultdict(lambda: {'requests': 0, 'input_tokens': 0, 'cache_read_tokens': 0})
+    seen = set()
+    for page in range(1, 101):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('缓存命中率采样超时')
+        data = _get(opener, base, key, '/api/v1/admin/usage', {**params, 'page': page}, timeout=remaining)
+        items = data['items']
+        if not isinstance(items, list):
+            raise ValueError('用量日志格式无效')
+        if not items and page < data['pages']:
+            raise ValueError('用量日志分页不完整')
+        reached_start = False
+        for item in items:
+            created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
+            if created < start:
+                reached_start = True
+                continue
+            if created >= end or item['id'] in seen:
+                continue
+            seen.add(item['id'])
+            tokens = (item['input_tokens'], item['cache_creation_tokens'], item['cache_read_tokens'])
+            if any(type(value) is not int or value < 0 for value in tokens):
+                raise ValueError('用量日志 token 数量无效')
+            cached = tokens[2]
+            prompt = sum(tokens)
+            sample = totals[str(item['account_id'])]
+            sample['requests'] += 1
+            sample['input_tokens'] += prompt
+            sample['cache_read_tokens'] += cached
+        if reached_start or not items or page >= data['pages']:
+            return totals
+    raise RuntimeError('用量日志分页超过上限')
+
+
+def _failed_attempts(detail, start, end):
+    """Extract only attributable attempts; gateway status is not the upstream status."""
+    events = detail.get('upstream_errors')
+    if isinstance(events, str) and events:
+        events = json.loads(events)
+    if events is not None and events != '' and not isinstance(events, list):
+        raise ValueError('上游尝试日志格式无效')
+    if events and len(events) > 128:
+        raise ValueError('单条日志归属尝试过多')
+    if not events:
+        if not detail.get('upstream_status_code'):
+            return []
+        events = [{'account_id': detail.get('account_id'),
+                   'upstream_status_code': detail['upstream_status_code'],
+                   'message': detail.get('upstream_error_message'), 'detail': detail.get('upstream_error_detail')}]
+    observed = datetime.fromisoformat(detail['created_at'].replace('Z', '+00:00')).timestamp()
+    request = detail.get('request_id') or detail.get('client_request_id')
+    attempts = []
+    for position, event in enumerate(events):
+        if not isinstance(event, dict):
+            raise ValueError('上游尝试日志格式无效')
+        event_ms = int(event.get('at_unix_ms') or 0)
+        stamp = event_ms / 1000 if event_ms else observed
+        if event.get('dropped_earlier_attempts') and stamp >= start:
+            raise ValueError('上游尝试详情已截断')
+        account = int(event.get('account_id') or 0)
+        status = int(event.get('upstream_status_code') or 0)
+        if account <= 0 or not start <= stamp < end:
+            continue
+        if status < 400 and (status or not event.get('kind')):
+            continue
+        identity = event.get('upstream_request_id') or request
+        # Without an attempt timestamp or request ID, keep separate retries in the same log.
+        if not identity or not event_ms:
+            identity = (int(detail['id']), position)
+        event_key = (str(account), stamp, status, identity)
+        overload = status == 503 and any(
+            marker in (event.get(field) or '').lower()
+            for field in ('message', 'detail', 'upstream_response_body')
+            for marker in OVERLOAD_MARKERS
+        )
+        attempts.append((event_key, overload))
+    return attempts
+
+
+_attempt_detail_cache = OrderedDict()
+_attempt_detail_cache_lock = threading.Lock()
+_attempt_detail_limit = 1024
+
+
+def _overload_failures(opener, base, key, end, *, read=None):
+    if read is None:
+        read = _DailyOverloadReader(opener, base, key).get
+    path = '/api/v1/admin/ops/upstream-errors'
+    start = end - timedelta(hours=24)
+    params = {'start_time': start.isoformat(), 'end_time': end.isoformat(), 'view': 'all', 'page_size': 500}
+    start_ts, end_ts = start.timestamp(), end.timestamp()
+    site = hashlib.sha256((base + '\0' + key).encode()).digest()
+
+    def read_attempts(log_id):
+        cache_key = (site, log_id)
+        with _attempt_detail_cache_lock:
+            cached = _attempt_detail_cache.get(cache_key)
+            if cached is not None and cached[0] <= start_ts:
+                _attempt_detail_cache.move_to_end(cache_key)
+                return cached[1]
+        detail = read(f'{path}/{log_id}')
+        entries = []
+        for (account, stamp, status, request), overloaded in _failed_attempts(detail, start_ts, math.inf):
+            if isinstance(request, str):
+                request = hashlib.blake2s(request.encode(), digest_size=16).digest()
+            entries.append(((account, stamp, status, request), overloaded))
+        with _attempt_detail_cache_lock:
+            _attempt_detail_cache[cache_key] = (start_ts, entries)
+            _attempt_detail_cache.move_to_end(cache_key)
+            if len(_attempt_detail_cache) > _attempt_detail_limit:
+                _attempt_detail_cache.popitem(last=False)
+        return entries
+
+    ids = set()
+    page = 1
+    while True:
+        data = read(path, {**params, 'page': page})
+        if not isinstance(data['items'], list) or not 0 <= data['total'] <= DAILY_LOG_LIMIT or page > 100:
+            raise ValueError('上游日志分页超过上限')
+        ids.update(int(row['id']) for row in data['items'])
+        if len(ids) > DAILY_LOG_LIMIT:
+            raise ValueError('上游日志数量超过上限')
+        if page >= data['pages']:
+            if len(ids) != data['total']:
+                raise ValueError('上游日志分页不完整')
+            break
+        page += 1
+
+    attempts = {}
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        for batch in pool.map(read_attempts, ids):
+            for identity, overloaded in batch:
+                if start_ts <= identity[1] < end_ts:
+                    attempts[identity] = overloaded or attempts.get(identity, False)
+            if len(attempts) > 100_000:
+                raise ValueError('上游尝试记录超过上限')
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+    totals = defaultdict(lambda: {'failed': 0, 'overloaded': 0})
+    for (account, *_), overloaded in attempts.items():
+        totals[account]['failed'] += 1
+        totals[account]['overloaded'] += int(overloaded)
+    return totals
+
+
+def _sample_result(read, metric, source, warnings):
+    try:
+        return read()
+    except (OSError, EOFError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError) as exc:
+        if isinstance(exc, TimeoutError) or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)):
+            reason = source+'采样超时'
+        elif isinstance(exc, HTTPError):
+            reason = f'{source}接口返回 HTTP {exc.code}'
+            exc.close()
+        elif isinstance(exc, (OSError, HTTPException, EOFError)):
+            reason = source+'读取失败'
+        else:
+            reason = source+'未能完整采集'
+        warnings.append(f'{metric}暂不可用（{reason}）')
+        logging.warning('Monitor: %s (%s)', reason, type(exc).__name__)
+        return None
+
+
+def _daily_overload(opener, base, key, end, account_ids):
+    read = _DailyOverloadReader(opener, base, key).get
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        success_job = pool.submit(_overload_successes, opener, base, key, end, account_ids, read=read)
+        failures = _overload_failures(opener, base, key, end, read=read)
+        successes = success_job.result()
+    by_account = {}
+    for account_id in account_ids:
+        counts = failures.get(str(account_id), {'failed': 0, 'overloaded': 0})
+        attempts = successes[str(account_id)] + counts['failed']
+        by_account[account_id] = {'requests': attempts, 'overloaded': counts['overloaded']}
+    return end.isoformat(), by_account
+
+
+def _start_daily_overload(opener, base, key, end, rows):
+    # Called under the snapshot lock. Refreshes can reuse an in-flight scan.
+    global _daily_future, _daily_scope, _daily_started
+    ids = frozenset(row['id'] for row in rows)
+    scope = (base, hashlib.sha256(key.encode()).digest(), ids)
+    if _daily_future is not None:
+        if scope == _daily_scope and (not _daily_future.done() or time.monotonic() - _daily_started < SNAPSHOT_TTL_SECONDS):
+            return
+        _daily_future.cancel()
+    _daily_scope = scope
+    _daily_started = time.monotonic()
+    _daily_future = _daily_pool.submit(_daily_overload, opener, base, key, end, ids)
+
+
+def _finish_daily_overload(snapshot):
+    if not snapshot.get('overload_503_pending') or not _daily_future.done():
+        return snapshot
+    # Replace the snapshot so an in-progress HTTP response keeps its original rows.
+    result = {**snapshot, 'overload_503_pending': False}
+    warnings = [snapshot['warning']] if snapshot.get('warning') else []
+    sample = _sample_result(_daily_future.result, '24 小时 503 过载率', '上游尝试统计', warnings)
+    if sample is None:
+        result['warning'] = '；'.join(warnings)
+        return result
+    result['overload_503_sampled_at'], counts = sample
+    rows = []
+    for row in snapshot['accounts']:
+        value = counts[row['id']]
+        rate = round(100 * value['overloaded'] / value['requests'], 1) if value['requests'] else None
+        rows.append({**row, 'overload_503_sample_24h': value, 'overload_503_rate_24h': rate})
+    result['accounts'] = rows
+    return result
+
+
+def _directory(fetch, path, field):
+    seen = set()
+    for page in range(1, 101):
+        body = fetch(path, {'page': page, 'page_size': 100})
+        if isinstance(body, dict):
+            batch = body.get('items', body.get(field))
+            total, pages = body.get('total'), body.get('pages')
+        else:
+            batch, total, pages = body, None, None
+        if not isinstance(batch, list):
+            raise ValueError('管理接口列表格式无效')
+        for item in batch:
+            if not isinstance(item, dict) or type(item.get('id')) is not int or item['id'] <= 0:
+                raise ValueError('管理接口记录格式无效')
+            if item['id'] in seen:
+                raise ValueError('管理接口分页包含重复记录')
+            seen.add(item['id'])
+            if len(seen) > 10_000:
+                raise ValueError('管理接口记录超过数量上限')
+            yield item
+        if (not batch or pages is not None and page >= pages
+                or total is not None and len(seen) >= total
+                or total is None and pages is None and len(batch) < 100):
+            if total is not None and len(seen) != total:
+                raise ValueError('管理接口分页不完整')
+            return
+    raise ValueError('管理接口分页超过数量上限')
+
+
+def _collect():
+    base, key = _config()
+    opener = _opener()
+    deadline = time.monotonic() + DIRECTORY_TIMEOUT
+
+    def fetch(path, params=None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('账号目录采集超时')
+        return _get(opener, base, key, path, params, timeout=min(15, remaining))
+
+    def availability():
+        states = fetch('/api/v1/admin/ops/account-availability')['account']
+        if not isinstance(states, dict):
+            raise ValueError('可用性数据格式无效')
+        return states
+
+    def proxy_directory():
+        return {str(p['id']): {'name': _label(p.get('name')), 'expires_at': _timestamp(p.get('expires_at'))}
+                for p in _directory(fetch, '/api/v1/admin/proxies', 'proxies')}
+
+    # Get the required directory before optional lookups spend the shared time budget.
+    # Only retain the normalized row, status and proxy reference from each raw account.
+    directory = [(normalize(a), _label(a.get('status')), _label(a.get('proxy_id')))
+                 for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
+    warnings = []
+    sampled = datetime.now(timezone.utc)
+    if not directory:
+        return {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': [], 'total': 0,
+                'overload_503_pending': False}
+    states = _sample_result(availability, '账号可用性', '可用性', warnings) or {}
+    proxies = _sample_result(proxy_directory, '代理信息', '代理', warnings) or {}
+    rows = []
+    for row, status, proxy_id in directory:
+        state = states.get(str(row['id']))
+        row.update(_account_state({'status': status, 'schedulable': row['schedulable']},
+                                  state if isinstance(state, dict) else {}))
+        proxy = proxies.get(proxy_id, {})
+        row.update(proxy_name=proxy.get('name', ''), proxy_expires_at=proxy.get('expires_at'))
+        rows.append(row)
+    result = {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': rows, 'total': len(rows),
+              'overload_503_pending': bool(rows)}
+    samples = _sample_result(lambda: _cache_stats(opener, base, key, sampled), '缓存命中率', '用量日志', warnings)
+    if warnings:
+        result['warning'] = '；'.join(warnings)
+    if samples is not None:
+        result['cache_sampled_at'] = sampled.isoformat()
+    for row in rows:
+        sample = None if samples is None else samples[str(row['id'])]
+        row['cache_sample_1h'] = sample
+        row['cache_hit_rate_1h'] = (round(100 * sample['cache_read_tokens'] / sample['input_tokens'], 1)
+                                   if sample and sample['input_tokens'] else None)
+        row['overload_503_sample_24h'] = row['overload_503_rate_24h'] = None
+    _start_daily_overload(opener, base, key, sampled, rows)
+    return result
+
+
+def _safe_failure(exc):
+    if isinstance(exc, SnapshotUnavailable):
+        return str(exc)
+    if isinstance(exc, HTTPError):
+        exc.close()
+        return f'账号采集失败（HTTP {exc.code}）'
+    if isinstance(exc, TimeoutError):
+        return '账号采集超时'
+    return '账号采集失败，请检查上游连接和管理员读取权限'
+
+
+def _last_result():
+    if _snapshot is None:
+        raise SnapshotUnavailable(_last_error or '账号数据采集中，请稍后重试')
+    age = time.time() - datetime.fromisoformat(_snapshot['updated_at']).timestamp()
+    if age >= STALE_TTL_SECONDS or age < 0:
+        raise SnapshotUnavailable((_last_error or '正在同步账号') + '，上次快照已过期')
+    if _last_error or age >= SNAPSHOT_TTL_SECONDS:
+        message = (_last_error or '正在同步账号') + '，显示上次成功数据'
+        return {**_snapshot, 'stale': True,
+                'warning': '；'.join(filter(None, (_snapshot.get('warning'), message)))}
+    return _snapshot
+
+
+def snapshot(force=False):
+    """Serve one process-wide hourly snapshot. Concurrent callers share collection and failures."""
+    global _snapshot, _refreshing, _retry_after, _last_error
+    with _condition:
+        if _refreshing:
+            if _snapshot is None:
+                _condition.wait_for(lambda: not _refreshing, timeout=DIRECTORY_TIMEOUT + CACHE_STATS_TIMEOUT + 5)
+            return _last_result()
+        if _snapshot is not None:
+            _snapshot = _finish_daily_overload(_snapshot)
+            age = time.time() - datetime.fromisoformat(_snapshot['updated_at']).timestamp()
+            if not force and 0 <= age < SNAPSHOT_TTL_SECONDS and not _last_error:
+                return _snapshot
+        if time.monotonic() < _retry_after:
+            return _last_result()
+        _refreshing = True
+        _changes_during_refresh.clear()
+    try:
+        collected = _collect()
+    except Exception as exc:
+        error = _safe_failure(exc)
+        logging.warning('Account monitor: %s (%s)', error, type(exc).__name__)
+        with _condition:
+            _last_error = error
+            _refreshing = False
+            _retry_after = time.monotonic() + REFRESH_COOLDOWN
+            _condition.notify_all()
+            return _last_result()
+    with _condition:
+        try:
+            if _changes_during_refresh:
+                collected = _merge_changes(collected, _changes_during_refresh)
+            _snapshot = _finish_daily_overload(collected)
+            _last_error = ''
+            return _snapshot
+        finally:
+            _refreshing = False
+            _retry_after = time.monotonic() + REFRESH_COOLDOWN
+            _condition.notify_all()
+
+
+_changes_during_refresh = {}
+
+
+def _merge_changes(snapshot, changes):
+    return {**snapshot, 'accounts': [{**row, **changes[row['id']]} if row['id'] in changes else row
+                                      for row in snapshot['accounts']]}
+
+
+def update_account(raw_account, availability=None):
+    """Patch only verified state. Samples fetched before a mutation cannot revert it."""
+    account_id = raw_account.get('id')
+    if type(account_id) is not int or account_id <= 0 or type(raw_account.get('schedulable')) is not bool:
+        raise ValueError('账号调度确认数据无效')
+    known_availability = isinstance(availability, dict) and bool(availability)
+    change = {'id': account_id, **_account_state(raw_account, availability if known_availability else {})}
+    with _condition:
+        if _snapshot is not None:
+            previous = next((row for row in _snapshot['accounts'] if row['id'] == account_id), None)
+            if (not known_availability and previous and previous.get('schedulable') is True and change['schedulable']
+                    and change['status'] == '状态待确认'):
+                for field in ('status', 'status_category', 'healthy'):
+                    change[field] = previous[field]
+        return _record_change(change)
+
+
+def mark_schedule_unknown(account_id):
+    """A write without a verified readback must not present the old schedule as known."""
+    if type(account_id) is not int or account_id <= 0:
+        raise ValueError('账号 ID 无效')
+    with _condition:
+        return _record_change({'id': account_id, 'schedulable': None, 'status': '状态待确认',
+                               'status_category': 'error', 'healthy': False})
+
+
+def _record_change(change):
+    global _snapshot
+    if _snapshot is not None:
+        _snapshot = _merge_changes(_snapshot, {change['id']: change})
+    if _refreshing:
+        _changes_during_refresh[change['id']] = change
+    return change

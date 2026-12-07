@@ -5,7 +5,7 @@ RUN pip install --no-cache-dir --disable-pip-version-check certifi==2024.8.30 \
     && adduser --system --uid 10001 --gid 10001 --home /app --no-create-home monitor \
     && mkdir -p /app/data \
     && chown -R 10001:10001 /app
-COPY app.py quality.py index.html quality.js ./
+COPY app.py quality.py account_monitor.py index.html quality.js accounts.html accounts.js monitor-shell.css monitor-shell.js ./
 ENV OPS_MONITOR_PORT=8095
 EXPOSE 8095
 USER 10001:10001

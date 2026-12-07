@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN" class="hub-page hub-page--monitor">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="ops-write-token" content="__OPS_WRITE_TOKEN__">
+  <title>Sub2API 账号 Monitor</title>
+  <style>
+:root {
+  color-scheme: light;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  color: #25364b;
+  background: #f4f6f9;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: .6; cursor: wait; }
+.content { max-width: 1500px; margin: auto; padding: 22px clamp(12px, 3vw, 34px) 40px; }
+.heading, .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.heading { margin-bottom: 14px; }
+.heading h1 { font-size: 23px; margin: 0; }
+.refresh, .filters input, .filters select {
+  border: 1px solid #d6dfeb;
+  border-radius: 6px;
+  padding: 6px 9px;
+  color: #30445e;
+  background: #fff;
+}
+.refresh { background: #e9eff7; font-weight: 650; }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.stat { display: flex; align-items: center; justify-content: space-between; gap: 6px; border: 1px solid #e0e6ee; border-radius: 8px; padding: 8px 10px; background: #fff; }
+.stat span, .meta, .muted { color: #5d6e83; font-size: 12px; }
+.stat strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.stat.warn strong { color: #8b4e56; }
+.panel { background: #fff; border: 1px solid #e0e6ee; border-radius: 9px; }
+.panel-head { padding: 10px 12px; }
+.panel-head h2 { font-size: 14px; margin: 0; }
+.filters { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) minmax(0, 1fr); width: min(100%, 435px); gap: 6px; }
+.filters input, .filters select { width: 100%; min-width: 0; }
+.filters select { text-overflow: ellipsis; }
+table { width: 100%; border-collapse: collapse; }
+#account-table { min-width: 1200px; }
+.scroll { position: relative; max-width: 100%; overflow-x: auto; }
+.scroll:focus-visible { outline: 2px solid var(--hub-focus); outline-offset: -2px; }
+.quick-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 9px; }
+#account-list .quick-filter {
+  padding: 3px 8px;
+  border: 1px solid var(--hub-line);
+  border-radius: 6px;
+  background: var(--hub-surface);
+  color: var(--hub-muted);
+  font-size: 12px;
+}
+#account-list .quick-filter:hover { background: var(--hub-hover); }
+#account-list .quick-filter[aria-pressed="true"] { background: var(--hub-accent-bg); color: var(--hub-accent); }
+th, td { text-align: left; padding: 7px 12px; border-top: 1px solid #e8edf3; }
+.hub-page--monitor #account-list :is(th, td) { padding: 4px 9px; }
+th { color: #506278; background: #edf2f7; font-size: 12px; font-weight: 650; }
+tbody tr:nth-child(even) { background: #f8fafc; }
+tbody tr:hover { background: #edf3f9; }
+.identity { width: 27%; overflow-wrap: anywhere; }
+.identity strong, .identity small { display: block; }
+.identity small { line-height: 1.3; }
+.identity small, .quota-sample { color: #576a81; font-size: 11px; }
+.identity .remaining.danger, .expiry.danger { color: #a1414d; font-weight: 650; }
+
+.pill, .group, .quota-window { display: inline-block; border-radius: 5px; padding: 2px 6px; font-size: 11px; }
+.pill { margin-top: 2px; color: #963c4c; background: #f8e9ec; }
+.pill.normal { color: #2d6b50; background: #e6f3eb; }
+.pill.stopped { color: #79612d; background: #f6efdf; }
+.pill.limited { color: #925431; background: #f8eee4; }
+.groups { display: flex; gap: 4px; flex-wrap: wrap; }
+.group { background: #e9eff6; color: #405671; }
+.quota-main { display: flex; align-items: center; gap: 7px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.quota-window { background: #e4f2ec; color: #306c54; font-weight: 700; }
+.quota-meter { width: 48px; height: 5px; border-radius: 8px; overflow: hidden; background: #e2e8ef; }
+.quota-meter span { display: block; height: 100%; background: #4eaf7b; }
+.quota-high .quota-meter span { background: #c36c76; }
+.quota-high .quota-percent { color: #a1414d; font-weight: 700; }
+.quota-sample { display: block; margin-top: 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.expiry { white-space: nowrap; }
+.rate-column { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rate-column strong { font-weight: 650; }
+.rate-good { color: var(--hub-success, #21654a); }
+.rate-warn { color: var(--hub-warning, #805c1f); }
+.rate-poor { color: var(--hub-danger, #9d3548); }
+.rate-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.empty { text-align: center; color: #596b81; padding: 32px; }
+@media (max-width: 740px) {
+  .content { padding-top: 14px; }
+  .panel-head { align-items: flex-start; flex-direction: column; }
+}
+@media (max-width: 420px) {
+  .filters { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); gap: 4px; }
+  .filters input, .filters select { padding-inline: 4px; font-size: 11px; }
+}
+.problem-panel { margin-bottom: 12px; }
+.problem-stats { padding: 0 12px; margin-bottom: 10px; }
+.problem-link { text-decoration: none; color: inherit; cursor: pointer; }
+.problem-link strong { color: var(--hub-danger); }
+.problem-link[aria-current] { outline: 1px solid var(--hub-focus); background: var(--hub-accent-bg); }
+.problem-link:hover { background: var(--hub-hover); }
+.problem-all { color: var(--hub-accent); text-underline-offset: 3px; }
+.problem-accounts { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 9px 12px; margin: 0; border-top: 1px solid var(--hub-line); list-style: none; }
+.problem-accounts[hidden] { display: none; }
+.problem-accounts li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 5px; min-width: 0; overflow-wrap: anywhere; }
+.problem-accounts strong { font-size: 12px; }
+.pill.expiring { background: var(--hub-warning-bg); color: var(--hub-warning); }
+#account-list { scroll-margin-top: 12px; }
+#account-list-title:focus { outline: none; }
+@media (max-width: 740px) {
+  .problem-panel .panel-head { align-items: center; flex-direction: row; }
+  .problem-link, .account-overview .stat { display: grid; justify-content: start; }
+}
+
+.scroll { max-height: 72vh; overflow: auto; }
+#account-table th { position: sticky; top: 0; z-index: 1; }
+#account-list .meta { display: block; }
+#account-list .meta[data-warning="true"] { color: var(--hub-warning); }
+
+.schedule-cell { min-width: 100px; }
+.schedule-cell .pill { white-space: nowrap; }
+.schedule-control { display: flex; align-items: center; gap: 5px; margin-top: 4px; min-height: 24px; width: max-content; padding: 0 3px 0 0; border: 0; color: var(--hub-muted); background: transparent; font-size: 11px; }
+.schedule-control:disabled { cursor: progress; }
+.schedule-control::before { content: ""; width: 24px; height: 14px; box-sizing: border-box; border: 1px solid var(--hub-muted); border-radius: 12px; background: radial-gradient(circle at 6px center, var(--hub-muted) 4px, transparent 4.5px); }
+.schedule-control[aria-checked="true"]::before { background: radial-gradient(circle at calc(100% - 6px) center, var(--hub-surface) 4px, transparent 4.5px), var(--hub-success); border-color: var(--hub-success); }
+.schedule-state { display: block; margin-top: 3px; color: var(--hub-muted); font-size: 11px; }
+.schedule-notice { margin: 0 12px 9px; color: var(--hub-muted); }
+.schedule-notice[data-error="true"] { color: var(--hub-danger); }
+#account-list :focus-visible { outline: 2px solid var(--hub-focus); outline-offset: 2px; }
+</style>
+  <link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script>
+  <script defer src="/accounts.js"></script>
+</head>
+<body>
+<aside class="hub-nav">
+  <span class="hub-brand">Sub2API 工作台</span>
+  <nav aria-label="监控模式">
+    <a href="/">运维监控</a>
+    <a href="/accounts" aria-current="page">账号 Monitor</a>
+  </nav>
+  <button type="button" class="hub-theme-toggle" aria-pressed="false">夜间模式</button>
+</aside>
+<main class="content hub-shell">
+  <header class="heading hub-page-heading">
+    <h1>账号 Monitor</h1>
+    <button id="refresh" class="refresh hub-action">刷新账号</button>
+  </header>
+  <section class="panel problem-panel" aria-labelledby="problem-title">
+    <div class="panel-head">
+      <div><h2 id="problem-title">问题账号</h2><span id="problem-count" class="meta" aria-live="polite">正在同步…</span></div>
+      <a href="?status=problem#account-list" data-status-jump="problem" class="problem-all">查看全部问题账号</a>
+    </div>
+    <div class="stats problem-stats">
+      <a class="stat problem-link" href="?status=error#account-list" data-status-jump="error"><span>异常</span><strong id="abnormal">—</strong></a>
+      <a class="stat problem-link" href="?status=limited#account-list" data-status-jump="limited"><span>限流</span><strong id="limited">—</strong></a>
+      <a class="stat problem-link" href="?status=expiring#account-list" data-status-jump="expiring"><span>账号三天内到期</span><strong id="expiring">—</strong></a>
+    </div>
+    <ul id="problem-accounts" class="problem-accounts" hidden></ul>
+  </section>
+  <section class="stats account-overview" aria-label="账号概览">
+    <div class="stat"><span>账号总数</span><strong id="total">—</strong></div>
+    <div class="stat"><span>正常</span><strong id="healthy">—</strong></div>
+    <div class="stat warn"><span>调度停止</span><strong id="stopped">—</strong></div>
+  </section>
+  <section id="account-list" class="panel" aria-labelledby="account-list-title">
+    <div class="panel-head">
+      <div><h2 id="account-list-title" tabindex="-1">全部账号</h2><span class="meta" id="meta" role="status">正在读取账号快照…</span></div>
+      <div class="filters">
+        <input id="search" placeholder="搜索名称、邮箱或 IP" aria-label="搜索账号">
+        <select id="group-filter" aria-label="筛选分组"><option value="">全部分组</option></select>
+        <select id="status-filter" aria-label="筛选状态">
+          <option value="">全部状态</option><option value="problem">问题账号</option><option value="normal">正常</option>
+          <option value="stopped">调度停止</option><option value="error">异常</option>
+          <option value="limited">限流</option><option value="expiring">三天内到期</option>
+          <option value="quota-high">额度即将用完</option><option value="proxy-expiring">代理即将到期</option>
+        </select>
+      </div>
+    </div>
+    <p id="schedule-notice" class="schedule-notice" role="status" hidden></p>
+    <div class="quick-filters" aria-label="快捷筛选">
+      <button type="button" class="quick-filter" data-quick-filter="quota-high" aria-pressed="false" title="近 7 天额度已用至少 90%">额度即将用完</button>
+      <button type="button" class="quick-filter" data-quick-filter="proxy-expiring" aria-pressed="false" title="代理将在 3 天内到期或已到期">代理即将到期</button>
+    </div>
+    <div class="scroll" tabindex="0" role="region" aria-label="账号统计表，可横向滚动">
+      <table id="account-table" aria-labelledby="account-list-title">
+        <thead><tr><th>账号 / 邮箱 / 代理</th><th>状态</th><th>分组</th><th>7d 已使用额度</th><th>账号过期时间</th><th class="rate-column" title="缓存读取 token ÷（未缓存输入 + 缓存写入 + 缓存读取 token）。低于 50% 为红色，50% 至不足 80% 为琥珀色，80% 及以上为绿色。">缓存命中率 · 近 1h</th><th class="rate-column" title="最近 24 小时，带过载标记的上游 503 次数 ÷ 已记录的上游尝试总数（含重试）。低于 1% 为绿色，1% 至不足 5% 为琥珀色，5% 及以上为红色。">503 过载率 · 近 24h</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="7" class="empty">正在加载账号…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+</body>
+</html>

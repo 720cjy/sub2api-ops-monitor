@@ -1,0 +1,455 @@
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import gzip
+from io import BytesIO
+import json
+import os
+from threading import Event
+import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+import account_monitor
+from account_monitor import _cache_stats, _get, normalize, snapshot
+
+
+class AccountMonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.account = {
+            'id': 7, 'name': 'Test', 'platform': 'openai', 'type': 'oauth',
+            'status': 'active', 'groups': [{'name': 'A'}],
+            'proxy': {'host': '127.0.0.2', 'name': 'Local', 'expires_at': 2000000000, 'password': 'secret'},
+            'extra': {'email': 'test@example.test', 'codex_7d_used_percent': 47.2},
+            'credentials': {'subscription_expires_at': 2000000000, 'access_token': 'secret'},
+        }
+
+    def test_allowlisted_fields_and_usage(self):
+        row = normalize(self.account, {'is_available': True}, self.account['proxy'])
+        self.assertTrue(row['healthy'])
+        self.assertEqual(row['used_7d_percent'], 47.2)
+        self.assertEqual(row['groups'], ['A'])
+        self.assertEqual(row['proxy_name'], 'Local')
+        self.assertIsNotNone(row['proxy_expires_at'])
+        self.assertIsNotNone(row['expires_at'])
+        self.assertNotIn('secret', str(row))
+
+    def test_limited_and_disabled_are_abnormal(self):
+        limited = normalize(self.account, {'is_rate_limited': True})
+        self.assertEqual(limited['status'], '429 / 限流')
+        self.assertEqual(limited['status_category'], 'limited')
+        self.assertFalse(limited['healthy'])
+        disabled = normalize({**self.account, 'status': 'disabled'}, {'is_available': True})
+        self.assertEqual(disabled['status'], '账号关闭')
+        self.assertEqual(disabled['status_category'], 'error')
+        self.assertFalse(disabled['healthy'])
+
+    def test_quota_reset_uses_absolute_timestamp_or_sample_plus_countdown(self):
+        extra = {
+            'codex_7d_used_percent': 12,
+            'codex_usage_updated_at': '2026-12-01T05:29:30Z',
+            'codex_7d_reset_after_seconds': 3600,
+        }
+        row = normalize({**self.account, 'extra': extra})
+        self.assertEqual(row['quota_7d_sampled_at'], '2026-12-01T05:29:30+00:00')
+        self.assertEqual(row['quota_7d_resets_at'], '2026-12-01T06:29:30+00:00')
+        extra['codex_7d_reset_at'] = '2026-12-02T00:00:00Z'
+        row = normalize({**self.account, 'extra': extra})
+        self.assertEqual(row['quota_7d_resets_at'], '2026-12-02T00:00:00+00:00')
+
+    def test_scheduling_stopped_is_distinct_from_limit_and_error(self):
+        account = {**self.account, 'schedulable': False}
+        for availability in ({'is_available': False}, {'is_rate_limited': True}, {'has_error': True}):
+            row = normalize(account, availability)
+            self.assertEqual(row['status'], '调度停止')
+            self.assertEqual(row['status_category'], 'stopped')
+            self.assertFalse(row['healthy'])
+        self.assertEqual(normalize(self.account, {'has_error': True})['status_category'], 'error')
+
+    def test_token_expiry_is_not_subscription_expiry(self):
+        row = normalize({**self.account, 'credentials': {'expires_at': 1000000000}})
+        self.assertIsNone(row['expires_at'])
+        self.assertEqual(row['status'], '状态待确认')
+
+    def test_monitor_prefers_subscription_expiry_over_token_and_scheduling_expiry(self):
+        row = normalize({**self.account, 'expires_at': 2000000000, 'credentials': {
+            'expires_at': 1000000000, 'subscription_expires_at': '2026-12-31T23:59:00+08:00',
+        }})
+        self.assertEqual(row['expires_at'], '2026-12-31T15:59:00+00:00')
+        row = normalize({'subscription_expires_at': '2026-12-31T23:59:00+08:00',
+                         'credentials': {'subscription_expires_at': 'invalid'}})
+        self.assertEqual(row['expires_at'], '2026-12-31T15:59:00+00:00')
+
+    def test_only_current_listed_proxy_is_displayed(self):
+        self.assertEqual(normalize(self.account)['proxy_name'], '')
+        row = normalize(self.account, {}, {'name': 'Current IP', 'expires_at': 2000000000})
+        self.assertEqual(row['proxy_name'], 'Current IP')
+        self.assertNotIn('127.0.0.2', str(row))
+
+    def test_hourly_cache_rate_uses_weighted_tokens_across_midnight(self):
+        def log(id, account, time, uncached, written, cached):
+            return {'id': id, 'account_id': account, 'created_at': time, 'input_tokens': uncached,
+                    'cache_creation_tokens': written, 'cache_read_tokens': cached}
+
+        repeated = log(7, 7, '2026-12-02T00:10:00Z', 10, 10, 80)
+        pages = [
+            {'pages': 4, 'items': [
+                log(8, 7, '2026-12-02T00:30:00Z', 0, 0, 1000), repeated,
+            ]},
+            {'pages': 4, 'items': [
+                repeated, log(6, 8, '2026-12-01T23:45:00Z', 100, 0, 0),
+                log(5, 7, '2026-12-01T23:30:00Z', 200, 0, 100),
+                log(4, 9, '2026-12-01T23:30:00Z', 0, 0, 0),
+                log(3, 7, '2026-12-01T23:29:59Z', 0, 0, 1000),
+            ]},
+        ]
+        end = datetime(2026, 12, 2, 0, 30, tzinfo=timezone.utc)
+        with patch('account_monitor._get', side_effect=pages) as get:
+            samples = _cache_stats(None, 'https://example.test', 'unused', end)
+        self.assertEqual(samples['7'], {'requests': 2, 'input_tokens': 400, 'cache_read_tokens': 180})
+        self.assertEqual(samples['8'], {'requests': 1, 'input_tokens': 100, 'cache_read_tokens': 0})
+        self.assertEqual(samples['9'], {'requests': 1, 'input_tokens': 0, 'cache_read_tokens': 0})
+        self.assertEqual(get.call_count, 2)
+        params = get.call_args.args[4]
+        self.assertEqual((params['start_date'], params['end_date'], params['timezone']),
+                         ('2026-12-01', '2026-12-02', 'UTC'))
+        self.assertEqual(params['page_size'], 1000)
+        self.assertEqual(params['exact_total'], 'false')
+
+    def test_usage_response_with_or_without_gzip(self):
+        body = b'{"code":0,"data":{"items":[]}}'
+        for headers, payload in [({}, body), ({'Content-Encoding': 'gzip'}, gzip.compress(body))]:
+            with self.subTest(headers=headers):
+                response = BytesIO(payload)
+                response.headers = headers
+                opener = Mock()
+                opener.open.return_value = response
+                self.assertEqual(_get(opener, 'https://example.test', 'unused', '/usage'), {'items': []})
+                request = opener.open.call_args.args[0]
+                self.assertEqual(request.get_header('Accept-encoding'), 'gzip')
+
+
+class OverloadRateTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(account_monitor, '_attempt_detail_cache', OrderedDict()))
+        self.enterContext(patch.object(account_monitor, '_daily_future', None))
+        self.enterContext(patch.object(account_monitor, '_daily_scope', None))
+        self.enterContext(patch.object(account_monitor, '_snapshot', None))
+        self.enterContext(patch.object(account_monitor, '_retry_after', 0))
+        self.enterContext(patch.object(account_monitor, '_last_error', ''))
+
+    def test_recovered_retries_use_attempt_account_time_and_error_message(self):
+        end = datetime(2026, 12, 2, 0, 30, tzinfo=timezone.utc)
+        start = end - timedelta(hours=24)
+
+        def attempt(account, when, status, request, **fields):
+            return {'account_id': account, 'at_unix_ms': int(when.timestamp() * 1000),
+                    'upstream_status_code': status, 'upstream_request_id': request,
+                    'kind': 'http_error', **fields}
+
+        recovered = attempt(7, start, 503, 'a', upstream_response_body='{"code":"server_is_overloaded"}')
+        attempts = [
+            recovered, attempt(7, start + timedelta(seconds=1), 503, 'b', message='Scheduled maintenance'),
+            attempt(8, start + timedelta(seconds=2), 503, 'c', detail='Our servers are currently overloaded'),
+            attempt(8, start + timedelta(seconds=3), 429, 'd', message='server_is_overloaded'),
+            attempt(9, start - timedelta(milliseconds=1), 503, 'early', message='server_is_overloaded'),
+            attempt(9, end, 503, 'late', message='server_is_overloaded'),
+        ]
+        rows = [{'id': log_id, 'created_at': (end - timedelta(seconds=1)).isoformat(),
+                 'request_id': 'one-logical-request', 'account_id': 99, 'status_code': 502}
+                for log_id in (101, 102)]
+        details = {101: dict(rows[0], upstream_errors=json.dumps(attempts)),
+                   102: dict(rows[1], upstream_errors=json.dumps([recovered]))}
+        endpoint = '/api/v1/admin/ops/upstream-errors'
+
+        window_end = end
+        detail_reads = []
+        def get(opener, base, key, path, params=None, **kwargs):
+            if path == endpoint:
+                self.assertEqual((params['start_time'], params['end_time']),
+                                 ((window_end - timedelta(hours=24)).isoformat(), window_end.isoformat()))
+                self.assertEqual(params['view'], 'all')
+                self.assertNotIn('status_codes', params)
+                return {'items': rows, 'pages': 1, 'total': 2, 'page': 1, 'page_size': params['page_size']}
+            self.assertTrue(path.startswith(endpoint + '/'))
+            detail_reads.append(path)
+            return details[int(path.rsplit('/', 1)[1])]
+
+        with patch('account_monitor._get', side_effect=get):
+            failures = account_monitor._overload_failures(None, 'https://example.test', 'unused', end)
+            self.assertEqual(failures, {'7': {'failed': 2, 'overloaded': 1}, '8': {'failed': 2, 'overloaded': 1}})
+            window_end += timedelta(hours=1)
+            later = account_monitor._overload_failures(None, 'https://example.test', 'unused', window_end)
+            self.assertEqual(later, {'9': {'failed': 1, 'overloaded': 1}})
+            self.assertEqual(len(detail_reads), 2)
+
+    def test_detail_fallback_requires_an_explicit_upstream_status(self):
+        end = datetime(2026, 12, 2, 0, 30, tzinfo=timezone.utc)
+        start = (end - timedelta(hours=24)).timestamp()
+        row = {'id': 4, 'created_at': (end - timedelta(minutes=1)).isoformat(), 'account_id': 7,
+               'status_code': 503, 'upstream_error_message': 'server_is_overloaded'}
+        self.assertEqual(account_monitor._failed_attempts(row, start, end.timestamp()), [])
+        attempts = account_monitor._failed_attempts(dict(row, upstream_status_code=503), start, end.timestamp())
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(attempts[0][1])
+
+    def mock_samples(self, *, failures=None, success_error=None, hourly_error=None, pending=None):
+        accounts = [{'id': id, 'status': 'active'} for id in (1, 2, 3, 4)]
+        directory = {'/api/v1/admin/accounts': {'total': len(accounts), 'items': accounts},
+                     '/api/v1/admin/proxies': {'items': [], 'total': 0},
+                     '/api/v1/admin/ops/account-availability': {'account': {}}}
+        hourly = {str(id): {'requests': 1, 'input_tokens': 100, 'cache_read_tokens': 25} for id in (1, 2, 3, 4)}
+        successes = {'1': 18, '2': 0, '3': 0, '4': 1}
+        if failures is None:
+            failures = {'1': {'failed': 2, 'overloaded': 1}, '2': {'failed': 2, 'overloaded': 2}}
+        self.enterContext(patch('account_monitor._config', return_value=('https://example.test', 'unused')))
+        self.enterContext(patch('account_monitor._opener'))
+        self.enterContext(patch('account_monitor._get', side_effect=lambda op, base, key, path, *args, **kwargs: directory[path]))
+        self.enterContext(patch('account_monitor._cache_stats', return_value=hourly, side_effect=hourly_error))
+        self.enterContext(patch('account_monitor._overload_successes', return_value=successes, side_effect=success_error))
+        if isinstance(failures, Exception):
+            self.enterContext(patch('account_monitor._overload_failures', side_effect=failures))
+        else:
+            self.enterContext(patch('account_monitor._overload_failures', return_value=failures))
+
+        def submit(fn, *args):
+            if pending is not None:
+                return pending
+            future = Future()
+            try:
+                future.set_result(fn(*args))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+        return self.enterContext(patch.object(account_monitor._daily_pool, 'submit', side_effect=submit))
+
+    def test_daily_denominator_combines_daily_successes_and_failures(self):
+        self.mock_samples()
+        data = snapshot()
+        self.assertFalse(data['overload_503_pending'])
+        self.assertIn('overload_503_sampled_at', data)
+        rows = {row['id']: row for row in data['accounts']}
+        for account, total, overloaded, rate in [(1, 20, 1, 5.0), (2, 2, 2, 100.0),
+                                                 (3, 0, 0, None), (4, 1, 0, 0.0)]:
+            with self.subTest(account=account):
+                self.assertEqual(rows[account]['overload_503_sample_24h'], {'requests': total, 'overloaded': overloaded})
+                self.assertEqual(rows[account]['overload_503_rate_24h'], rate)
+                self.assertEqual(rows[account]['cache_hit_rate_1h'], 25.0)
+
+    def test_pending_poll_reuses_job_then_atomically_publishes_completed_rows(self):
+        future = Future()
+        submit = self.mock_samples(pending=future)
+        first = snapshot()
+        self.assertTrue(first['overload_503_pending'])
+        self.assertIs(snapshot(), first)
+        refreshed = snapshot(force=True)
+        self.assertTrue(refreshed['overload_503_pending'])
+        submit.assert_called_once()
+        _, *args = submit.call_args.args
+        future.set_result(account_monitor._daily_overload(*args))
+        completed = snapshot()
+        self.assertFalse(completed['overload_503_pending'])
+        self.assertEqual(completed['updated_at'], refreshed['updated_at'])
+        self.assertEqual(completed['accounts'][0]['overload_503_rate_24h'], 5.0)
+        self.assertEqual(completed['accounts'][0]['cache_hit_rate_1h'], 25.0)
+        self.assertTrue(refreshed['overload_503_pending'])
+        self.assertIsNone(refreshed['accounts'][0]['overload_503_rate_24h'])
+        self.assertIs(snapshot(), completed)
+        submit.assert_called_once()
+
+    def test_error_sampling_failure_keeps_account_usage_without_inventing_zero(self):
+        self.mock_samples(failures=TimeoutError('mock upstream timeout'))
+        with self.assertLogs(level='WARNING'):
+            data = snapshot()
+        self.assertTrue(data['warning'])
+        self.assertFalse(data['overload_503_pending'])
+        for row in data['accounts']:
+            self.assertEqual(row['cache_hit_rate_1h'], 25.0)
+            self.assertIsNone(row['overload_503_sample_24h'])
+            self.assertIsNone(row['overload_503_rate_24h'])
+
+    def test_missing_daily_successes_do_not_turn_failures_into_a_hundred_percent_rate(self):
+        self.mock_samples(success_error=TimeoutError('mock day total timeout'))
+        with self.assertLogs(level='WARNING'):
+            data = snapshot()
+        for row in data['accounts']:
+            self.assertEqual(row['cache_hit_rate_1h'], 25.0)
+            self.assertIsNone(row['overload_503_sample_24h'])
+            self.assertIsNone(row['overload_503_rate_24h'])
+
+    def test_failing_hourly_cache_sample_preserves_daily_overload_statistics(self):
+        self.mock_samples(hourly_error=TimeoutError('mock hourly timeout'))
+        with self.assertLogs(level='WARNING'):
+            data = snapshot()
+        self.assertTrue(data['warning'])
+        self.assertIsNone(data['accounts'][0]['cache_sample_1h'])
+        self.assertIsNone(data['accounts'][0]['cache_hit_rate_1h'])
+        self.assertEqual(data['accounts'][0]['overload_503_rate_24h'], 5.0)
+
+
+class AccountSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('account_monitor._snapshot', None))
+        self.enterContext(patch('account_monitor._last_error', ''))
+        self.enterContext(patch('account_monitor._retry_after', 0))
+        self.enterContext(patch('account_monitor._changes_during_refresh', {}))
+        self.row = {'id': 3, 'status': '正常', 'status_category': 'normal', 'healthy': True, 'schedulable': True}
+        self.result = {'accounts': [self.row], 'total': 1, 'updated_at': datetime.now(timezone.utc).isoformat()}
+        self.clock = self.enterContext(patch('account_monitor.time.monotonic', return_value=1000))
+        self.wall = self.enterContext(patch('account_monitor.time.time',
+                                             return_value=datetime.fromisoformat(self.result['updated_at']).timestamp()))
+        self.collect = self.enterContext(patch('account_monitor._collect', return_value=self.result))
+
+    def test_hourly_cache_and_manual_force_share_cooldown(self):
+        self.assertIs(snapshot(), snapshot(force=True))
+        self.clock.return_value += 60
+        snapshot(force=True)
+        self.assertEqual(self.collect.call_count, 2)
+        self.clock.return_value += 3599
+        self.wall.return_value += 3599
+        snapshot()
+        self.assertEqual(self.collect.call_count, 2)
+        self.clock.return_value += 1
+        self.wall.return_value += 1
+        snapshot()
+        self.assertEqual(self.collect.call_count, 3)
+
+    def test_concurrent_refresh_preserves_confirmed_account_change_and_metrics(self):
+        started, release = Event(), Event()
+        self.row['cache_hit_rate_1h'] = 75.0
+        snapshot()
+        self.clock.return_value += 61
+
+        def delayed():
+            started.set()
+            if not release.wait(3):
+                raise AssertionError('refresh did not complete')
+            return self.result
+
+        self.collect.side_effect = delayed
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(snapshot, force=True)
+            self.assertTrue(started.wait(2))
+            try:
+                state = account_monitor.update_account({'id': 3, 'schedulable': False, 'status': 'active',
+                                                        'credentials': {'access_token': 'canary'}})
+                self.assertEqual(state['status'], '调度停止')
+                self.assertNotIn('canary', str(state))
+                self.assertFalse(snapshot()['accounts'][0]['schedulable'])
+            finally:
+                release.set()
+            updated = pending.result(timeout=2)['accounts'][0]
+        self.assertFalse(updated['schedulable'])
+        self.assertEqual(updated['cache_hit_rate_1h'], 75.0)
+        self.assertIsNotNone(snapshot()['accounts'][0]['schedulable'])
+        self.assertEqual(self.collect.call_count, 2)
+        enabled = account_monitor.update_account({'id': 3, 'schedulable': True, 'status': 'active'})
+        self.assertEqual(enabled['status'], '状态待确认')
+
+    def test_bad_upstream_preserves_stale_data_with_sanitized_error_and_backoff(self):
+        snapshot()
+        self.clock.return_value += 61
+        self.collect.side_effect = HTTPError('https://hidden.test', 403, 'private canary', {}, None)
+        with self.assertLogs(level='WARNING') as captured:
+            stale = snapshot(force=True)
+        self.assertTrue(stale['stale'])
+        self.assertEqual(stale['accounts'], [self.row])
+        self.assertIn('HTTP 403', stale['warning'])
+        self.assertNotIn('canary', str(stale) + str(captured.output))
+        self.assertTrue(snapshot()['stale'])
+        self.assertEqual(self.collect.call_count, 2)
+        self.wall.return_value += 24 * 3600
+        with self.assertRaisesRegex(account_monitor.SnapshotUnavailable, '上次快照已过期'):
+            snapshot()
+
+    def test_cold_failure_is_safe_and_backed_off(self):
+        self.collect.side_effect = RuntimeError('private canary')
+        with self.assertLogs(level='WARNING'), self.assertRaises(account_monitor.SnapshotUnavailable) as raised:
+            snapshot()
+        self.assertNotIn('canary', str(raised.exception))
+        with self.assertRaises(account_monitor.SnapshotUnavailable):
+            snapshot(force=True)
+        self.collect.assert_called_once()
+
+    def test_unknown_readback_deactivates_cached_control_until_verified(self):
+        self.row['cache_hit_rate_1h'] = 72.0
+        snapshot()
+        self.assertIsNone(account_monitor.mark_schedule_unknown(3)['schedulable'])
+        row = snapshot()['accounts'][0]
+        self.assertIsNone(row['schedulable'])
+        self.assertFalse(row['healthy'])
+        self.assertEqual(row['cache_hit_rate_1h'], 72.0)
+        raw = {'id': 3, 'schedulable': True, 'status': 'active'}
+        self.assertEqual(account_monitor.update_account(raw, {'is_rate_limited': True})['status'], '429 / 限流')
+        self.assertEqual(account_monitor.update_account(raw, {'is_available': True})['status'], '正常')
+        self.assertEqual(snapshot()['accounts'][0]['status'], '正常')
+        self.collect.assert_called_once()
+        for invalid_id in (True, 0, '3'):
+            with self.subTest(invalid_id=invalid_id), self.assertRaises(ValueError):
+                account_monitor.update_account({**raw, 'id': invalid_id})
+            with self.assertRaises(ValueError):
+                account_monitor.mark_schedule_unknown(invalid_id)
+
+    def test_concurrent_cold_requests_share_one_collection(self):
+        started, another_waiter, release = Event(), Event(), Event()
+
+        def delayed():
+            started.set()
+            if not release.wait(3):
+                raise AssertionError('refresh did not complete')
+            return self.result
+
+        def enter_again():
+            another_waiter.set()
+            return snapshot(force=True)
+
+        self.collect.side_effect = delayed
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(snapshot)
+            self.assertTrue(started.wait(2))
+            second = pool.submit(enter_again)
+            try:
+                self.assertTrue(another_waiter.wait(2))
+            finally:
+                release.set()
+            self.assertIs(first.result(timeout=2), second.result(timeout=2))
+        self.collect.assert_called_once()
+
+    def test_requires_https_or_loopback_and_disables_redirects(self):
+        with patch.dict(os.environ, {'SUB2API_ADMIN_API_KEY': 'unused', 'SUB2API_BASE_URL': 'http://remote.test'}):
+            with self.assertRaises(account_monitor.SnapshotUnavailable):
+                account_monitor._config()
+            os.environ['SUB2API_BASE_URL'] = 'http://127.0.0.1:8080'
+            self.assertEqual(account_monitor._config()[0], 'http://127.0.0.1:8080')
+        self.assertIsNone(account_monitor._NoRedirect().redirect_request(None, None, 302, '', {}, 'https://other.test'))
+
+    def test_response_size_limit_applies_after_decompression(self):
+        response = BytesIO(gzip.compress(b' ' * 1024))
+        response.headers = {'Content-Encoding': 'gzip'}
+        opener = Mock()
+        opener.open.return_value = response
+        with patch('account_monitor.RESPONSE_LIMIT', 32), self.assertRaises(ValueError):
+            _get(opener, 'https://test.example', 'unused', '/account')
+
+    def test_partial_account_pages_and_duplicate_ids_fail_closed(self):
+        for data in ({'items': [{'id': 1}], 'total': 2, 'pages': 1},
+                     {'items': [{'id': 1}, {'id': 1}], 'total': 2, 'pages': 1}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                list(account_monitor._directory(lambda *args: data, '/accounts', 'accounts'))
+        with patch('account_monitor._get', return_value={'items': [], 'pages': 2}), self.assertRaises(ValueError):
+            _cache_stats(None, 'https://test.example', 'unused', datetime.now(timezone.utc))
+
+    def test_unknown_and_non_scalar_values_are_not_projected(self):
+        row = normalize({'id': 7, 'status': 'active', 'name': {'access_token': 'private canary'},
+                         'schedulable': 'false', 'credentials': {'email': {'value': 'private canary'}}},
+                        {'account_id': 7})
+        self.assertNotIn('private canary', str(row))
+        self.assertNotIn('platform', row)
+        self.assertNotIn('type', row)
+        self.assertEqual(row['status'], '状态待确认')
+        self.assertIsNone(row['schedulable'])
+
+
+if __name__ == '__main__':
+    unittest.main()
