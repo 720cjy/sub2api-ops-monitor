@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -30,6 +30,11 @@ OVERLOAD_STATS_TIMEOUT = 15 * 60
 RESPONSE_LIMIT = 8 * 1024 * 1024
 DAILY_LOG_LIMIT = 16_384
 DAILY_ATTEMPT_CACHE_LIMIT = 32_768
+# Stock Sub2API v0.2.27 limits an Admin Key to 240 general panel requests/min.
+# The optional statistics yield above this local watermark. Other readers do
+# not wait on this gate; some capacity is reserved for their bursts.
+OVERLOAD_SHARED_WINDOW_SECONDS = 60
+OVERLOAD_SHARED_REQUEST_BUDGET = 180
 OVERLOAD_MARKERS = ('server_is_overloaded', 'our servers are currently overloaded')
 _condition = threading.Condition()
 _refreshing = False
@@ -40,6 +45,36 @@ _daily_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='monitor-over
 _daily_future = None
 _daily_scope = None
 _daily_started = 0.0
+
+
+class _AdminReadMeter:
+    """Count the same process' requests without retaining identities or payloads."""
+
+    def __init__(self):
+        self.recent = deque(maxlen=OVERLOAD_SHARED_REQUEST_BUDGET)
+        self.lock = threading.Lock()
+
+    def note(self):
+        with self.lock:
+            self.recent.append(time.monotonic())
+
+    def reserve_background(self):
+        with self.lock:
+            now = time.monotonic()
+            while self.recent and self.recent[0] <= now - OVERLOAD_SHARED_WINDOW_SECONDS:
+                self.recent.popleft()
+            if len(self.recent) >= self.recent.maxlen:
+                return self.recent[0] + OVERLOAD_SHARED_WINDOW_SECONDS
+            self.recent.append(now)
+            return None
+
+
+_admin_read_meter = _AdminReadMeter()
+
+
+def note_admin_request():
+    """Register a normal read or write without delaying it."""
+    _admin_read_meter.note()
 
 
 class SnapshotUnavailable(RuntimeError):
@@ -215,8 +250,13 @@ class _DailyOverloadReader:
                     raise TimeoutError('上游尝试统计采样超时')
                 delay = self.next_request - now
                 if delay <= 0:
-                    self.next_request = now + 0.6
-                    return min(25, self.deadline - now)
+                    resume = _admin_read_meter.reserve_background()
+                    if resume is None:
+                        self.next_request = now + 0.6
+                        return min(25, self.deadline - now)
+                    if resume >= self.deadline:
+                        raise TimeoutError('管理接口共享读取预算已用完')
+                    delay = resume - now
             time.sleep(delay)
 
     @staticmethod
@@ -290,6 +330,7 @@ def _cache_stats(opener, base, key, end):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('缓存命中率采样超时')
+        note_admin_request()
         data = _get(opener, base, key, '/api/v1/admin/usage', {**params, 'page': page}, timeout=remaining)
         items = data['items']
         if not isinstance(items, list):
@@ -570,6 +611,7 @@ def _collect():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('账号目录采集超时')
+        note_admin_request()
         return _get(opener, base, key, path, params, timeout=min(15, remaining))
 
     def availability():
