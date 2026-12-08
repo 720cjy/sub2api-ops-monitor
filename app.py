@@ -328,6 +328,8 @@ class Client:
         last_error = None
         for attempt in range(2):
             try:
+                if self.api_key and self.base_url == BASE_URL and self.api_key == API_KEY:
+                    account_monitor.note_admin_request()
                 return opener.open(request, timeout=TIMEOUT)
             except urllib.error.HTTPError:
                 raise

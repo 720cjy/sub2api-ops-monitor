@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+import account_monitor
 from account_monitor import _DailyOverloadReader, _daily_overload, _overload_successes
 
 
@@ -30,6 +31,45 @@ class OverloadSuccessTests(unittest.TestCase):
 
 
 class DailyOverloadReaderTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(account_monitor, '_admin_read_meter', account_monitor._AdminReadMeter()))
+
+    def test_background_yields_to_ordinary_requests_at_shared_watermark(self):
+        now = 100.
+        starts = []
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def get(*args, **kwargs):
+            starts.append(now)
+            return {}
+
+        with patch('account_monitor.time.monotonic', side_effect=lambda: now), \
+             patch('account_monitor.time.sleep', side_effect=advance), patch('account_monitor._get', side_effect=get):
+            for _ in range(account_monitor.OVERLOAD_SHARED_REQUEST_BUDGET):
+                account_monitor.note_admin_request()
+            reader = _DailyOverloadReader(None, 'https://example.test', '')
+            reader.get('/failures')
+            reader.get('/success')
+        self.assertEqual(starts, [160., 160.6])
+
+    def test_foreground_remains_immediate_and_sliding_budget_keeps_recent_burst(self):
+        with patch.object(account_monitor, 'OVERLOAD_SHARED_REQUEST_BUDGET', 3), \
+             patch('account_monitor.time.monotonic', return_value=5) as clock:
+            meter = account_monitor._AdminReadMeter()
+            for _ in range(3):
+                meter.note()
+            clock.return_value = 10
+            meter.note()
+            self.assertEqual(clock.return_value, 10)
+            self.assertEqual(meter.reserve_background(), 65)
+            clock.return_value = 65
+            self.assertIsNone(meter.reserve_background())
+            self.assertIsNone(meter.reserve_background())
+            self.assertEqual(meter.reserve_background(), 70)
+
     def test_both_daily_collections_use_one_gate(self):
         with patch('account_monitor._overload_successes', return_value={'42': 1}) as successes, \
              patch('account_monitor._overload_failures', return_value={}) as failures:

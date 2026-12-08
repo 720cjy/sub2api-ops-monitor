@@ -1,4 +1,3 @@
-from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import gzip
@@ -84,6 +83,18 @@ class AccountMonitorTests(unittest.TestCase):
         self.assertEqual(normalize(self.account)['proxy_name'], '')
         row = normalize(self.account, {}, {'name': 'Current IP', 'expires_at': 2000000000})
         self.assertEqual(row['proxy_name'], 'Current IP')
+
+    def test_scoped_directory_preserves_visible_ids_and_unknown_proxy(self):
+        row = normalize({'id': 1, 'group_ids': [3, 3, 6, -1, True]})
+        self.assertEqual(row['groups'], ['#3', '#6'])
+        self.assertEqual(row['groups_scope'], 'visible')
+        self.assertEqual(row['proxy_state'], 'unknown')
+        row = normalize({'id': 1, 'group_ids': []})
+        self.assertEqual(row['groups_scope'], 'visible')
+        self.assertEqual(row['groups'], [])
+        row = normalize({'id': 1, 'groups': [], 'proxy_id': None})
+        self.assertEqual(row['groups_scope'], 'full')
+        self.assertEqual(row['proxy_state'], 'not_configured')
         self.assertNotIn('127.0.0.2', str(row))
 
     def test_hourly_cache_rate_uses_weighted_tokens_across_midnight(self):
@@ -131,7 +142,8 @@ class AccountMonitorTests(unittest.TestCase):
 
 class OverloadRateTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(account_monitor, '_attempt_detail_cache', OrderedDict()))
+        self.enterContext(patch.object(account_monitor, '_attempt_detail_cache', account_monitor._AttemptDetailCache()))
+        self.enterContext(patch.dict(os.environ, {'OPS_ACCOUNT_OVERLOAD_ENABLED': 'true'}))
         self.enterContext(patch.object(account_monitor, '_daily_future', None))
         self.enterContext(patch.object(account_monitor, '_daily_scope', None))
         self.enterContext(patch.object(account_monitor, '_snapshot', None))
@@ -182,6 +194,52 @@ class OverloadRateTests(unittest.TestCase):
             later = account_monitor._overload_failures(None, 'https://example.test', 'unused', window_end)
             self.assertEqual(later, {'9': {'failed': 1, 'overloaded': 1}})
             self.assertEqual(len(detail_reads), 2)
+
+    def test_partial_cold_scan_retains_more_than_old_cache_and_only_reads_remaining(self):
+        import threading
+
+        end = datetime(2026, 12, 7, 10, tzinfo=timezone.utc)
+        stamp = (end - timedelta(minutes=30)).isoformat()
+        listing = [{'id': i} for i in range(1, 1601)]
+        detail_ids = set()
+        budget = 1300
+        lock = threading.Lock()
+
+        def read(path, params=None):
+            if params:
+                start = (params['page'] - 1) * 500
+                return {'items': listing[start:start+500], 'total': len(listing), 'pages': 4}
+            i = int(path.rsplit('/', 1)[-1])
+            with lock:
+                if len(detail_ids) >= budget:
+                    raise TimeoutError('simulated collection budget')
+                self.assertNotIn(i, detail_ids)
+                detail_ids.add(i)
+            return {'id': i, 'created_at': stamp, 'account_id': 1,
+                    'upstream_status_code': 503, 'upstream_error_message': 'server_is_overloaded'}
+
+        with self.assertRaises(TimeoutError):
+            account_monitor._overload_failures(None, 'https://example.test', 'unused', end, read=read)
+        first = detail_ids.copy()
+        self.assertEqual(len(first), 1300)
+        detail_ids.clear()
+        budget = 300
+        result = account_monitor._overload_failures(
+            None, 'https://example.test', 'unused', end + timedelta(hours=1), read=read)
+        self.assertFalse(first & detail_ids)
+        self.assertEqual(len(detail_ids), 300)
+        self.assertEqual(result['1'], {'failed': 1600, 'overloaded': 1600})
+
+    def test_detail_cache_bounds_both_attempt_count_and_rows(self):
+        cache = account_monitor._AttemptDetailCache()
+        with patch.object(account_monitor, 'DAILY_LOG_LIMIT', 2), patch.object(account_monitor, 'DAILY_ATTEMPT_CACHE_LIMIT', 3):
+            cache.remember(b'site', 1, 0, [None, None])
+            cache.remember(b'site', 2, 0, [None, None])
+            self.assertEqual(cache.partition(b'site', {1, 2}, 0)[1], [1])
+            cache.remember(b'site', 3, 0, [])
+            cache.remember(b'site', 4, 0, [])
+            self.assertEqual(cache.partition(b'site', {2, 3, 4}, 0)[1], [2])
+            self.assertEqual(cache.attempts, 0)
 
     def test_detail_fallback_requires_an_explicit_upstream_status(self):
         end = datetime(2026, 12, 2, 0, 30, tzinfo=timezone.utc)

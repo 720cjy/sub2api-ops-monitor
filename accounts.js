@@ -4,7 +4,7 @@ let accounts=[], updated="", warning="", cacheSampled="";
 let schedulingEnabled = false;
 const schedulePending = new Set();
 const scheduleUncertain = new Map();
-let overloadSampled = '', overloadPending = false;
+let overloadSampled = '', overloadPending = false, overloadEnabled = false;
 const el = id => document.getElementById(id);
 function esc(value){return String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
 function daysLeft(a){const n=Date.parse(a.expires_at||'');return Number.isFinite(n)?(n-Date.now())/86400000:null;}
@@ -112,6 +112,7 @@ function cacheRateCell(account) {
 }
 
 function overloadRateCell(account) {
+  if (!overloadEnabled) return '<span class="muted">未启用</span>';
   const rate = account.overload_503_rate_24h;
   const sample = account.overload_503_sample_24h;
   if (!sample) return '<span class="muted">'+(overloadPending ? '采集中…' : '统计未取得')+'</span>';
@@ -209,12 +210,15 @@ el('rows').addEventListener('click', async event => {
 });
 
 function renderRow(account) {
+  const noGroup = account.groups_scope === 'full' ? '未分组'
+    : account.groups_scope === 'visible' ? '无可见分组' : '分组信息不可见';
   const groups = (account.groups || []).map(group => '<span class="group">'+esc(group)+'</span>').join('')
-    || '<span class="muted">未分组</span>';
+    || '<span class="muted">'+noGroup+'</span>';
+  const proxyLabel = account.proxy_name || (account.proxy_state === 'not_configured' ? '未配置 IP' : '代理信息不可见');
   const proxyTime = account.proxy_name
     ? '<small class="remaining '+(proxyExpiring(account)?'danger':'')+'">'+esc(remaining(account))+'</small>' : '';
   return '<tr><td class="identity"><strong>'+esc(account.name)+'</strong><small>'+esc(account.email||'邮箱未提供')+
-    '</small><small>IP：'+esc(account.proxy_name||'未配置 IP')+'</small>'+proxyTime+'</td>'+
+    '</small><small>IP：'+esc(proxyLabel)+'</small>'+proxyTime+'</td>'+
     '<td class="schedule-cell">'+statusPill(account.status_category||'error', account.status || '未知')+scheduleControl(account)+'</td><td><div class="groups">'+groups+
     '</div></td><td>'+quotaCell(account)+'</td><td class="expiry '+(expiring(account)?'danger':'')+'">'+esc(expiry(account))+
     '</td><td class="rate-column">'+cacheRateCell(account)+'</td><td class="rate-column">'+overloadRateCell(account)+'</td></tr>';
@@ -344,6 +348,7 @@ function applySnapshot(snapshot, serverDate) {
   warning = snapshot.warning || (snapshot.stale ? '采集失败，正在显示上次快照' : '');
   cacheSampled = snapshot.cache_sampled_at || '';
   overloadPending = snapshot.overload_503_pending === true;
+  overloadEnabled = snapshot.overload_503_enabled === true;
   overloadSampled = snapshot.overload_503_sampled_at || '';
   nextRefresh = now + (age < monitorRefreshInterval ? monitorRefreshInterval - age : retryInterval);
   pollDelay = pollInterval;
@@ -358,6 +363,7 @@ function discardSnapshot(message) {
   cacheSampled = '';
   overloadSampled = '';
   overloadPending = false;
+  overloadEnabled = false;
   schedulingEnabled = false;
   scheduleUncertain.clear();
   el('schedule-notice').hidden = true;

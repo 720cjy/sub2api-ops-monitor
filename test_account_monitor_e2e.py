@@ -51,11 +51,12 @@ class SyntheticAPI(ThreadingHTTPServer):
         self.fail_readback = False
         self.fail_next_detail = False
         self.accounts_down = False
+        self.groups_denied = False
 
     def accounts(self):
         return [{"id": i, "name": name, "status": "active", "platform": "openai", "type": "oauth",
-                 "schedulable": self.schedulable[i], "groups": [{"id": 4, "name": "Fixture group"}],
-                 "group_ids": [4], "proxy_id": 3, "extra": {"codex_7d_used_percent": 43},
+                 "schedulable": self.schedulable[i],
+                 "group_ids": [4], "extra": {"codex_7d_used_percent": 43},
                  "credentials": {"email": f"fixture{i}@example.invalid", "refresh_token": PRIVATE_FIELD}}
                 for i, name in ((21, "Fixture active"), (22, "Fixture paused"))]
 
@@ -100,6 +101,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 return 503, {}
             return 200, next(a for a in server.accounts() if a["id"] == int(path.split("/")[1]))
         if path == "groups":
+            if server.groups_denied:
+                return 403, {}
             return 200, page([{"id": 4, "name": "Fixture group"}])
         if path == "proxies":
             return 200, page([{"id": 3, "name": "Fixture proxy", "password": PRIVATE_FIELD}])
@@ -144,7 +147,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def running_monitor(*, feature=True, scheduling=False):
+def running_monitor(*, feature=True, scheduling=False, overload=True):
     with SyntheticAPI() as upstream, tempfile.TemporaryDirectory() as temp:
         thread = threading.Thread(target=upstream.serve_forever, daemon=True)
         thread.start()
@@ -156,6 +159,7 @@ def running_monitor(*, feature=True, scheduling=False):
             "OPS_MONITOR_PORT": str(port), "OPS_MONITOR_BIND_HOST": "127.0.0.1",
             "SUB2API_BASE_URL": f"http://127.0.0.1:{upstream.server_port}", "SUB2API_ADMIN_API_KEY": TEST_KEY,
             "OPS_AUDIT_PROXY_SECRET": IDENTITY["X-Ops-Proxy-Secret"], "OPS_ACCOUNT_MONITOR_ENABLED": str(feature),
+            "OPS_ACCOUNT_OVERLOAD_ENABLED": str(overload),
             "AUTO_ROTATION_STATE_FILE": str(Path(temp) / "rotation.json"), "AUTO_ROTATION_ENABLED": "false",
             "POLL_INTERVAL_SECONDS": "5",
         }
@@ -218,12 +222,17 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.1)
             self.assertFalse(value["scheduling_enabled"])
+            self.assertTrue(value["overload_503_enabled"])
             token = re.search(r'<meta name="ops-write-token" content="([^"]+)"', html).group(1)
             auth = {**IDENTITY, "Origin": base, "X-Ops-Token": token}
             self.assertEqual(fetch(base + "/api/accounts/21/schedulable", headers=auth,
                                    data={"schedulable": False, "expected": True})[0], 403)
             rows = {row["id"]: row for row in value["accounts"]}
             self.assertEqual(rows[21]["status"], "正常")
+            self.assertEqual(rows[21]["groups"], ["Fixture group"])
+            self.assertEqual(rows[21]["groups_scope"], "visible")
+            self.assertEqual(rows[21]["proxy_state"], "unknown")
+            self.assertEqual(upstream.calls["proxies"], 0)
             self.assertEqual(rows[22]["status"], "调度停止")
             self.assertEqual(rows[21]["cache_hit_rate_1h"], 80)
             self.assertEqual(rows[21]["overload_503_rate_24h"], 25)
@@ -245,6 +254,29 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertEqual(fetch(base + path, headers=IDENTITY)[0], 404)
             self.assertEqual(upstream.calls["ops/account-availability"], 0)
             self.assertFalse(upstream.write_log)
+
+    def test_overload_off_does_not_collect_daily_but_keeps_hourly_cache(self):
+        with running_monitor(overload=False) as (base, upstream):
+            status, _, raw = fetch(base + "/api/accounts", headers=IDENTITY)
+            self.assertEqual(status, 200, raw)
+            snap = json.loads(raw)
+            row = next(r for r in snap["accounts"] if r["id"] == 21)
+            self.assertEqual(row["cache_hit_rate_1h"], 80)
+            self.assertIsNone(row["overload_503_rate_24h"])
+            self.assertFalse(snap["overload_503_enabled"])
+            self.assertFalse(snap["overload_503_pending"])
+            self.assertEqual(upstream.daily_windows, [])
+            self.assertEqual(upstream.calls["ops/upstream-errors/99"], 0)
+
+    def test_group_names_denied_uses_visible_ids(self):
+        with running_monitor(overload=False) as (base, upstream):
+            upstream.groups_denied = True
+            status, _, raw = fetch(base + "/api/accounts", headers=IDENTITY)
+            self.assertEqual(status, 200, raw)
+            snap = json.loads(raw)
+            self.assertEqual(snap["accounts"][0]["groups"], ["#4"])
+            self.assertEqual(snap["accounts"][0]["groups_scope"], "visible")
+            self.assertIn("HTTP 403", snap["warning"])
 
     def test_opt_in_schedule_and_upstream_readback(self):
         with running_monitor(scheduling=True) as (base, upstream):
