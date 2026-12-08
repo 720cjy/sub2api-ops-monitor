@@ -1,6 +1,7 @@
 name: Monitor release CI
 
 on:
+  pull_request:
   push:
     tags:
       - 'monitor-v*'
@@ -15,11 +16,12 @@ defaults:
 
 jobs:
   release:
-    if: startsWith(github.ref, 'refs/tags/monitor-v')
     runs-on: ubuntu-24.04
+    env:
+      IMAGE_TAG: ${{ startsWith(github.ref, 'refs/tags/monitor-v') && github.ref_name || github.sha }}
     timeout-minutes: 12
     steps:
-      - name: Check out the release tag
+      - name: Check out the candidate revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -28,6 +30,7 @@ jobs:
         run: |
           python3 -B -m unittest -q
           python3 -B -c 'import pathlib,re; print("\n".join(re.findall(r"<script[^>]*>(.*?)</script>", pathlib.Path("index.html").read_text(), re.S)))' | node --check
+          for script in quality.js accounts.js monitor-shell.js; do node --check "$script"; done
 
       - name: Check Compose configuration
         env:
@@ -40,7 +43,7 @@ jobs:
 
       - name: Build and check the release image
         run: |
-          image="sub2api-ops-monitor:$GITHUB_REF_NAME"
+          image="sub2api-ops-monitor:$IMAGE_TAG"
           docker build --platform linux/amd64 --network none --file Dockerfile.release --tag "$image" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$GITHUB_REF_NAME" .
@@ -52,9 +55,15 @@ jobs:
             --env OPS_AUDIT_PROXY_SECRET=synthetic-only-at-least-32-characters \
             -i "$image" python -B - < .github/scripts/smoke_release.py
 
+          docker run --rm --pull never --network none --read-only --cap-drop ALL \
+            --pids-limit 64 --memory 128m --tmpfs /tmp:rw,nosuid,nodev,size=8m,mode=1777 \
+            --mount "type=bind,src=$PWD/test_account_monitor_e2e.py,dst=/app/test_account_monitor_e2e.py,readonly" \
+            "$image" python -B -m unittest -q test_account_monitor_e2e
+
       - name: Package the tested image
+        if: startsWith(github.ref, 'refs/tags/monitor-v')
         run: |
-          image="sub2api-ops-monitor:$GITHUB_REF_NAME"
+          image="sub2api-ops-monitor:$IMAGE_TAG"
           package="$RUNNER_TEMP/monitor-release"
           mkdir -p "$package"
           docker image save "$image" | gzip -1 > "$package/monitor-amd64.tar.gz"
@@ -63,6 +72,7 @@ jobs:
           (cd "$package" && sha256sum monitor-amd64.tar.gz > SHA256SUMS)
 
       - name: Upload the release image
+        if: startsWith(github.ref, 'refs/tags/monitor-v')
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ github.ref_name }}-amd64

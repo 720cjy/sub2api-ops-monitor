@@ -15,6 +15,8 @@
 
 ## 3. CI 与镜像交付
 
+PR 或手动选择候选分支运行 `Monitor release CI`，会验证代码并在隔离的 Linux AMD64 发布镜像中运行账号 Monitor 和原运维功能的验收。镜像打包与上传只在发布标签上执行。
+
 1. 推送 `monitor-v*` Tag 后，GitHub Actions 读取该 Tag 的源码，执行单元测试、JavaScript 和 Compose 检查，构建 Linux AMD64 镜像，再在禁外网的容器中用合成数据验收。通过后由 CI 打包镜像、源码提交、镜像 ID 和归档校验值。 [发布工作流](../.github/workflows/monitor-ci.yml)
 2. 交付时核对 **Tag、提交、CI 运行和镜像 ID** 一一对应，镜像归档校验通过。独立环境验收和生产使用同一份已验收产物。当前 CI 产物保留 14 天。若需要从 Tag 重建，重新核对产物和验收结果。
 
