@@ -667,15 +667,37 @@ def candidate_available(account: dict[str, Any], model: str, current: float) -> 
             parsed = parse_time(value)
             if parsed is None or parsed > current:
                 return False
-    if account.get("auto_pause_on_expired") is True:
-        expiry = parse_time(account.get("expires_at"))
+    raw_expiry = account.get("expires_at", "")
+    # Sub2API returns Unix seconds, or explicit null for an account without expiry.
+    # Restricted detail responses can expose the deadline but omit the pause policy.
+    check_expiry = account.get("auto_pause_on_expired", "expires_at" in account)
+    if check_expiry is not False and raw_expiry is not None:
+        if type(raw_expiry) is int:
+            try:
+                expiry = datetime.fromtimestamp(raw_expiry, timezone.utc).timestamp()
+            except (OverflowError, OSError, ValueError):
+                return False
+        else:
+            expiry = parse_time(raw_expiry)
         if expiry is None or expiry <= current:
             return False
-    blocked = account.get("model_rate_limits") or {}
-    if isinstance(blocked, dict) and model in blocked:
-        until = parse_time(blocked[model])
-        if until is None or until > current:
+    extra = account.get("extra")
+    if extra is not None and not isinstance(extra, dict):
+        return False
+    credentials = account.get("credentials") or {}
+    mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
+    mapped = mapping.get(model) if isinstance(mapping, dict) else None
+    model_keys = {model, mapped} if isinstance(mapped, str) else {model}
+    for limits in (account.get("model_rate_limits"), (extra or {}).get("model_rate_limits")):
+        if limits is None:
+            continue
+        if not isinstance(limits, dict):
             return False
+        for name in model_keys.intersection(limits):
+            value = limits[name]
+            until = parse_time(value.get("rate_limit_reset_at") if isinstance(value, dict) else value)
+            if until is None or until > current:
+                return False
     return True
 
 
@@ -1219,10 +1241,7 @@ class RotationStore:
                             self.seen_error_ids[key] = current
                         continue
                     try:
-                        scope = [str(error.get(k) or "") for k in ("platform", "group_id", "model")]
-                        excluded = set(self.recent_failures.get(json.dumps(scope), {}))
-                        excluded.update(self.recent_failures.get(json.dumps([*scope[:2], ""]), {}))
-                        self.handle_error(client, error, accounts, current, excluded)
+                        self.handle_error(client, error, accounts, current)
                         if alias and error_dedup_id(error) in self.seen_error_ids:
                             if error.get("attempt_id"):
                                 self.seen_error_ids[alias] = current
@@ -1338,49 +1357,67 @@ class RotationStore:
             if group_number in group_ids_for(member)
         }
         production_total = len(production | quarantined)
-        all_abnormal = bool(production) and production <= (excluded_accounts or set())
         cap_reached = account_id not in quarantined and len(quarantined) >= int(production_total * MAX_QUARANTINE_RATIO)
         model = str(error.get("model") or "")
+        scope = [str(error.get("platform") or ""), group_id]
         excluded = set(excluded_accounts or ())
-        excluded.update(member_id for member_id, gid in uncertain_members if gid == group_number)
+        excluded.update(self.recent_failures.get(json.dumps([*scope, ""]), {}))
+        model_failures = set(self.recent_failures.get(json.dumps([*scope, model]), {}))
+        all_abnormal = bool(production) and production <= (excluded | model_failures)
+        excluded.update(quarantined)
+        if not STOCK_ROTATION:
+            excluded.update(model_failures)
         required_models = stock_models(account) if STOCK_ROTATION else set()
         if STOCK_ROTATION and model not in required_models:
             self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对账号模型映射"))
             return
-        model_counts = dict.fromkeys(required_models, 0)
-        remaining = 0
+        group_status = f"分组 {production_total} 个账号，已静置 {len(quarantined)} 个"
+        if all_abnormal or cap_reached:
+            guard = "全账号异常" if all_abnormal else "80% 静置上限"
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
+                                    reason=f"{guard}，{group_status}"))
+            return
+        model_counts = dict.fromkeys(required_models if STOCK_ROTATION else [model], 0)
+        unreadable = 0
         if model:
             for member_id, member in accounts.items():
-                if member_id == account_id or member_id in excluded or group_number not in group_ids_for(member) or (member_id, group_number) in uncertain_members:
+                if member_id == account_id or member_id in excluded or group_number not in group_ids_for(member):
                     continue
                 if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
                     continue
                 try:
                     member = read_account(client, member_id)
                 except APIError:
+                    unreadable += 1
                     continue
                 accounts[member_id] = member
                 if group_number not in group_ids_for(member):
                     continue
                 if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
                     continue
-                if not candidate_available(member, model, current):
-                    continue
                 if STOCK_ROTATION:
                     for name in stock_models(member) & required_models:
-                        model_scope = json.dumps([str(error["platform"]), str(group_id), name])
+                        model_scope = json.dumps([*scope, name])
                         if (member_id not in self.recent_failures.get(model_scope, {})
                                 and candidate_available(member, name, current)):
                             model_counts[name] += 1
-                    remaining = min(model_counts.values(), default=0)
-                else:
-                    remaining += 1
-                if remaining >= MIN_GROUP_MODEL_CAPACITY:
+                elif candidate_available(member, model, current):
+                    model_counts[model] += 1
+                if min(model_counts.values()) >= MIN_GROUP_MODEL_CAPACITY:
                     break
-        if all_abnormal or cap_reached or remaining < MIN_GROUP_MODEL_CAPACITY:
-            guard = "全账号异常" if all_abnormal else "80% 静置上限" if cap_reached else "目标分组可用容量不足"
+        limiting_model = min(sorted(model_counts), key=model_counts.get)
+        remaining = model_counts[limiting_model]
+        if remaining < MIN_GROUP_MODEL_CAPACITY:
+            guard = "目标分组可用容量不足"
+            if model:
+                label = redact_text(limiting_model)[:120]
+                reason = f"移出后模型 {label} 可确认的备用账号 {remaining} 个，至少需要 {MIN_GROUP_MODEL_CAPACITY} 个"
+            else:
+                reason = "错误记录缺少模型，无法核对备用账号"
+            if unreadable:
+                reason += f"，另有 {unreadable} 个账号详情读取失败"
             self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
-                                    reason=f"{guard}，已静置 {len(quarantined)}/{production_total} 个账号"))
+                                    reason=f"{reason}（{group_status}）"))
             return
 
         self.check_support(client)
@@ -2365,6 +2402,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(200, page.encode(), "text/html; charset=utf-8", {"Content-Security-Policy": policy})
         if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts":
             return self.send_accounts()
+        cards = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and cards:
+            status, result = account_monitor.query_reset_cards(int(cards[1]))
+            return self.send_json(status, result)
         if parsed.path == "/health":
             health = store.health()
             return self.send_json(200 if health["ok"] else 503, health)

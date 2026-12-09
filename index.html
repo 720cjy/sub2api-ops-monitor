@@ -4,7 +4,16 @@
 .sync-sources{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px}
 .sync-source{border:1px solid var(--line);border-radius:8px;padding:5px 9px;background:var(--panel);font-size:12px}
 .metric-note{display:block;margin-top:6px;font-size:11px;color:var(--muted)}
-.rotation-log .rotation-decision{white-space:normal;min-width:142px}
+.table.rotation-log{table-layout:fixed;min-width:850px}
+.rotation-log th,.rotation-log td{padding:10px 7px;white-space:normal;overflow-wrap:anywhere}
+.rotation-log th:is(:nth-child(1),:nth-child(2),:nth-child(7)){width:90px}
+.rotation-log th:nth-child(3){width:96px}
+.rotation-log th:nth-child(4){width:18%}
+.rotation-log th:nth-child(5){width:110px}
+.rotation-log th:nth-child(6){width:69px}
+.rotation-log td:nth-child(3),.rotation-log .error-detail{min-width:0}
+.rotation-log .event-date,.rotation-log .event-group{display:block}
+.rotation-log .event-actor{display:block;margin-top:3px;color:var(--muted)}
 </style><link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script></head><body><aside class="hub-nav">
   <span class="hub-brand">Sub2API 工作台</span>
   <nav aria-label="监控模式">
@@ -121,21 +130,35 @@ function collectStrategies() {
 }
 
 for (const id of ['probe-enabled','probe-model']) $(id).addEventListener('change', beginSettings);
+function rotationTime(value) {
+  return time(value).replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/, '<span class="event-date">$1</span>$2');
+}
+function rotationReason(event) {
+  const reason = event.reason || event.guard;
+  if (event.action === 'guard_blocked') {
+    const oldCapacity = /^目标分组可用容量不足，已静置 (\d+)\/(\d+) 个账号$/.exec(reason);
+    if (oldCapacity) return `未能确认足够的备用账号（分组 ${oldCapacity[2]} 个账号，已静置 ${oldCapacity[1]} 个）。旧日志未记录模型及备用数量。`;
+  }
+  return reason;
+}
 function rotationEvents(events) {
   const page = pageRows(events || [], 'rotationLog');
   if (!page.length) return '<tr><td colspan="8" class="empty">暂无静置事件</td></tr>';
   return page.map(event => {
     const tier = event.error_count ? `第 ${event.error_count} 次错误` : '';
     const level = event.cooldown_level ? `第 ${event.cooldown_level} / ${event.cooldown_levels} 档` : '';
+    const duration = event.action === 'guard_blocked' ? '未静置' : event.duration_seconds ? hoursDuration(event.duration_seconds) : '—';
+    const account = event.account_name || event.account_id;
+    const group = event.group_name || event.group_id;
     return `<tr>
-      <td class="time">${time(event.at)}</td>
-      <td class="time">${time(event.error_at)}</td>
+      <td class="time">${rotationTime(event.at)}</td>
+      <td class="time">${rotationTime(event.error_at)}</td>
       <td><span class="action-tag ${esc(event.action || '')}">${esc(rotationAction(event.action))}</span></td>
-      <td>${text([event.account_name || event.account_id, event.group_name || event.group_id].filter(Boolean).join(' / '))}</td>
+      <td>${text(account || group)}${account && group ? `<span class="event-group muted">${text(group)}</span>` : ''}</td>
       <td class="rotation-decision">${text(event.strategy_name || event.strategy_id)}<br><span class="muted">${esc([tier, level].filter(Boolean).join(' · '))}</span></td>
-      <td>${event.duration_seconds ? hoursDuration(event.duration_seconds) : '—'}</td>
-      <td class="time">${time(event.restore_at || event.recovered_at)}</td>
-      <td class="code error-detail">${text(event.reason)}<small>${esc(event.actor||'自动轮换')} ${esc(event.operation_id||'')}</small>${event.before!==undefined?`<details><summary>查看变更</summary>${esc(JSON.stringify(event.before))} → ${esc(JSON.stringify(event.after))}</details>`:''}</td>
+      <td>${duration}</td>
+      <td class="time">${rotationTime(event.restore_at || event.recovered_at)}</td>
+      <td class="code error-detail">${text(rotationReason(event))}<small class="event-actor">操作人 · ${esc(event.actor||'自动轮换')} ${esc(event.operation_id||'')}</small>${event.before!==undefined?`<details><summary>查看变更</summary>${esc(JSON.stringify(event.before))} → ${esc(JSON.stringify(event.after))}</details>`:''}</td>
     </tr>`;
   }).join('');
 }

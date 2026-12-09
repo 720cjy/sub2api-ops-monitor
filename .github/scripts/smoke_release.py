@@ -16,6 +16,7 @@ class Accounts:
             "10": {"id": 10, "platform": "openai", "type": "oauth", "status": "active",
                    "schedulable": True, "group_ids": [19, 20], "credentials": {"model_mapping": model_mapping}},
             "11": {"id": 11, "platform": "openai", "type": "oauth", "status": "active",
+                   "auto_pause_on_expired": True, "expires_at": int(time.time()) + 86400,
                    "schedulable": True, "group_ids": [19], "credentials": {"model_mapping": model_mapping}},
         }
         self.writes = []

@@ -43,6 +43,38 @@ class AccountMonitorTests(unittest.TestCase):
         self.assertEqual(disabled['status_category'], 'error')
         self.assertFalse(disabled['healthy'])
 
+    def test_reset_card_support_and_missing_or_invalid_counts(self):
+        self.assertTrue(normalize(self.account)['reset_cards_supported'])
+        for changed in ({'platform': 'anthropic'}, {'type': 'apikey'}, {'type': 'setup-token'}):
+            self.assertFalse(normalize({**self.account, **changed})['reset_cards_supported'])
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read:
+            for cards in (None, {}, {'available_count': None}):
+                read.return_value = {'rate_limit_reset_credits': cards, 'credits': {'balance': '50'}}
+                status, result = account_monitor.query_reset_cards(7)
+                self.assertEqual(status, 200)
+                self.assertIsNone(result['available_count'])
+            for invalid in (False, -1, 1.2, 2**53, 'secret'):
+                read.return_value = {'rate_limit_reset_credits': {'available_count': invalid}}
+                status, result = account_monitor.query_reset_cards(7)
+                self.assertEqual(status, 502)
+                self.assertNotIn('secret', str(result))
+
+    def test_reset_card_snapshot_requires_matching_account_and_usable_expiries(self):
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'synthetic-full')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read:
+            read.return_value = {**self.account, 'id': 8}
+            self.assertEqual(account_monitor.query_reset_cards(7)[0], 502)
+            for details in ([], [{'expires_at': 'invalid'}], [{'expires_at': '2000-01-01T00:00:00Z'}]):
+                read.return_value = {**self.account, 'extra': {'codex_reset_credit_snapshot': {
+                    'available_count': 1, 'credits': details, 'fetched_at': 1735689600,
+                }}}
+                status, result = account_monitor.query_reset_cards(7)
+                self.assertEqual(status, 200)
+                self.assertIsNone(result['available_count'])
+                self.assertEqual(result['sampled_at'], '2025-01-01T00:00:00+00:00')
+            self.assertTrue(all(call.args[-1] == '/api/v1/admin/accounts/7' for call in read.call_args_list))
+
     def test_quota_reset_uses_absolute_timestamp_or_sample_plus_countdown(self):
         extra = {
             'codex_7d_used_percent': 12,

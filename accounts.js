@@ -4,6 +4,7 @@ let accounts=[], updated="", warning="", cacheSampled="";
 let schedulingEnabled = false;
 const schedulePending = new Set();
 const scheduleUncertain = new Map();
+const cardLookups = new Map();
 let overloadSampled = '', overloadPending = false, overloadEnabled = false;
 const el = id => document.getElementById(id);
 function esc(value){return String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
@@ -41,6 +42,61 @@ function quotaCell(account) {
     '<span class="quota-meter" aria-hidden="true"><span style="width:'+fill+'%"></span></span>'+
     '<span class="quota-percent">'+used+'%</span>'+remaining+'</div>'+sampled;
 }
+
+function resetCardControl(account) {
+  if (!account.reset_cards_supported || !Number.isSafeInteger(account.id) || account.id <= 0) return '';
+  const lookup = cardLookups.get(account.id);
+  return '<div class="reset-cards"><button type="button" data-reset-cards="'+account.id+
+    '" aria-label="'+esc(account.name)+' 的重置卡查询" aria-disabled="'+Boolean(lookup?.pending)+
+    '">重置卡查询</button><output>'+esc(lookup?.message || '')+'</output></div>';
+}
+
+function showCardLookup(id, lookup) {
+  const button = el('rows').querySelector('[data-reset-cards="'+id+'"]');
+  if (button) {
+    button.setAttribute('aria-disabled', String(lookup.pending));
+    button.nextElementSibling.textContent = lookup.message;
+  }
+}
+
+el('rows').addEventListener('click', async event => {
+  const button = event.target.closest('button[data-reset-cards]');
+  if (!button) return;
+  const id = Number(button.dataset.resetCards);
+  if (cardLookups.get(id)?.pending) return;
+  const lookup = {pending:true, message:'查询中…'};
+  cardLookups.set(id, lookup);
+  showCardLookup(id, lookup);
+  try {
+    const response = await fetch('/api/accounts/'+id+'/reset-cards', {
+      cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(30000)
+    });
+    if (response.type === 'opaqueredirect' || response.status === 401) {
+      discardSnapshot('访问已失效，请重新登录后刷新');
+      return;
+    }
+    // A 403 can mean either the operator session expired or this account denied quota access.
+    if (response.status === 403) await refreshAccounts();
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || '重置卡查询失败');
+    const count = result.available_count;
+    if (count !== null && (!Number.isSafeInteger(count) || count < 0)) throw Error('上游返回的卡数无效');
+    const cached = result.source === 'cached';
+    const sampled = Date.parse(result.sampled_at);
+    const checked = Date.parse(result.checked_at);
+    lookup.message = count === null ? (cached ? '暂无缓存卡数' : '上游未提供卡数') :
+      (cached ? '缓存记录 ' : '可用 ')+count+' 张';
+    if (Number.isFinite(sampled)) lookup.message += ' · 采样于 '+sampleFormatter.format(sampled);
+    else if (cached && count !== null) lookup.message += ' · 采样时间未知';
+    else if (!cached && Number.isFinite(checked)) lookup.message += ' · 查询于 '+sampleFormatter.format(checked);
+  } catch (error) {
+    lookup.message = error.name === 'TimeoutError' ? '查询超时，请重试' :
+      error instanceof TypeError || error instanceof SyntaxError ? '查询失败，请刷新页面后重试' : error.message;
+  } finally {
+    lookup.pending = false;
+    if (cardLookups.get(id) === lookup) showCardLookup(id, lookup);
+  }
+});
 
 const monitorRefreshInterval = 60 * 60 * 1000;
 const problemLabels = { error: '异常', limited: '限流', stopped: '调度停止' };
@@ -137,11 +193,11 @@ function scheduleControl(account) {
   if (!Number.isSafeInteger(account.id) || typeof account.schedulable !== 'boolean')
     return '<small class="schedule-state">调度状态未知</small>';
   const label = account.schedulable ? '调度已开' : '调度已关';
-  if (!schedulingEnabled) return '<small class="schedule-state">'+label+'</small>';
   const pending = schedulePending.has(account.id);
   return '<button type="button" role="switch" class="schedule-control" data-schedule="'+account.id+
     '" aria-checked="'+account.schedulable+'" aria-label="'+esc(account.name)+' 的账号调度"'+
-    (pending ? ' disabled' : '')+'>'+(pending ? '更新中…' : label)+'</button>';
+    (pending ? ' disabled aria-busy="true"' : !schedulingEnabled ? ' disabled title="调度只读，当前部署未启用调度写入"' : '')+
+    '>'+(pending ? '更新中…' : label)+'</button>';
 }
 
 function scheduleNotice(text, error = false) {
@@ -219,8 +275,8 @@ function renderRow(account) {
     ? '<small class="remaining '+(proxyExpiring(account)?'danger':'')+'">'+esc(remaining(account))+'</small>' : '';
   return '<tr><td class="identity"><strong>'+esc(account.name)+'</strong><small>'+esc(account.email||'邮箱未提供')+
     '</small><small>IP：'+esc(proxyLabel)+'</small>'+proxyTime+'</td>'+
-    '<td class="schedule-cell">'+statusPill(account.status_category||'error', account.status || '未知')+scheduleControl(account)+'</td><td><div class="groups">'+groups+
-    '</div></td><td>'+quotaCell(account)+'</td><td class="expiry '+(expiring(account)?'danger':'')+'">'+esc(expiry(account))+
+    '<td class="schedule-cell">'+scheduleControl(account)+'</td><td class="status-cell">'+statusPill(account.status_category||'error', account.status || '未知')+'</td><td><div class="groups">'+groups+
+    '</div></td><td>'+quotaCell(account)+resetCardControl(account)+'</td><td class="expiry '+(expiring(account)?'danger':'')+'">'+esc(expiry(account))+
     '</td><td class="rate-column">'+cacheRateCell(account)+'</td><td class="rate-column">'+overloadRateCell(account)+'</td></tr>';
 }
 
@@ -248,7 +304,7 @@ function render() {
     && matchesStatus(account, status)
   )).sort(byPriority);
   el('rows').innerHTML = shown.map(renderRow).join('')
-    || '<tr><td colspan="7" class="empty">没有匹配的账号</td></tr>';
+    || '<tr><td colspan="8" class="empty">没有匹配的账号</td></tr>';
   el('meta').dataset.warning = String(Boolean(warning));
   el('meta').textContent = '显示 '+shown.length+' / '+accounts.length+' · 更新于 '+
     sampleFormatter.format(Date.parse(updated))+' · 每小时自动刷新'+(schedulingEnabled?'':' · 调度只读')+(warning?' · '+warning:'');
@@ -341,6 +397,10 @@ function applySnapshot(snapshot, serverDate) {
     }
   }
   accounts = snapshot.accounts;
+  const cardAccounts = new Set(accounts.filter(account => account.reset_cards_supported).map(account => account.id));
+  for (const id of cardLookups.keys()) {
+    if (!cardAccounts.has(id)) cardLookups.delete(id);
+  }
   for (const account of accounts) {
     if (scheduleUncertain.has(account.id)) markScheduleUnknown(account);
   }
@@ -366,6 +426,7 @@ function discardSnapshot(message) {
   overloadEnabled = false;
   schedulingEnabled = false;
   scheduleUncertain.clear();
+  cardLookups.clear();
   el('schedule-notice').hidden = true;
   el('schedule-notice').textContent = '';
   el('search').value = '';
@@ -374,7 +435,7 @@ function discardSnapshot(message) {
   el('problem-accounts').replaceChildren();
   el('problem-accounts').hidden = true;
   for (const id of ['total', 'healthy', 'stopped', 'abnormal', 'limited', 'expiring']) el(id).textContent = '—';
-  el('rows').innerHTML = '<tr><td class="empty" colspan="7">暂时无法读取账号</td></tr>';
+  el('rows').innerHTML = '<tr><td class="empty" colspan="8">暂时无法读取账号</td></tr>';
   el('meta').textContent = message;
   el('meta').dataset.warning = 'true';
 }

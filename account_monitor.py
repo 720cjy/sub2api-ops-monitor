@@ -17,6 +17,7 @@ import os
 import ssl
 import threading
 import time
+import zlib
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPSHandler, HTTPRedirectHandler
@@ -45,6 +46,7 @@ _daily_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='monitor-over
 _daily_future = None
 _daily_scope = None
 _daily_started = 0.0
+_reset_card_slots = threading.BoundedSemaphore(4)
 
 
 class _AdminReadMeter:
@@ -174,6 +176,92 @@ def _account_state(account, availability):
             'schedulable': account.get('schedulable') if type(account.get('schedulable')) is bool else None}
 
 
+def _reset_card_count(cards, *, live, checked_at):
+    if cards is None:
+        return None
+    if not isinstance(cards, dict):
+        raise ValueError
+    count = cards.get('available_count')
+    if count is not None and (type(count) is not int or not 0 <= count < 2**53):
+        raise ValueError
+    if live or not count:
+        return count
+    # The upstream display snapshot can outlive the cards it counted.
+    details = cards.get('credits')
+    if not isinstance(details, list) or len(details) < count:
+        return None
+    available = 0
+    for card in details:
+        value = card.get('expires_at') if isinstance(card, dict) else None
+        expiry = _timestamp(value) if type(value) in (int, str) else None
+        if not expiry:
+            return None
+        if datetime.fromisoformat(expiry) > checked_at:
+            available += 1
+    return min(count, available) or None
+
+
+def query_reset_cards(account_id):
+    """Read one account's reset-credit count without activating Sub2API's automatic reset worker."""
+    if type(account_id) is not int or not 0 < account_id < 2**63:
+        return 400, {'error': '无效账号 ID'}
+    try:
+        base, key = _config()
+    except SnapshotUnavailable as exc:
+        return 503, {'error': str(exc)}
+    if not _reset_card_slots.acquire(blocking=False):
+        return 429, {'error': '重置卡查询繁忙，请稍后重试'}
+    # Sub2API's scoped quota handler is read-only. The unrestricted handler
+    # wakes its auto-reset worker, so for those keys only read the stored snapshot.
+    live = key.startswith('adm_sc_')
+    path = f'/api/v1/admin/openai/accounts/{account_id}/quota' if live else f'/api/v1/admin/accounts/{account_id}'
+    try:
+        note_admin_request()
+        usage = _get(_opener(), base, key, path)
+    except HTTPError as exc:
+        exc.close()
+        if exc.code in (401, 403):
+            permission = 'openai.quota.read 权限' if live else '账号读取权限'
+            return 403, {'error': f'上游拒绝查询，请检查该账号的{permission}'}
+        if exc.code == 404:
+            return 404, {'error': '账号不可见或上游未提供重置卡查询接口'}
+        if exc.code == 429:
+            return 429, {'error': '上游查询限流，请稍后重试'}
+        if exc.code == 400:
+            return 400, {'error': '上游无法查询该账号，请检查账号类型和授权状态'}
+        return 502, {'error': f'重置卡查询失败（上游 HTTP {exc.code}）'}
+    except (OSError, EOFError, HTTPException, ValueError, RuntimeError, zlib.error):
+        return 502, {'error': '无法读取上游重置卡数据，请稍后重试'}
+    finally:
+        _reset_card_slots.release()
+
+    if not isinstance(usage, dict):
+        return 502, {'error': '上游重置卡数据格式无效'}
+    if live:
+        cards = usage.get('rate_limit_reset_credits')
+        sampled_at = usage.get('fetched_at')
+    else:
+        if type(usage.get('id')) is not int or usage['id'] != account_id:
+            return 502, {'error': '上游未返回所查询的账号'}
+        if not _supports_reset_cards(usage):
+            return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
+        extra = usage.get('extra')
+        cards = extra.get('codex_reset_credit_snapshot') if isinstance(extra, dict) else None
+        sampled_at = cards.get('fetched_at') if isinstance(cards, dict) else None
+    checked_at = datetime.now(timezone.utc)
+    try:
+        count = _reset_card_count(cards, live=live, checked_at=checked_at)
+    except ValueError:
+        return 502, {'error': '上游重置卡数据格式无效'}
+    return 200, {'available_count': count, 'source': 'live' if live else 'cached',
+                 'sampled_at': _timestamp(sampled_at) if type(sampled_at) in (str, int) else None,
+                 'checked_at': checked_at.isoformat(timespec='seconds')}
+
+
+def _supports_reset_cards(account):
+    return account.get('platform') == 'openai' and account.get('type') == 'oauth'
+
+
 def normalize(account, availability=None, proxy_record=None):
     availability = availability if isinstance(availability, dict) else {}
     credentials = account.get('credentials') if isinstance(account.get('credentials'), dict) else {}
@@ -225,6 +313,7 @@ def normalize(account, availability=None, proxy_record=None):
         'used_7d_percent': used,
         'quota_7d_sampled_at': quota_sampled_at,
         'quota_7d_resets_at': quota_resets_at,
+        'reset_cards_supported': _supports_reset_cards(account),
         'expires_at': expiry,
     }
 

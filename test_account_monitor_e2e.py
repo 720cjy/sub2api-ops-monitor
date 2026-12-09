@@ -39,8 +39,9 @@ def fetch(url, *, headers=None, data=None):
 
 
 class SyntheticAPI(ThreadingHTTPServer):
-    def __init__(self):
+    def __init__(self, key=TEST_KEY):
         super().__init__(("127.0.0.1", 0), FixtureHandler)
+        self.key = key
         self.lock = threading.Lock()
         self.calls = Counter()
         self.daily_windows = []
@@ -77,7 +78,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path.removeprefix("/api/v1/admin/")
         q = parse_qs(parsed.query)
-        if self.headers.get("x-api-key") != TEST_KEY:
+        if self.headers.get("x-api-key") != self.server.key:
             return self.respond({}, 401)
         with self.server.lock:
             self.server.calls[path] += 1
@@ -99,7 +100,20 @@ class FixtureHandler(BaseHTTPRequestHandler):
             if server.fail_next_detail:
                 server.fail_next_detail = False
                 return 503, {}
-            return 200, next(a for a in server.accounts() if a["id"] == int(path.split("/")[1]))
+            row = next(a for a in server.accounts() if a["id"] == int(path.split("/")[1]))
+            if row["id"] == 21:
+                row["extra"]["codex_reset_credit_snapshot"] = {
+                    "available_count": 2, "credits": [
+                        {"expires_at": (stamp - timedelta(days=1)).isoformat(), "id": PRIVATE_FIELD},
+                        {"expires_at": (stamp + timedelta(days=1)).isoformat(), "id": PRIVATE_FIELD},
+                    ],
+                }
+            return 200, row
+        if path == "openai/accounts/21/quota":
+            return 200, {"rate_limit_reset_credits": {"available_count": 0}, "fetched_at": 1735689600,
+                         "email": PRIVATE_FIELD, "credits": {"balance": PRIVATE_FIELD}}
+        if path == "openai/accounts/22/quota":
+            return 403, {"error": PRIVATE_FIELD}
         if path == "groups":
             if server.groups_denied:
                 return 403, {}
@@ -133,7 +147,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.headers.get("x-api-key") != TEST_KEY:
+        if self.headers.get("x-api-key") != self.server.key:
             return self.respond({}, 401)
         with self.server.lock:
             self.server.write_log.append((path, body))
@@ -147,8 +161,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def running_monitor(*, feature=True, scheduling=False, overload=True):
-    with SyntheticAPI() as upstream, tempfile.TemporaryDirectory() as temp:
+def running_monitor(*, feature=True, scheduling=False, overload=True, key=TEST_KEY):
+    with SyntheticAPI(key) as upstream, tempfile.TemporaryDirectory() as temp:
         thread = threading.Thread(target=upstream.serve_forever, daemon=True)
         thread.start()
         with socket.socket() as reserver:
@@ -157,7 +171,7 @@ def running_monitor(*, feature=True, scheduling=False, overload=True):
         endpoint = f"http://127.0.0.1:{port}"
         config = {
             "OPS_MONITOR_PORT": str(port), "OPS_MONITOR_BIND_HOST": "127.0.0.1",
-            "SUB2API_BASE_URL": f"http://127.0.0.1:{upstream.server_port}", "SUB2API_ADMIN_API_KEY": TEST_KEY,
+            "SUB2API_BASE_URL": f"http://127.0.0.1:{upstream.server_port}", "SUB2API_ADMIN_API_KEY": key,
             "OPS_AUDIT_PROXY_SECRET": IDENTITY["X-Ops-Proxy-Secret"], "OPS_ACCOUNT_MONITOR_ENABLED": str(feature),
             "OPS_ACCOUNT_OVERLOAD_ENABLED": str(overload),
             "AUTO_ROTATION_STATE_FILE": str(Path(temp) / "rotation.json"), "AUTO_ROTATION_ENABLED": "false",
@@ -250,9 +264,46 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
     def test_feature_off_keeps_ops_and_skips_account_scan(self):
         with running_monitor(feature=False) as (base, upstream):
             self.assertEqual(fetch(base + "/api/status", headers=IDENTITY)[0], 200)
-            for path in ("/accounts", "/api/accounts"):
+            for path in ("/accounts", "/api/accounts", "/api/accounts/21/reset-cards"):
                 self.assertEqual(fetch(base + path, headers=IDENTITY)[0], 404)
             self.assertEqual(upstream.calls["ops/account-availability"], 0)
+            self.assertFalse(upstream.write_log)
+
+    def test_reset_card_lookup_uses_only_the_scoped_quota_read(self):
+        with running_monitor(key="adm_sc_synthetic", overload=False) as (base, upstream):
+            path = base + "/api/accounts/21/reset-cards"
+            self.assertEqual(fetch(path)[0], 403)
+            self.assertEqual(fetch(base + "/api/accounts/9223372036854775808/reset-cards", headers=IDENTITY)[0], 400)
+            self.assertEqual(upstream.calls["openai/accounts/21/quota"], 0)
+            status, _, body = fetch(path, headers=IDENTITY)
+            self.assertEqual(status, 200, body)
+            result = json.loads(body)
+            self.assertEqual(set(result), {"source", "available_count", "sampled_at", "checked_at"})
+            self.assertEqual(result["source"], "live")
+            self.assertEqual(result["available_count"], 0)
+            self.assertEqual(result["sampled_at"], "2025-01-01T00:00:00+00:00")
+            self.assertNotIn(PRIVATE_FIELD, body)
+            status, _, denied = fetch(base + "/api/accounts/22/reset-cards", headers=IDENTITY)
+            self.assertEqual(status, 403)
+            self.assertNotIn(PRIVATE_FIELD, denied)
+            self.assertEqual(upstream.calls["openai/accounts/21/quota"], 1)
+            self.assertEqual(upstream.calls["accounts/21"], 0)
+            self.assertEqual(upstream.directory_scans, 0)
+            self.assertFalse(upstream.write_log)
+
+    def test_reset_card_lookup_with_full_key_reads_only_cached_account_details(self):
+        with running_monitor(overload=False) as (base, upstream):
+            for account_id, expected in ((21, 1), (22, None)):
+                code, _, raw = fetch(base + f"/api/accounts/{account_id}/reset-cards", headers=IDENTITY)
+                self.assertEqual(code, 200, raw)
+                result = json.loads(raw)
+                self.assertEqual(result["source"], "cached")
+                self.assertEqual(result["available_count"], expected)
+                self.assertIsNone(result["sampled_at"])
+                self.assertNotIn(PRIVATE_FIELD, raw)
+                self.assertEqual(upstream.calls[f"accounts/{account_id}"], 1)
+                self.assertEqual(upstream.calls[f"openai/accounts/{account_id}/quota"], 0)
+            self.assertEqual(upstream.directory_scans, 0)
             self.assertFalse(upstream.write_log)
 
     def test_overload_off_does_not_collect_daily_but_keeps_hourly_cache(self):
@@ -280,7 +331,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
 
     def test_opt_in_schedule_and_upstream_readback(self):
         with running_monitor(scheduling=True) as (base, upstream):
-            html = fetch(base + "/", headers=IDENTITY)[2]
+            html = fetch(base + "/accounts", headers=IDENTITY)[2]
             token = re.search(r'<meta name="ops-write-token" content="([^"]+)"', html).group(1)
             headers = {**IDENTITY, "Origin": base, "X-Ops-Token": token}
             path = "/api/accounts/21/schedulable"
@@ -309,6 +360,29 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertIsNone(account["schedulable"])
             self.assertNotEqual(account["status"], "正常")
             self.assertEqual(len(upstream.write_log), 3)
+
+    def test_schedule_switch_round_trip_from_account_page(self):
+        with running_monitor(scheduling=True, overload=False) as (base, upstream):
+            html = fetch(base + "/accounts", headers=IDENTITY)[2]
+            token = re.search(r'<meta name="ops-write-token" content="([^"]+)"', html).group(1)
+            headers = {**IDENTITY, "Origin": base, "X-Ops-Token": token}
+            initial = json.loads(fetch(base + "/api/accounts", headers=IDENTITY)[2])
+            self.assertTrue(initial["scheduling_enabled"])
+            for desired, label in ((False, "调度停止"), (True, "正常")):
+                code, _, raw = fetch(base + "/api/accounts/21/schedulable", headers=headers,
+                                     data={"schedulable": desired, "expected": not desired})
+                self.assertEqual(code, 200, raw)
+                confirmed = json.loads(raw)
+                self.assertIs(confirmed["schedulable"], desired)
+                self.assertEqual(confirmed["status"], label)
+                rows = json.loads(fetch(base + "/api/accounts", headers=IDENTITY)[2])["accounts"]
+                by_id = {row["id"]: row for row in rows}
+                self.assertIs(by_id[21]["schedulable"], desired)
+                self.assertIs(by_id[22]["schedulable"], False)
+            self.assertEqual(upstream.write_log, [
+                ("/api/v1/admin/accounts/21/schedulable", {"schedulable": False}),
+                ("/api/v1/admin/accounts/21/schedulable", {"schedulable": True}),
+            ])
 
     def test_cold_directory_failure_is_bounded(self):
         with running_monitor() as (base, upstream):

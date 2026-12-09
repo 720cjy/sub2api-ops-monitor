@@ -714,6 +714,82 @@ class OpsRegressionTests(unittest.TestCase):
         self.remove()
         self.assertFalse(self.client.writes)
         self.assertEqual(self.rotation.events[-1]["guard"], "目标分组可用容量不足")
+        self.assertIn("模型 gpt-6-sol 可确认的备用账号 0 个，至少需要 1 个", self.rotation.events[-1]["reason"])
+
+    def test_stock_rotation_accepts_actual_account_expiry_format(self):
+        model = self.error["model"]
+        for account_id in range(1, 52):
+            self.accounts[str(account_id)] = dict(self.accounts["2"], id=account_id)
+            self.client.groups[account_id] = {10}
+            self.client.detail_overrides[account_id] = {
+                "credentials": {"model_mapping": {model: model}},
+                "auto_pause_on_expired": True, "expires_at": 1_900_000_000,
+            }
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.rotation.handle_error(self.client, self.error, self.accounts, 1_800_000_000)
+        self.assertEqual(self.client.writes, [(1, set())])
+
+    def test_capacity_expiry_handles_no_deadline_and_rejects_unverifiable_dates(self):
+        member = dict(self.accounts["2"], auto_pause_on_expired=True)
+        for expiry, eligible in [(None, True), (100, False), (99, False), (101, True), ("bad", False), (10**20, False),
+                                 ("1970-01-01T00:01:41Z", True), ("1970-01-01T00:01:40Z", False)]:
+            with self.subTest(expiry=expiry):
+                self.assertEqual(app.candidate_available(dict(member, expires_at=expiry), "model", 100), eligible)
+        self.assertFalse(app.candidate_available(member, "model", 100))
+        self.assertFalse(app.candidate_available(dict(member, expires_at=None, extra=[]), "model", 100))
+        restricted = self.accounts["2"]
+        for expiry, eligible in [(None, True), (99, False), (101, True), ("1970-01-01T00:01:41Z", True)]:
+            with self.subTest(restricted_expiry=expiry):
+                self.assertEqual(app.candidate_available(dict(restricted, expires_at=expiry), "model", 100), eligible)
+        self.assertTrue(app.candidate_available(restricted, "model", 100))
+        self.assertTrue(app.candidate_available(dict(restricted, auto_pause_on_expired=False, expires_at=99), "model", 100))
+
+    def test_stock_capacity_checks_each_mapped_model_independently(self):
+        model = self.error["model"]
+        alternative = "backup-model"
+        mapping = {model: "upstream-a", alternative: "upstream-b"}
+        self.client.detail_overrides[1] = {"credentials": {"model_mapping": mapping}}
+        self.client.detail_overrides[2] = {"credentials": {"model_mapping": {model: "upstream-a"}}}
+        self.accounts["3"] = dict(self.accounts["2"], id=3)
+        self.client.groups[3] = {10}
+        self.client.detail_overrides[3] = {
+            "credentials": {"model_mapping": mapping},
+            "extra": {"model_rate_limits": {"upstream-a": {"rate_limit_reset_at": "2099-01-01T00:00:00Z"}}},
+        }
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.client.unreadable_account_ids.add(2)
+            self.remove()
+            self.assertFalse(self.client.writes)
+            self.assertIn("模型 gpt-6-sol 可确认的备用账号 0 个", self.rotation.events[-1]["reason"])
+            self.assertIn("1 个账号详情读取失败", self.rotation.events[-1]["reason"])
+            self.client.unreadable_account_ids.clear()
+            self.rotation.handle_error(self.client, dict(self.error, id=2), self.accounts, 101)
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_stock_recent_failures_exclude_only_the_affected_models(self):
+        model = self.error["model"]
+        mappings = {1: {model: model, "other": "other"}, 2: {model: model}, 3: {"other": "other", model: model}}
+        self.accounts["3"] = dict(self.accounts["2"], id=3)
+        self.client.groups[3] = {10}
+        for account_id, mapping in mappings.items():
+            self.client.detail_overrides[account_id] = {"credentials": {"model_mapping": mapping}}
+        self.rotation.enabled = True
+        self.rotation.started_at = 0
+        target = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        backup = dict(target, id=3, account_id=3, model="")
+        self.rotation.seen_error_ids[app.error_dedup_id(backup)] = 99
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.rotation.run(self.client, [backup, target], self.accounts, 100)
+            self.assertFalse(self.client.writes)
+            self.assertIn("模型 other", self.rotation.events[-1]["reason"])
+            # After the unknown-model failure expires, a failure confined to the
+            # triggering model still leaves this backup eligible for "other".
+            later = 100 + app.ERROR_LOOKBACK_SECONDS + 1
+            created = app.datetime.fromtimestamp(later, app.timezone.utc).isoformat()
+            backup = dict(backup, model=model, created_at=created, id=4)
+            self.rotation.seen_error_ids[app.error_dedup_id(backup)] = later
+            self.rotation.run(self.client, [backup, dict(target, id=5, created_at=created)], self.accounts, later)
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
 
     def test_quarantine_cap_is_scoped_to_target_group(self):
         # Five of seven accounts in group 10 are already quarantined. A large
