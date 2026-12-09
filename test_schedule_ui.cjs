@@ -12,7 +12,7 @@ const status = schedulable => ({id:21, schedulable, healthy:schedulable === true
 const delay = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {resolve, promise}; };
 
 async function page(onRequest, storage = new Map()) {
-  const elements = new Map(), listeners = [], requests = [];
+  const elements = new Map(), listeners = [], requests = [], prompts = [];
   const row = () => ({...status(true), name:'测试账号', groups:[]});
   const snapshot = () => ({accounts:[row()], updated_at:new Date().toISOString(), scheduling_enabled:true});
   function element(id) {
@@ -24,7 +24,8 @@ async function page(onRequest, storage = new Map()) {
     document:{getElementById:element, querySelectorAll:() => [], querySelector:() => ({content:'page-token'}),
       addEventListener() {}, hidden:true}, window:{addEventListener() {}}, location:{href:'https://test.invalid/accounts'},
     crypto:webcrypto, sessionStorage:{getItem:k => storage.get(k), setItem:(k,v) => storage.set(k,v)},
-    Option:class {}, URL, AbortSignal, setTimeout() {}, clearTimeout() {}, confirm:() => true,
+    Option:class {}, URL, AbortSignal, setTimeout() {}, clearTimeout() {},
+    confirm(message) { prompts.push(message); return true; },
     async fetch(url, options) {
       const method = options.method || 'GET';
       requests.push({url, method, options});
@@ -47,7 +48,41 @@ async function page(onRequest, storage = new Map()) {
     vm.runInContext('render()', context);
   }
   const html = () => element('rows').innerHTML;
-  return {click, cardQuery, html, requests, refresh:() => vm.runInContext('refreshAccounts()', context)};
+  return {click, cardQuery, html, requests, prompts, meta:() => element('meta').textContent,
+    nextDelay:() => vm.runInContext('nextRefresh - Date.now()', context),
+    refresh:() => vm.runInContext('refreshAccounts()', context)};
+}
+
+test('a failed manual collection retries a recent stale snapshot within a minute', async () => {
+  const ui = await page(() => Response.json({accounts:[], stale:true,
+    updated_at:new Date(Date.now() - 300000).toISOString()}));
+  assert.match(ui.meta(), /采集失败/);
+  assert.ok(ui.nextDelay() > 0 && ui.nextDelay() <= 60000);
+});
+
+for (const code of [401, 302]) {
+  test('expired access during scheduling clears the page even if an older directory arrives later ('+code+')', async () => {
+    const list = delay();
+    let waiting = false;
+    const ui = await page((url, options) => {
+      if (url === '/api/accounts' && waiting) return list.promise;
+      if (url === path) {
+        assert.equal(options.redirect, 'manual');
+        return new Response(null, {status:code});
+      }
+    });
+    waiting = true;
+    const refresh = ui.refresh();
+    await ui.click();
+    assert.match(ui.prompts[0], /所有分组/);
+    assert.match(ui.meta(), /重新登录/);
+    list.resolve(Response.json({accounts:[{...status(true), name:'过期的账号', groups:[]}],
+      updated_at:new Date().toISOString(), scheduling_enabled:true}));
+    await refresh;
+    assert.doesNotMatch(ui.html(), /过期的账号|核对调度|role="switch"/);
+    assert.match(ui.meta(), /重新登录/);
+    assert.equal(ui.requests.filter(r => r.method === 'POST').length, 1);
+  });
 }
 
 test('lost POST survives page reload, stale list and failed check; an account read alone verifies the late commit', async () => {

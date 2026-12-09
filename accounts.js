@@ -131,12 +131,17 @@ function cardSummary(result) {
   return summary;
 }
 
+function loginExpired(response) {
+  return response.status === 401 || response.type === 'opaqueredirect' || response.redirected ||
+    (response.status >= 300 && response.status < 400);
+}
+
 async function cardRequest(id, suffix, options = {}) {
   const response = await fetch('/api/accounts/'+id+'/reset-cards'+suffix, {
     cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(options.method === 'POST' ? 90000 : 60000),
     ...options
   });
-  if (response.type === 'opaqueredirect' || response.status === 401) {
+  if (loginExpired(response)) {
     discardSnapshot('访问已失效。请重新登录后核对操作记录', true);
     throw Error('访问已失效');
   }
@@ -416,7 +421,8 @@ el('rows').addEventListener('click', async event => {
       (current.observed ? '开启' : '暂停')+'。确认已核对并解锁？')) return;
     body = {acknowledge_operation_id:current.serverId};
   } else if (!check) {
-    if (current || (privateAccessPartial && !verifiedScheduleAccounts.has(id)) || typeof previous !== 'boolean' || !confirm('确认'+(desired?'开启':'暂停')+'账号「'+account.name+'」的调度？')) return;
+    if (current || (privateAccessPartial && !verifiedScheduleAccounts.has(id)) || typeof previous !== 'boolean') return;
+    if (!confirm('确认'+(desired?'开启':'暂停')+'账号「'+account.name+'」的调度？此操作会影响该账号所在的所有分组。')) return;
     request = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
     body = {schedulable:desired, expected:previous, operation_id:request};
     scheduleUncertain.set(id, {request});
@@ -426,7 +432,7 @@ el('rows').addEventListener('click', async event => {
   button.disabled = true;
   let path = '/api/accounts/'+id+'/schedulable';
   if (!body && request) path += '?operation_id='+encodeURIComponent(request);
-  const options = {method:body ? 'POST' : 'GET', cache:'no-store', redirect:'error', signal:AbortSignal.timeout(45000),
+  const options = {method:body ? 'POST' : 'GET', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(45000),
     headers:{'X-Ops-Token':writeToken}};
   if (body) {
     options.headers['Content-Type'] = 'application/json';
@@ -434,6 +440,10 @@ el('rows').addEventListener('click', async event => {
   }
   try {
     const response = await fetch(path, options);
+    if (loginExpired(response)) {
+      discardSnapshot('访问已失效，请重新登录后核对调度状态', true);
+      return;
+    }
     const result = await response.json();
     const row = accounts.find(item => item.id === id);
     if (!row || !schedulingEnabled) return;
@@ -585,6 +595,7 @@ let nextRefresh = 0;
 let pollDelay = pollInterval;
 let loading = false;
 let inFlightRead = null;
+let loginRequired = false;
 
 function refreshAccounts(force = false, polling = false) {
   if (!inFlightRead) {
@@ -687,13 +698,15 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision) {
   overloadPending = snapshot.overload_503_pending === true;
   overloadEnabled = snapshot.overload_503_enabled === true;
   overloadSampled = snapshot.overload_503_sampled_at || '';
-  nextRefresh = now + (age < monitorRefreshInterval ? monitorRefreshInterval - age : retryInterval);
+  nextRefresh = now + (snapshot.stale || age >= monitorRefreshInterval ? retryInterval : monitorRefreshInterval - age);
   pollDelay = pollInterval;
   render();
 }
 
 function discardSnapshot(message, forgetAccess = false) {
   if (forgetAccess) {
+    loginRequired = true;
+    clearTimeout(timer);
     scheduleUncertain.clear();
     scheduleRevisions.clear();
     scheduleServerRevisions.clear();
@@ -730,7 +743,7 @@ function expireSnapshot() {
 function scheduleRefresh() {
   expireSnapshot();
   clearTimeout(timer);
-  if (loading || document.hidden) return;
+  if (loading || loginRequired || document.hidden) return;
   const remaining = Math.max(0, nextRefresh - Date.now());
   const wait = overloadPending ? Math.min(remaining, pollDelay) : remaining;
   timer = setTimeout(() => refreshAccounts(false, overloadPending && wait < remaining), wait);
@@ -744,22 +757,25 @@ async function readAccounts(force, polling) {
   refresh.disabled = true;
   try {
     const url = force ? '/api/accounts/refresh' : '/api/accounts';
-    const options = {cache:'no-store', signal:AbortSignal.timeout(90000)};
+    const options = {cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(90000)};
     if (force) {
       options.method = 'POST';
       options.headers = {'X-Ops-Token':writeToken};
     }
     const response = await fetch(url, options);
-    if (response.status === 401 || response.status === 403 || response.redirected) {
+    if (loginRequired) return;
+    if (loginExpired(response) || response.status === 403) {
       discardSnapshot('访问已失效，请重新登录后刷新', true);
-      throw Error('访问已失效，请重新登录后刷新');
+      return;
     }
     if (response.status === 503 || response.status === 404) discardSnapshot('账号数据暂不可用');
     if (!(response.headers.get('Content-Type') || '').includes('application/json')) throw Error('无法读取账号，请检查登录状态');
     const snapshot = await response.json();
+    if (loginRequired) return;
     if (!response.ok) throw Error(snapshot.error || '账号同步失败');
     applySnapshot(snapshot, response.headers.get('Date'), readRevision);
   } catch (error) {
+    if (loginRequired) return;
     const message = error.name === 'TimeoutError' ? '同步超时' : error.message || '同步失败';
     expireSnapshot();
     if (updated) {
@@ -777,7 +793,7 @@ async function readAccounts(force, polling) {
   }
 }
 
-el('refresh').onclick = () => refreshAccounts(true);
+el('refresh').onclick = () => loginRequired ? location.reload() : refreshAccounts(true);
 el('search').oninput = render;
 el('group-filter').onchange = render;
 document.addEventListener('visibilitychange', scheduleRefresh);
