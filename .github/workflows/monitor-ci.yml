@@ -75,7 +75,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/monitor-v')
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: ${{ github.ref_name }}-amd64
+          name: ${{ github.ref_name }}-amd64-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/monitor-release/
           if-no-files-found: error
           retention-days: 14
