@@ -1,9 +1,15 @@
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import gzip
 from io import BytesIO
 import json
 import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
@@ -15,6 +21,9 @@ from account_monitor import _cache_stats, _get, normalize, snapshot
 
 class AccountMonitorTests(unittest.TestCase):
     def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.card_db = Path(self.temp.name) / 'cards.sqlite3'
         self.account = {
             'id': 7, 'name': 'Test', 'platform': 'openai', 'type': 'oauth',
             'status': 'active', 'groups': [{'name': 'A'}],
@@ -42,6 +51,318 @@ class AccountMonitorTests(unittest.TestCase):
         self.assertEqual(disabled['status'], '账号关闭')
         self.assertEqual(disabled['status_category'], 'error')
         self.assertFalse(disabled['healthy'])
+
+    def test_reset_card_support_and_missing_or_invalid_counts(self):
+        self.assertTrue(normalize(self.account)['reset_cards_supported'])
+        for changed in ({'platform': 'anthropic'}, {'type': 'apikey'}, {'type': 'setup-token'}):
+            self.assertFalse(normalize({**self.account, **changed})['reset_cards_supported'])
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read:
+            for cards in (None, {}, {'available_count': None}):
+                read.return_value = {'rate_limit_reset_credits': cards, 'credits': {'balance': '50'}}
+                status, result = account_monitor.query_reset_cards(7)
+                self.assertEqual(status, 200)
+                self.assertIsNone(result['available_count'])
+            for invalid in (False, -1, 1.2, 2**53, 'secret'):
+                read.return_value = {'rate_limit_reset_credits': {'available_count': invalid}}
+                status, result = account_monitor.query_reset_cards(7)
+                self.assertEqual(status, 502)
+                self.assertNotIn('secret', str(result))
+
+    def test_reset_card_snapshot_requires_matching_account_and_usable_expiries(self):
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'synthetic-full')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read:
+            read.return_value = {**self.account, 'id': 8}
+            self.assertEqual(account_monitor.query_reset_cards(7)[0], 502)
+            for details in ([], [{'expires_at': 'invalid'}], [{'expires_at': '2000-01-01T00:00:00Z'}]):
+                read.return_value = {**self.account, 'extra': {'codex_reset_credit_snapshot': {
+                    'available_count': 1, 'credits': details, 'fetched_at': 1735689600,
+                }}}
+                status, result = account_monitor.query_reset_cards(7)
+                self.assertEqual(status, 200)
+                self.assertIsNone(result['available_count'])
+                self.assertEqual(result['sampled_at'], '2025-01-01T00:00:00+00:00')
+            self.assertTrue(all(call.args[-1] == '/api/v1/admin/accounts/7' for call in read.call_args_list))
+
+    def test_prepare_falls_back_to_identity_only_when_quota_read_is_denied(self):
+        account = {**self.account, 'extra': {'codex_reset_credit_snapshot': {'available_count': 42}}}
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read:
+            for denied_status in (403, 404):
+                read.reset_mock()
+                read.side_effect = [account, HTTPError('local', denied_status, 'denied', {}, None)]
+                code, result = account_monitor.ResetCardActions(self.card_db).prepare(7, 'Alice')
+                self.assertEqual(code, 200)
+                self.assertEqual(result['source'], 'unavailable')
+                self.assertIsNone(result['available_count'])
+                self.assertTrue(result['use_token'])
+                self.assertEqual([call.args[-1] for call in read.call_args_list],
+                                 ['/api/v1/admin/accounts/7', '/api/v1/admin/openai/accounts/7/quota'])
+
+    def test_scoped_shadow_allows_only_quota_lookup(self):
+        shadow = {**self.account, 'parent_account_id': 12}
+        self.assertTrue(normalize(shadow)['reset_card_shadow'])
+        self.assertTrue(normalize(shadow)['reset_cards_supported'])
+        self.assertFalse(normalize(self.account)['reset_card_shadow'])
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read:
+            read.return_value = {'rate_limit_reset_credits': {'available_count': 2}}
+            self.assertEqual(account_monitor.query_reset_cards(7)[1]['available_count'], 2)
+            read.reset_mock()
+            read.return_value = shadow
+            code, result = account_monitor.ResetCardActions(self.card_db).prepare(7, 'Alice')
+            self.assertEqual(code, 409)
+            self.assertNotIn('use_token', result)
+            self.assertEqual([call.args[-1] for call in read.call_args_list], ['/api/v1/admin/accounts/7'])
+
+    def test_use_rechecks_account_access_and_eligibility_after_confirmation(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        detail_path = '/api/v1/admin/accounts/7'
+        quota_path = '/api/v1/admin/openai/accounts/7/quota'
+        cases = [
+            (HTTPError('local', 403, 'denied', {}, None), 403),
+            (HTTPError('local', 404, 'hidden', {}, None), 404),
+            (HTTPError('local', 503, 'unavailable', {}, None), 502),
+            ({**self.account, 'id': 8}, 502),
+            ({**self.account, 'type': 'apikey'}, 400),
+            ({**self.account, 'parent_account_id': 12}, 409),
+        ]
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read, \
+             patch('account_monitor._consume_reset_card', return_value=(200, {'outcome': 'confirmed'})) as consume:
+            for changed, expected_status in cases:
+                with self.subTest(changed=changed):
+                    read.reset_mock()
+                    read.side_effect = [self.account, HTTPError('local', 403, 'no quota read', {}, None), changed]
+                    prepared = actions.prepare(7, 'Alice')[1]
+                    status, reply = actions.use(7, 'Alice', prepared['use_token'])
+                    self.assertEqual((status, reply['outcome']), (expected_status, 'rejected'))
+                    self.assertNotIn('operation', reply)
+                    self.assertEqual(actions.latest_for([7]), {})
+                    self.assertEqual(actions.use(7, 'Alice', prepared['use_token'])[0], 409)
+                    self.assertEqual([call.args[-1] for call in read.call_args_list], [detail_path, quota_path, detail_path])
+                    consume.assert_not_called()
+            read.reset_mock()
+            read.side_effect = [self.account, HTTPError('local', 403, 'no quota read', {}, None), self.account]
+            prepared = actions.prepare(7, 'Alice')[1]
+            self.assertEqual(actions.use(7, 'Alice', prepared['use_token'])[0], 200)
+            self.assertEqual([call.args[-1] for call in read.call_args_list], [detail_path, quota_path, detail_path])
+            consume.assert_called_once_with(7)
+
+    def test_use_ticket_bound_to_query_actor_account_and_deadline(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': None})), \
+             patch('account_monitor._consume_reset_card', return_value=(502, {'outcome': 'unknown'})) as consume, \
+             patch('account_monitor.time.monotonic', return_value=1) as clock:
+            old = actions.prepare(7, 'Alice')[1]['use_token']
+            token = actions.prepare(7, 'Alice')[1]['use_token']
+            for account_id, actor, value in ((8, 'Alice', token), (7, 'Bob', token), (7, 'Alice', old)):
+                self.assertEqual(actions.use(account_id, actor, value)[0], 409)
+            clock.return_value = 301
+            self.assertEqual(actions.use(7, 'Alice', token)[0], 409)
+            consume.assert_not_called()
+            token = actions.prepare(7, 'Alice')[1]['use_token']
+            code, result = actions.use(7, 'Alice', token)
+            self.assertEqual((code, result['outcome']), (502, 'unknown'))
+            self.assertEqual(actions.use(7, 'Alice', token)[0], 409)
+            consume.assert_called_once_with(7)
+
+    def test_receipt_missing_only_after_reservation_cannot_dispatch(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        observer = account_monitor.ResetCardActions(self.card_db)
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': None})), \
+             patch('account_monitor._consume_reset_card', return_value=(200, {'outcome': 'confirmed'})) as send, \
+             patch('account_monitor.time.time', return_value=1000) as wall:
+            ticket = actions.prepare(7, 'Alice', seen='none')[1]
+            self.assertEqual(observer.find(7, ticket['operation_id'])[1]['receipt_status'], 'awaiting_submission')
+            self.assertEqual(observer.find(8, ticket['operation_id'])[0], 404)
+            self.assertEqual(observer.latest_for([7]), {})
+            wall.return_value = 1301  # The issuing worker's monotonic timer may still be valid.
+            self.assertEqual(observer.find(7, ticket['operation_id'])[0], 404)
+            wall.return_value = 1100  # A clock correction must not revive it after the 404.
+            self.assertEqual(actions.use(7, 'Alice', ticket['use_token'])[0], 409)
+            send.assert_not_called()
+            old = actions.prepare(7, 'Alice')[1]
+            observer.prepare(7, 'Alice')
+            self.assertEqual(observer.find(7, old['operation_id'])[0], 404)
+            self.assertEqual(actions.use(7, 'Alice', old['use_token'])[0], 409)
+            send.assert_not_called()
+
+    def test_first_boot_crash_before_schema_commit_recovers(self):
+        child = """
+import os, sqlite3, sys, account_monitor as m
+sqlite3.connect = lambda *args, **kwargs: os._exit(36)
+m.ResetCardActions(sys.argv[1]).latest_for([7])
+"""
+        interrupted = subprocess.run([sys.executable, '-B', '-c', child, str(self.card_db)],
+                                     cwd=Path(account_monitor.__file__).parent, timeout=5)
+        self.assertEqual(interrupted.returncode, 36)
+        self.assertEqual(self.card_db.stat().st_size, 0)
+        restarted = account_monitor.ResetCardActions(self.card_db)
+        self.assertEqual(restarted.latest_for([7]), {})
+        self.assertTrue(account_monitor.ScheduleJournal(restarted).begin(7, 'a' * 32, True))
+
+    def test_shadow_status_from_scoped_account_projection(self):
+        self.assertIsNone(normalize(self.account, scoped=True)['reset_card_shadow'])
+        for changes, shadow in (({'is_shadow': True}, True), ({'is_shadow': False}, False),
+                                ({'parent_account_id': 3}, True)):
+            self.assertIs(normalize({**self.account, **changes}, scoped=True)['reset_card_shadow'], shadow)
+        with patch('account_monitor._config', return_value=('https://fixture.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._get') as read, patch('account_monitor._opener'):
+            read.side_effect = [self.account, {'rate_limit_reset_credits': {'available_count': 2}}]
+            self.assertTrue(account_monitor.query_reset_cards(7, for_use=True)[1]['shadow_unknown'])
+            read.side_effect = [{**self.account, 'is_shadow': True}]
+            self.assertEqual(account_monitor.query_reset_cards(7, for_use=True, identity_only=True)[0], 409)
+            with patch('account_monitor._request_json', side_effect=HTTPError('local', 409, 'conflict', {}, None)):
+                status, result = account_monitor._consume_reset_card(7)
+                self.assertEqual((status, result['outcome']), (409, 'rejected'))
+                self.assertIn('若为影子账号', result['error'])
+
+    def test_preparation_and_replay_cannot_race_an_inflight_redemption(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        started, release = Event(), Event()
+        def consume(_):
+            started.set()
+            self.assertTrue(release.wait(3))
+            return 200, {'outcome': 'confirmed'}
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'live', 'available_count': 2})), \
+             patch('account_monitor._consume_reset_card', side_effect=consume) as send, ThreadPoolExecutor(1) as pool:
+            prepared = actions.prepare(7, 'Alice')[1]
+            token = prepared['use_token']
+            pending = pool.submit(actions.use, 7, 'Alice', token)
+            try:
+                self.assertTrue(started.wait(2))
+                other = account_monitor.ResetCardActions(self.card_db)
+                self.assertEqual(other.find(7, prepared['operation_id'])[1]['operation']['outcome'], 'pending')
+                self.assertEqual(other.acknowledge(7, 'Bob', prepared['operation_id'])[0], 409)
+                self.assertEqual(actions.use(7, 'Alice', token)[0], 409)
+                self.assertEqual(actions.prepare(7, 'Bob')[0], 409)
+                self.assertEqual(actions.prepare(8, 'Bob')[0], 200)
+            finally:
+                release.set()
+            self.assertEqual(pending.result()[0], 200)
+            send.assert_called_once_with(7)
+
+    def test_unknown_restarts_block_other_operators_until_exact_acknowledgement(self):
+        first = account_monitor.ResetCardActions(self.card_db, 'https://EXAMPLE.invalid/')
+        second = account_monitor.ResetCardActions(self.card_db, 'https://example.invalid:443')
+        other_site = account_monitor.ResetCardActions(self.card_db, 'https://example.invalid/another')
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': 2})), \
+             patch('account_monitor._consume_reset_card', return_value=(502, {'outcome': 'unknown'})) as send:
+            a = first.prepare(7, 'Alice')[1]
+            b = second.prepare(7, 'Bob')[1]
+            first.use(7, 'Alice', a['use_token'])
+            op = a['operation_id']
+            self.assertEqual(second.prepare(7, 'Bob')[1]['operation']['outcome'], 'unknown')
+            self.assertEqual(second.use(7, 'Bob', b['use_token'])[0], 409)
+            self.assertEqual(second.acknowledge(7, 'Bob', b['operation_id'])[0], 409)
+            self.assertEqual(second.acknowledge(8, 'Bob', op)[0], 409)
+            self.assertEqual(other_site.find(7, op)[0], 404)
+            self.assertEqual(second.latest_for([8]), {})
+            self.assertEqual(second.acknowledge(7, 'Bob', op)[0], 200)
+            self.assertEqual(first.acknowledge(7, 'Alice', op)[0], 409)
+            self.assertEqual(first.prepare(7, 'Alice')[0], 200)
+            send.assert_called_once()
+
+    def test_confirmed_receipt_can_be_recovered_after_more_operations_without_revealing_card_counts(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': 2})), \
+             patch('account_monitor._consume_reset_card', return_value=(200, {
+                 'outcome': 'confirmed', 'available_count': 1, 'warning': '缓存刷新失败'})):
+            first = actions.prepare(7, 'Alice')[1]
+            _, immediate = actions.use(7, 'Alice', first['use_token'])
+            second = actions.prepare(7, 'Bob')[1]
+            actions.use(7, 'Bob', second['use_token'])
+            restarted = account_monitor.ResetCardActions(self.card_db)
+            code, old = restarted.find(7, first['operation_id'])
+            self.assertEqual(code, 200)
+            self.assertEqual(old['operation'], immediate['operation'])
+            self.assertEqual(old['operation']['warning'], '缓存刷新失败')
+            self.assertEqual(old['operation']['outcome'], 'confirmed')
+            self.assertNotIn('available_count', old['operation'])
+            latest = restarted.latest_for([7])['7']
+            self.assertEqual(latest['id'], second['operation_id'])
+            self.assertGreater(latest['seq'], old['operation']['seq'])
+
+    def test_rejected_receipt_preserves_the_original_reason(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': 2})), \
+             patch('account_monitor._consume_reset_card', return_value=(409, {'outcome': 'rejected', 'error': '没有可用卡'})):
+            prepared = actions.prepare(7, 'Alice')[1]
+            code, result = actions.use(7, 'Alice', prepared['use_token'])
+            self.assertEqual(code, 409)
+            self.assertEqual(result['operation']['error'], result['error'])
+            self.assertEqual(actions.find(7, prepared['operation_id'])[1]['operation'], result['operation'])
+
+    def test_process_exit_after_durable_intent_leaves_manual_review(self):
+        child = """
+import os, sys, account_monitor as m
+m.query_reset_cards = lambda *args, **kw: (200, {'source': 'cached', 'available_count': None})
+m._consume_reset_card = lambda _: os._exit(26)
+a = m.ResetCardActions(sys.argv[1])
+receipt = a.prepare(7, 'Alice')[1]
+a.use(7, 'Alice', receipt['use_token'])
+"""
+        crashed = subprocess.run([sys.executable, '-B', '-c', child, str(self.card_db)],
+                                 cwd=Path(account_monitor.__file__).parent, timeout=10)
+        self.assertEqual(crashed.returncode, 26)
+        restarted = account_monitor.ResetCardActions(self.card_db)
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': 2})):
+            code, result = restarted.prepare(7, 'Bob')
+            self.assertEqual(code, 409)
+            self.assertEqual(result['operation']['outcome'], 'unknown')
+            self.assertEqual(restarted.acknowledge(7, 'Bob', result['operation']['id'])[0], 200)
+
+    def test_missing_store_prevents_post_and_finalization_failure_never_allows_replay(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': 2})), \
+             patch('account_monitor._consume_reset_card', return_value=(200, {'outcome': 'confirmed'})) as send:
+            before = actions.prepare(7, 'Alice')[1]
+            backup = self.card_db.with_suffix('.backup')
+            self.card_db.rename(backup)
+            self.assertEqual(actions.use(7, 'Alice', before['use_token'])[0], 503)
+            self.assertFalse(self.card_db.exists())
+            send.assert_not_called()
+            backup.rename(self.card_db)
+            with closing(sqlite3.connect(self.card_db)) as db:
+                db.execute("""CREATE TRIGGER full_disk BEFORE UPDATE ON operations
+                              BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END""")
+            after = actions.prepare(7, 'Alice')[1]
+            status, result = actions.use(7, 'Alice', after['use_token'])
+            self.assertEqual((status, result['outcome']), (502, 'unknown'))
+            self.assertEqual(actions.latest_for([7])['7']['outcome'], 'unknown')
+            self.assertEqual(actions.prepare(7, 'Bob')[0], 409)
+            self.assertEqual(actions.acknowledge(7, 'Bob', after['operation_id'])[0], 503)
+            send.assert_called_once()
+
+    def test_consumption_decodes_business_receipt_and_preserves_partial_success(self):
+        cases = [
+            ({'code': 'ok', 'quota': {'rate_limit_reset_credits': {'available_count': 0}}}, 'confirmed', 200),
+            ({'code': 'success', 'warning_code': 'account_state_recovery_failed'}, 'confirmed', 200),
+            ({'code': 'no_credit'}, 'rejected', 409),
+            ({'code': 'unrecognized'}, 'unknown', 502),
+            ({}, 'unknown', 502),
+        ]
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._request_json') as send:
+            for receipt, outcome, status in cases:
+                send.return_value = {**receipt, 'account': {'credentials': 'private-canary'}}
+                code, result = account_monitor._consume_reset_card(7)
+                self.assertEqual((code, result['outcome']), (status, outcome))
+                self.assertNotIn('private-canary', str(result))
+                if 'warning_code' in receipt:
+                    self.assertEqual(result['warning'], '账号状态恢复失败')
+                if 'quota' in receipt:
+                    self.assertEqual(result['available_count'], 0)
+                request = send.call_args.args[1]
+                self.assertEqual(request.full_url, 'https://example.invalid/api/v1/admin/openai/accounts/7/reset-quota')
+                self.assertEqual((request.method, request.data), ('POST', b'{}'))
+            send.reset_mock()
+            send.side_effect = TimeoutError('private-canary')
+            code, result = account_monitor._consume_reset_card(7)
+            self.assertEqual((code, result['outcome']), (502, 'unknown'))
+            self.assertNotIn('private-canary', str(result))
+            send.assert_called_once()
 
     def test_quota_reset_uses_absolute_timestamp_or_sample_plus_countdown(self):
         extra = {
@@ -138,6 +459,61 @@ class AccountMonitorTests(unittest.TestCase):
                 self.assertEqual(_get(opener, 'https://example.test', 'unused', '/usage'), {'items': []})
                 request = opener.open.call_args.args[0]
                 self.assertEqual(request.get_header('Accept-encoding'), 'gzip')
+
+
+class ScheduleJournalTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = account_monitor.ResetCardActions(Path(self.temp.name) / 'ledger.sqlite3', site='https://test.invalid')
+        self.journal = account_monitor.ScheduleJournal(self.store)
+
+    def test_legacy_migration_pending_and_old_directory_is_overlaid(self):
+        with self.store._db() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 0)
+        self.assertIsNone(self.journal.pending(17))
+        self.journal.begin(17, 'a'*32, False)
+        stale = {'accounts': [{'id': 17, 'schedulable': True, 'used_7d_percent': 30}], 'directory_started_at': 1.0}
+        self.assertIsNone(self.journal.changes(stale)[17]['schedulable'])
+        self.assertEqual(self.journal.changes(stale)[17]['schedule_operation_id'], 'a'*32)
+        state = {'id': 17, 'schedulable': False, 'status': '调度停止', 'status_category': 'stopped', 'healthy': False}
+        with patch.object(account_monitor.time, 'time', return_value=2.0):
+            self.journal.finish(17, 'a'*32, state)
+        self.assertEqual(self.journal.changes(stale), {17: {**state, 'schedule_revision': 3}})
+        self.assertTrue(stale['accounts'][0]['schedulable'])
+        self.assertEqual(self.journal.changes({**stale, 'directory_started_at': 3.0}), {})
+
+    def test_isolated_reader_consumes_external_observation_over_previous_receipt(self):
+        reader = account_monitor.ScheduleJournal(account_monitor.ResetCardActions(
+            self.store.database, site='https://test.invalid'))
+        old = {'id': 17, 'schedulable': False, 'status': '调度停止', 'status_category': 'stopped', 'healthy': False}
+        new = {'id': 17, 'schedulable': True, 'status': '正常', 'status_category': 'normal', 'healthy': True}
+        snapshot = {'accounts': [new.copy()], 'directory_started_at': 1.0}
+        self.journal.begin(17, 'a'*32, False)
+        self.journal.finish(17, 'a'*32, old)
+        self.assertEqual(reader.changes(snapshot), {17: {**old, 'schedule_revision': 3}})
+        reader.observe(17, new)
+        self.assertEqual(self.journal.changes(snapshot), {17: {**new, 'schedule_revision': 3}})
+
+    def test_receipt_visibility_checks_only_budgeted_candidates_once(self):
+        def access(account_id, **options):
+            self.assertTrue(options['identity_only'])
+            return {1:200, 2:403, 3:404, 4:503}[account_id], {}
+        with patch.object(account_monitor, 'query_reset_cards', side_effect=access) as check:
+            self.assertEqual(account_monitor.receipt_access([]), ({}, {}))
+            self.assertEqual(account_monitor.receipt_access([1,1,2,3,4,5,6]), ({
+                1:'visible', 2:'denied', 3:'denied', 4:'unavailable', 5:'deferred', 6:'deferred'}, {1: {}}))
+        self.assertEqual(check.call_count, 4)
+
+    def test_truncated_or_missing_schedule_schema_fails_closed(self):
+        self.journal.begin(17, 'a'*32, False)
+        with self.store._db() as db:
+            db.execute('DROP TABLE schedule_operations')
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.journal.begin(17, 'b'*32, True)
+        self.store.database.write_bytes(b'')
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.journal.pending(17)
 
 
 class OverloadRateTests(unittest.TestCase):

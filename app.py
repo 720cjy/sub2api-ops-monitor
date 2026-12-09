@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from itertools import chain
 import fcntl
 import ipaddress
 import math
@@ -19,7 +20,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -41,8 +43,12 @@ ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_HOSTS.update(host.strip() for host in os.getenv("OPS_MONITOR_ALLOWED_HOSTS", "").split(",") if host.strip())
 WRITE_TOKEN = secrets.token_urlsafe(32)
 ACCOUNT_MONITOR_ENABLED = os.getenv("OPS_ACCOUNT_MONITOR_ENABLED", "true").lower() == "true"
-ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "false").lower() == "true"
-_schedule_locks = tuple(threading.Lock() for _ in range(32))
+ACCOUNT_RESET_CARDS_ENABLED = os.getenv("OPS_ACCOUNT_RESET_CARDS_ENABLED", "false").strip().lower() == "true"
+reset_card_actions = account_monitor.ResetCardActions()
+ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "false").strip().lower() == "true"
+RESET_CARD_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_RESET_CARDS_OPERATORS", "").split(",") if name.strip()}
+SCHEDULING_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_SCHEDULING_OPERATORS", "").split(",") if name.strip()}
+schedule_journal = account_monitor.ScheduleJournal(reset_card_actions)
 AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
@@ -78,6 +84,7 @@ ROTATION_ERROR_PATTERNS = (
 DEFAULT_STRATEGY_ID = "default-upstream"
 MAX_QUARANTINE_RATIO = 0.8
 MIN_GROUP_MODEL_CAPACITY = max(1, int(os.getenv("MIN_GROUP_MODEL_CAPACITY", "1")))
+MIN_GROUP_CAPACITY = max(1, int(os.getenv("MIN_GROUP_CAPACITY") or MIN_GROUP_MODEL_CAPACITY))
 GROUP_MUTATION_PATH = os.getenv("SUB2API_ATOMIC_GROUP_PATH", "").strip()
 STOCK_ROTATION = os.getenv("SUB2API_ROTATION_MODE", "receipts") == "stock"
 
@@ -95,6 +102,21 @@ def is_loopback_bind(host: str) -> bool:
 REMOTE_BIND_REQUIRES_OPERATOR = not is_loopback_bind(BIND_HOST)
 
 
+def account_operator_allowed(actor: str, operators: set[str]) -> bool:
+    # actor comes only from Handler.operator(), after authenticating the proxy.
+    if AUDIT_PROXY_SECRET:
+        return actor != "@local" and actor in operators
+    return not REMOTE_BIND_REQUIRES_OPERATOR and "@local" in operators
+
+
+def can_reset_cards(actor: str) -> bool:
+    return ACCOUNT_RESET_CARDS_ENABLED and account_operator_allowed(actor, RESET_CARD_OPERATORS)
+
+
+def can_schedule_accounts(actor: str) -> bool:
+    return ACCOUNT_SCHEDULING_ENABLED and account_operator_allowed(actor, SCHEDULING_OPERATORS)
+
+
 def atomic_group_path_ready() -> bool:
     return GROUP_MUTATION_PATH == "/api/v1/admin/accounts/{account_id}/group-memberships"
 
@@ -102,6 +124,9 @@ def atomic_group_path_ready() -> bool:
 ROTATION_API = "/api/v1/admin/rotation"
 ROTATION_PROTOCOL = "membership-receipts-v1"
 ERROR_LOOKBACK_SECONDS = 600
+STOCK_SCAN_MAX_READS = max(2, int(os.getenv("STOCK_SCAN_MAX_READS", "16")))
+STOCK_SCAN_SECONDS = max(1, int(os.getenv("STOCK_SCAN_SECONDS", "10")))
+STOCK_MAX_PENDING_READS = 4
 
 
 SENSITIVE_KEYS = {"api_key", "user_id", "user_email", "request_id", "trace_id"}
@@ -245,6 +270,17 @@ class APIError(RuntimeError):
     pass
 
 
+class CapacityDeferred(RuntimeError):
+    """No writes were made; retry this decision with a fresh view next poll."""
+
+
+def await_capacity_read(future, deadline):
+    try:
+        return future.result(timeout=max(0, deadline - time.monotonic()))
+    except FutureTimeout:
+        raise CapacityDeferred("本轮容量核对超时") from None
+
+
 class OperationNotRecorded(APIError):
     """Lookup found no receipt. This alone cannot establish the outcome of a write."""
 
@@ -319,7 +355,7 @@ class Client:
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/json", "User-Agent": "sub2api-ops-monitor/1.0", **({"x-api-key": self.api_key} if self.api_key else {})}
 
-    def _urlopen(self, request: urllib.request.Request):
+    def _urlopen(self, request: urllib.request.Request, *, deadline: float | None = None):
         # urllib otherwise copies x-api-key when following a redirect.
         handlers = [SameOriginRedirect, urllib.request.HTTPSHandler(context=SSL_CONTEXT)]
         if self.keyed_http:
@@ -330,29 +366,49 @@ class Client:
             try:
                 if self.api_key and self.base_url == BASE_URL and self.api_key == API_KEY:
                     account_monitor.note_admin_request()
-                return opener.open(request, timeout=TIMEOUT)
+                timeout = TIMEOUT if deadline is None else min(TIMEOUT, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise CapacityDeferred("容量核对超时")
+                return opener.open(request, timeout=timeout)
             except urllib.error.HTTPError:
                 raise
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 detail = str(getattr(exc, "reason", exc)).lower()
                 transient = any(token in detail for token in ("ssl", "eof", "timeout", "timed out", "connection reset", "unexpected"))
-                if attempt == 0 and transient and request.get_method() in {"GET", "HEAD"}:
+                if deadline is None and attempt == 0 and transient and request.get_method() in {"GET", "HEAD"}:
                     time.sleep(0.25)
                     continue
                 raise
         raise last_error or OSError("请求失败")
 
-    def get(self, path: str, extra_query: dict[str, str] | None = None) -> Any:
+    @staticmethod
+    def read_body(response, limit: int, deadline: float | None) -> bytes:
+        if deadline is None:
+            return response.read(limit)
+        # read1 returns after at most one buffered raw read. A body trickling
+        # bytes must not reset the entire operation's time allowance.
+        body = bytearray()
+        while len(body) < limit:
+            if time.monotonic() >= deadline:
+                raise CapacityDeferred("容量核对超时")
+            chunk = response.read1(min(65536, limit - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+        return bytes(body)
+
+    def get(self, path: str, extra_query: dict[str, str] | None = None, *, deadline: float | None = None) -> Any:
         query_values = {"page": "1", "page_size": str(PAGE_SIZE)}
         if extra_query:
             query_values.update(extra_query)
         request = urllib.request.Request(f"{self.base_url}{path}?{urllib.parse.urlencode(query_values)}", headers=self._headers(), method="GET")
         try:
-            with self._urlopen(request) as response:
-                body = response.read(8 * 1024 * 1024)
+            with (self._urlopen(request) if deadline is None else self._urlopen(request, deadline=deadline)) as response:
+                body = self.read_body(response, 8 * 1024 * 1024, deadline)
         except urllib.error.HTTPError as exc:
-            raw_error = exc.read(500).decode("utf-8", "replace")
+            with exc:
+                raw_error = self.read_body(exc, 500, deadline).decode("utf-8", "replace")
             if exc.code == 404 and path.startswith(f"{ROTATION_API}/operations/"):
                 try:
                     result = unwrap(json.loads(raw_error))
@@ -639,7 +695,7 @@ def pick(item: dict[str, Any], *keys: str) -> Any:
 def normalize_error(item: dict[str, Any], source: str) -> dict[str, Any]:
     created = pick(item, "created_at", "occurred_at", "timestamp", "time")
     message = pick(item, "message", "error", "detail", "response_body") or ""
-    return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"), "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
+    return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"), "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "upstream_model": pick(item, "upstream_model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
 
 
 def error_dedup_id(error: dict[str, Any]) -> str:
@@ -657,7 +713,7 @@ def error_dedup_id(error: dict[str, Any]) -> str:
     return f"fingerprint:{fingerprint}"
 
 
-def candidate_available(account: dict[str, Any], model: str, current: float) -> bool:
+def candidate_available(account: dict[str, Any], model: str | None, current: float) -> bool:
     """Conservative subset of Sub2API's account scheduling checks."""
     if account.get("schedulable") is not True or str(account.get("status") or "").lower() != "active":
         return False
@@ -667,15 +723,39 @@ def candidate_available(account: dict[str, Any], model: str, current: float) -> 
             parsed = parse_time(value)
             if parsed is None or parsed > current:
                 return False
-    if account.get("auto_pause_on_expired") is True:
-        expiry = parse_time(account.get("expires_at"))
+    raw_expiry = account.get("expires_at", "")
+    # Sub2API returns Unix seconds, or explicit null for an account without expiry.
+    # Restricted detail responses can expose the deadline but omit the pause policy.
+    check_expiry = account.get("auto_pause_on_expired", "expires_at" in account)
+    if check_expiry is not False and raw_expiry is not None:
+        if type(raw_expiry) is int:
+            try:
+                expiry = datetime.fromtimestamp(raw_expiry, timezone.utc).timestamp()
+            except (OverflowError, OSError, ValueError):
+                return False
+        else:
+            expiry = parse_time(raw_expiry)
         if expiry is None or expiry <= current:
             return False
-    blocked = account.get("model_rate_limits") or {}
-    if isinstance(blocked, dict) and model in blocked:
-        until = parse_time(blocked[model])
-        if until is None or until > current:
+    if model is None:
+        return True  # Stock rotation checks group membership and account-wide health.
+    extra = account.get("extra")
+    if extra is not None and not isinstance(extra, dict):
+        return False
+    credentials = account.get("credentials") or {}
+    mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
+    mapped = mapping.get(model) if isinstance(mapping, dict) else None
+    model_keys = {model, mapped} if isinstance(mapped, str) else {model}
+    for limits in (account.get("model_rate_limits"), (extra or {}).get("model_rate_limits")):
+        if limits is None:
+            continue
+        if not isinstance(limits, dict):
             return False
+        for name in model_keys.intersection(limits):
+            value = limits[name]
+            until = parse_time(value.get("rate_limit_reset_at") if isinstance(value, dict) else value)
+            if until is None or until > current:
+                return False
     return True
 
 
@@ -737,7 +817,8 @@ def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": pick(item, "id"), "request_id": pick(item, "request_id"),
         "created_at": created, "ts": parse_time(created), "status": "success",
-        "account_id": pick(item, "account_id"),
+        "account_id": pick(item, "account_id"), "group_id": pick(item, "group_id"),
+        "requested_model": pick(item, "requested_model", "model"),
         "model": pick(item, "model"), "stream": item.get("stream"),
         "service_tier": pick(item, "service_tier"),
         "reasoning_effort": pick(item, "reasoning_effort"),
@@ -782,13 +863,21 @@ def in_window(item: dict[str, Any], start: float | None, end: float | None) -> b
 
 def default_strategies(cooldowns: list[int] | None = None) -> list[dict[str, Any]]:
     return [{"id": DEFAULT_STRATEGY_ID, "name": "默认上游异常", "platforms": ["openai"],
-             "group_ids": [], "status_codes": [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS),
+             "group_ids": [], "status_codes": [503] if STOCK_ROTATION else [500, 502, 503], "keywords": list(ROTATION_ERROR_PATTERNS),
              "cooldowns": list(COOLDOWN_SECONDS) if cooldowns is None else cooldowns}]
 
 
 class RotationStore:
     def __init__(self) -> None:
         self.lock = threading.RLock()
+        self.poll_rotation_lock = threading.Lock()
+        self.schedule_revision = 0
+        self.stock_retry_errors = {}
+        self.next_stock_scope = None
+        self.stock_network_resume_at = None
+        self.last_capacity_read = {}
+        self.preferred_backups = set()
+        self.pending_capacity_reads = {}
         self.started_at = time.time()
         self.enabled = AUTO_ROTATION_ENABLED
         self.resume_after_network = False
@@ -808,6 +897,27 @@ class RotationStore:
         self.reload_required = False
         self.file_signature = None
         self.load()
+
+    def start_capacity_read(self, key, read):
+        """Bound read-only workers even if an upstream resolver or HTTP header stalls."""
+        with self.lock:
+            self.pending_capacity_reads = {k: t for k, t in self.pending_capacity_reads.items() if t.is_alive()}
+            if key in self.pending_capacity_reads:
+                raise APIError("该账号上次容量读取尚未结束")
+            if len(self.pending_capacity_reads) >= STOCK_MAX_PENDING_READS:
+                raise CapacityDeferred("容量核对读取均在等待上游")
+            result = Future()
+
+            def lookup():
+                try:
+                    result.set_result(read())
+                except Exception as exc:
+                    result.set_exception(exc)
+
+            worker = threading.Thread(target=lookup, daemon=True, name="stock-capacity-read")
+            worker.start()
+            self.pending_capacity_reads[key] = worker
+            return result
 
     def load(self) -> None:
         try:
@@ -832,6 +942,19 @@ class RotationStore:
         self.started_at = raw.get("enabled_since", self.started_at)
         self.file_signature = signature
         self.recent_failures = raw.get("recent_failures", {})
+        if STOCK_ROTATION:
+            # Older stock states recorded triggered failures per model.
+            grouped = {}
+            for key, failures in self.recent_failures.items():
+                try:
+                    scope = json.loads(key)
+                except ValueError:
+                    continue
+                if isinstance(scope, list) and len(scope) == 3:
+                    members = grouped.setdefault(json.dumps([str(scope[0]).lower(), scope[1], ""]), {})
+                    for member, stamp in failures.items():
+                        members[member] = max(stamp, members.get(member, 0))
+            self.recent_failures = grouped
         self.entries = raw["entries"]
         removed = {(str(e.get("account_id")), str(e.get("group_id")), e.get("restore_at"))
                    for e in raw.get("events", []) if e.get("action") == "removed"
@@ -1007,7 +1130,8 @@ class RotationStore:
             active.sort(key=lambda item: float(item.get("restore_at") or 0))
             pending = [dict(entry, key=key, review_id=self.review_id(entry)) for key, entry in self.entries.items()
                        if entry.get("review_reason") or entry.get("restore_command") or entry["status"] == "quarantine_pending"]
-            return {"restore_error": self.restore_error, "capability_error": self.capability_error, "pending": pending, "storage_error": self.storage_error, "enabled": self.enabled, "network_paused": self.resume_after_network, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "settings_revision": self.settings_revision, "atomic_group_path_configured": atomic_group_path_ready()}
+            return {"mode": "stock" if STOCK_ROTATION else "receipts",
+                    "restore_error": self.restore_error, "capability_error": self.capability_error, "pending": pending, "storage_error": self.storage_error, "enabled": self.enabled, "network_paused": self.resume_after_network, "cooldowns": self.cooldowns, "active": active, "events": list(reversed(self.events[-EVENTS_LIMIT:])), "probe_enabled": self.probe_enabled, "probe_model": self.probe_model, "strategies": self.strategies, "settings_revision": self.settings_revision, "atomic_group_path_configured": atomic_group_path_ready()}
 
     def check_support(self, client: Client, action: str = "remove") -> None:
         try:
@@ -1051,6 +1175,8 @@ class RotationStore:
             except RotationStorageError:
                 self.enabled, self.resume_after_network, self.started_at, self.events = previous
                 raise
+            self.stock_retry_errors.clear()
+            self.next_stock_scope = self.stock_network_resume_at = None
             return self.enabled
 
     @property
@@ -1111,6 +1237,7 @@ class RotationStore:
                 self.enabled = True
                 if self.baseline_complete:
                     self.started_at = current
+                    self.stock_network_resume_at = current
                 self.events.append({"at": now(), "action": "network_resumed", "reason": "数据源恢复，重新开始处理新错误"})
                 self.save()
 
@@ -1167,7 +1294,7 @@ class RotationStore:
 
     def run(self, client: Client, errors: list[dict[str, Any]], accounts: dict[str, dict[str, Any]],
             current: float, allow_new_rotations: bool = True, *, recover: bool = True) -> None:
-        with self.lock:
+        with self.poll_rotation_lock, self.lock:
             self.ensure_storage()
             deferred: set[str] = set()
             try:
@@ -1187,25 +1314,49 @@ class RotationStore:
                 self.baseline(errors)
                 if not self.enabled:
                     return
+                scan = StockCapacityScan(self, current) if STOCK_ROTATION else None
+                if scan:
+                    self.last_capacity_read = {key: ts for key, ts in self.last_capacity_read.items() if key in accounts}
+                    self.preferred_backups.intersection_update(accounts)
+                    errors = [*self.stock_retry_errors.values(), *errors]
+                    self.stock_retry_errors.clear()
+                resumed = scan and self.stock_network_resume_at == self.started_at
                 recent = [error for error in errors
                           if (created := parse_time(error.get("created_at"))) is not None
-                          and max(self.started_at, current - ERROR_LOOKBACK_SECONDS) <= created <= current + 1]
+                          and current - ERROR_LOOKBACK_SECONDS <= created <= current + 1
+                          and (created >= self.started_at or resumed and error_dedup_id(error) in scan.retry_ids)]
+                if scan:
+                    # A request can produce separate upstream and client-visible
+                    # rows with the same identity but different status and text.
+                    matched = {}
+                    for event in recent:
+                        if self.match_strategy(event):
+                            matched.setdefault(error_dedup_id(event), event)
+                    recent = list(matched.values())
                 for scope, failures in list(self.recent_failures.items()):
-                    fresh = {key: ts for key, ts in failures.items() if ts >= max(self.started_at, current - ERROR_LOOKBACK_SECONDS)}
+                    cutoff = current - ERROR_LOOKBACK_SECONDS
+                    fresh = {key: ts for key, ts in failures.items() if ts >= (cutoff if resumed else max(self.started_at, cutoff))}
                     if fresh:
                         self.recent_failures[scope] = fresh
                     else:
                         del self.recent_failures[scope]
                 for error in recent:
-                    if self.match_strategy(error):
+                    if scan or self.match_strategy(error):
                         scope = [str(error.get(k) or "") for k in ("platform", "group_id", "model")]
+                        if STOCK_ROTATION:
+                            scope = [scope[0].lower(), scope[1], ""]
                         failures = self.recent_failures.setdefault(json.dumps(scope), {})
                         key = str(error.get("account_id") or "")
                         failures[key] = max(failures.get(key, 0), parse_time(error["created_at"]))
                 identified = {error_dedup_id(dict(e, attempt_id="")) for e in recent if e.get("attempt_id") and e.get("request_id")}
-                for error in sorted(recent, key=lambda item: parse_time(item.get("created_at")) or 0):
+                ordered = sorted(recent, key=lambda item: parse_time(item.get("created_at")) or 0)
+                if scan:
+                    ordered = scan.order(ordered, self.next_stock_scope)
+                for index, error in enumerate(ordered):
                     account_id = str(error.get("account_id"))
                     if account_id in deferred:
+                        if scan and error_dedup_id(error) not in self.seen_error_ids:
+                            self.stock_retry_errors[error_dedup_id(error)] = error
                         continue
                     alias = error_dedup_id(dict(error, attempt_id="")) if error.get("request_id") else ""
                     alias_seen = alias in self.seen_error_ids
@@ -1219,15 +1370,25 @@ class RotationStore:
                             self.seen_error_ids[key] = current
                         continue
                     try:
-                        scope = [str(error.get(k) or "") for k in ("platform", "group_id", "model")]
-                        excluded = set(self.recent_failures.get(json.dumps(scope), {}))
-                        excluded.update(self.recent_failures.get(json.dumps([*scope[:2], ""]), {}))
-                        self.handle_error(client, error, accounts, current, excluded)
+                        reads_before = scan.remaining if scan else 0
+                        self.handle_error(client, error, accounts, current, scan=scan)
                         if alias and error_dedup_id(error) in self.seen_error_ids:
                             if error.get("attempt_id"):
                                 self.seen_error_ids[alias] = current
                             elif not alias_seen:
                                 self.seen_error_ids["unattributed:" + alias] = current
+                    except CapacityDeferred as exc:
+                        self.seen_error_ids.pop(error_dedup_id(error), None)
+                        self.stock_retry_errors.update({error_dedup_id(e): e for e in ordered[index:]
+                                                        if self.match_strategy(e) and error_dedup_id(e) not in self.seen_error_ids})
+                        lane = scan.scope(error)
+                        self.next_stock_scope = lane
+                        if reads_before != scan.remaining:
+                            self.next_stock_scope = next((scan.scope(e) for e in chain(ordered[index+1:], ordered[:index])
+                                                          if scan.scope(e) != lane), lane)
+                        self.events.append({"at": now(), "action": "pending", "account_id": account_id,
+                                            "group_id": error.get("group_id"), "reason": f"{exc}，下轮重新核对"})
+                        break
                     except RejectedWrite:
                         continue
                     except APIError:
@@ -1235,6 +1396,8 @@ class RotationStore:
                         if entry.get("remove_command") or entry.get("review_reason"):
                             continue
                         self.seen_error_ids.pop(error_dedup_id(error), None)
+                        if scan:
+                            self.stock_retry_errors[error_dedup_id(error)] = error
                         deferred.add(account_id)
             finally:
                 if not self.storage_error:
@@ -1256,6 +1419,7 @@ class RotationStore:
         accounts: dict[str, dict[str, Any]],
         current: float,
         excluded_accounts: set[str] | None = None,
+        *, scan=None,
     ) -> None:
         strategy = self.match_strategy(error)
         if not strategy or ROTATION_REMOVALS_BLOCKED:
@@ -1306,7 +1470,7 @@ class RotationStore:
             return
 
         try:
-            account = read_account(client, account_id)
+            account = scan.read(client, account_id, dedup_id) if scan else read_account(client, account_id)
         except APIError as exc:
             self.events.append(dict(decision, at=now(), action="verification_failed", reason=f"写入前核对：{friendly_error(exc)}"))
             raise
@@ -1338,58 +1502,113 @@ class RotationStore:
             if group_number in group_ids_for(member)
         }
         production_total = len(production | quarantined)
-        all_abnormal = bool(production) and production <= (excluded_accounts or set())
         cap_reached = account_id not in quarantined and len(quarantined) >= int(production_total * MAX_QUARANTINE_RATIO)
         model = str(error.get("model") or "")
+        scope = [str(error.get("platform") or ""), group_id]
         excluded = set(excluded_accounts or ())
-        excluded.update(member_id for member_id, gid in uncertain_members if gid == group_number)
-        required_models = stock_models(account) if STOCK_ROTATION else set()
-        if STOCK_ROTATION and model not in required_models:
-            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对账号模型映射"))
+        if STOCK_ROTATION:
+            scope[0] = scope[0].lower()
+        group_failures = self.recent_failures.get(json.dumps([*scope, ""]), {})
+        if STOCK_ROTATION:
+            # A restored account can serve again even if the overlapping error feed
+            # still contains its pre-restoration failure.
+            excluded.update(member for member, failed_at in group_failures.items()
+                            if failed_at > float(self.entries.get(self.key(member, group_id), {}).get("restored_at", 0)))
+        else:
+            excluded.update(group_failures)
+            excluded.update(self.recent_failures.get(json.dumps([*scope, model]), {}))
+        all_abnormal = bool(production) and production <= excluded
+        excluded.update(quarantined)
+        group_status = f"分组 {production_total} 个账号，已静置 {len(quarantined)} 个"
+        if STOCK_ROTATION and production_total == 1:
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="保留分组最后一个账号",
+                                    reason=f"目标账号是分组最后一个成员（{group_status}）"))
             return
-        model_counts = dict.fromkeys(required_models, 0)
-        remaining = 0
-        if model:
-            for member_id, member in accounts.items():
-                if member_id == account_id or member_id in excluded or group_number not in group_ids_for(member) or (member_id, group_number) in uncertain_members:
+        if all_abnormal or cap_reached:
+            guard = "全账号异常" if all_abnormal else "80% 静置上限"
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
+                                    reason=f"{guard}，{group_status}"))
+            return
+        if STOCK_ROTATION:
+            try:
+                excluded.update(schedule_journal.pending_pauses())
+            except account_monitor.CARD_STORE_ERRORS as exc:
+                raise CapacityDeferred("无法核对待处理的账号暂停操作") from exc
+        minimum = MIN_GROUP_CAPACITY if STOCK_ROTATION else MIN_GROUP_MODEL_CAPACITY
+        if scan and minimum + 1 > STOCK_SCAN_MAX_READS:
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="容量核对读取上限不足",
+                                    reason=f"核对目标和 {minimum} 个备用账号至少需读取 {minimum + 1} 次，"
+                                           f"STOCK_SCAN_MAX_READS 当前为 {STOCK_SCAN_MAX_READS}"))
+            return
+        capacity_model = None if STOCK_ROTATION else model
+        backups = []
+        unreadable = 0
+        if STOCK_ROTATION or model:
+            members = accounts.items()
+            if scan:
+                # Recheck previously healthy candidates first, leaving room in
+                # each poll to discover the next spare. IDs only affect ordering.
+                members = sorted(members, key=lambda item: (
+                    item[0] not in self.preferred_backups, self.last_capacity_read.get(item[0], 0)))
+            for member_id, member in members:
+                if member_id == account_id or member_id in excluded or group_number not in group_ids_for(member):
                     continue
                 if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
                     continue
                 try:
-                    member = read_account(client, member_id)
+                    if scan:
+                        self.preferred_backups.discard(member_id)
+                    member = scan.read(client, member_id, dedup_id) if scan else read_account(client, member_id)
                 except APIError:
+                    unreadable += 1
                     continue
                 accounts[member_id] = member
-                if group_number not in group_ids_for(member):
+                if (group_number not in group_ids_for(member)
+                        or str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower()):
                     continue
-                if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
-                    continue
-                if not candidate_available(member, model, current):
-                    continue
-                if STOCK_ROTATION:
-                    for name in stock_models(member) & required_models:
-                        model_scope = json.dumps([str(error["platform"]), str(group_id), name])
-                        if (member_id not in self.recent_failures.get(model_scope, {})
-                                and candidate_available(member, name, current)):
-                            model_counts[name] += 1
-                    remaining = min(model_counts.values(), default=0)
-                else:
-                    remaining += 1
-                if remaining >= MIN_GROUP_MODEL_CAPACITY:
-                    break
-        if all_abnormal or cap_reached or remaining < MIN_GROUP_MODEL_CAPACITY:
-            guard = "全账号异常" if all_abnormal else "80% 静置上限" if cap_reached else "目标分组可用容量不足"
-            self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
-                                    reason=f"{guard}，已静置 {len(quarantined)}/{production_total} 个账号"))
+                check_at = scan.checked_time() if scan else current
+                if candidate_available(member, capacity_model, check_at):
+                    if scan:
+                        self.preferred_backups.add(member_id)
+                    backups.append(member)
+                    if len(backups) >= minimum:
+                        break
+        check_at = scan.checked_time() if scan else current
+        remaining = sum(candidate_available(member, capacity_model, check_at) for member in backups)
+        if remaining < minimum:
+            guard = "目标分组可用容量不足"
+            if STOCK_ROTATION:
+                reason = f"移出后同组可确认的健康备用账号 {remaining} 个，至少需要 {minimum} 个"
+            elif model:
+                reason = f"移出后模型 {redact_text(model)[:120]} 可确认的备用账号 {remaining} 个，至少需要 {minimum} 个"
+            else:
+                reason = "错误记录缺少模型，无法核对备用账号"
+            if unreadable:
+                reason += f"，另有 {unreadable} 个账号详情读取失败"
+            if scan:
+                self.stock_retry_errors[dedup_id] = error
+                self.seen_error_ids.pop(dedup_id, None)
+            if not scan or dedup_id not in scan.retry_ids:
+                self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
+                                        reason=f"{reason}（{group_status}）"))
             return
 
         self.check_support(client)
+        if scan:
+            current = scan.checked_time()
+            if created is not None and created < current - ERROR_LOOKBACK_SECONDS:
+                raise CapacityDeferred("错误已超出本轮处理时间窗")
         safe_message = redact_text(str(error.get("message") or ""))
         if STOCK_ROTATION:
-            self.save_pending(entry, status="quarantine_pending", restore_at=current + duration,
-                              model=model, last_error=safe_message, cooldown_seconds=duration,
-                              pending_groups=sorted(groups - {group_number}), decision=decision,
-                              errors=[*entry["errors"], {"at": current, "error_id": error_id}])
+            try:
+                self.save_pending(entry, status="quarantine_pending", restore_at=current + duration,
+                                  model=model, last_error=safe_message, cooldown_seconds=duration,
+                                  pending_groups=sorted(groups - {group_number}), decision=decision,
+                                  errors=[*entry["errors"], {"at": current, "error_id": error_id}])
+            except RotationStorageError:
+                self.seen_error_ids.pop(dedup_id, None)
+                self.stock_retry_errors[dedup_id] = error
+                raise
             self.stock_change(client, accounts, entry, current, member=False, before=account)
             return
         command = {"operation_id": secrets.token_hex(16), "group_id": group_number, "member": False,
@@ -1427,7 +1646,7 @@ class RotationStore:
         event = {"account_id": account_id, "group_id": group_id, "actor": actor}
         try:
             observed = read_account(client, account_id)
-            if group_ids_for(observed) != groups:
+            if set(group_ids_for(observed)) != set(groups):
                 raise APIError("写入前分组已变化")
             if groups != expected:
                 client.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": expected})
@@ -1441,6 +1660,15 @@ class RotationStore:
             self.save()
             raise
         accounts[account_id] = observed
+        if groups != expected:
+            # A verified membership change made by this instance also changes
+            # the expected group list of its other active rests for this account.
+            for sibling in self.entries.values():
+                previous = sibling.get("stock_remaining_groups")
+                if (sibling is not entry and str(sibling["account_id"]) == account_id
+                        and sibling.get("stock_removed") and previous is not None
+                        and set(previous) == set(groups)):
+                    sibling["stock_remaining_groups"] = expected.copy()
         if member:
             entry.pop("stock_removed", None)
             entry.pop("stock_remaining_groups", None)
@@ -1709,8 +1937,9 @@ class RotationStore:
             return True
 
 
-def read_account(client: Client, account_id: str) -> dict[str, Any]:
-    account = unwrap(client.get(f"/api/v1/admin/accounts/{account_id}"))
+def read_account(client: Client, account_id: str, *, deadline: float | None = None) -> dict[str, Any]:
+    path = f"/api/v1/admin/accounts/{account_id}"
+    account = unwrap(client.get(path) if deadline is None else client.get(path, deadline=deadline))
     if not isinstance(account, dict) or str(account.get("id")) != account_id:
         raise APIError("账号详情返回的 ID 不一致")
     groups = account.get("group_ids")
@@ -1742,17 +1971,6 @@ def group_ids_for(account: dict[str, Any]) -> list[int]:
     return result
 
 
-def stock_models(account: dict[str, Any]) -> set[str]:
-    credentials = account.get("credentials")
-    mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
-    if not isinstance(mapping, dict) or any(
-        not isinstance(label, str) or not label.strip() or "*" in label
-        for pair in mapping.items() for label in pair
-    ):
-        return set()
-    return set(mapping)
-
-
 def update_memberships(memberships: dict[str, list[str]], account_id: str, account: dict[str, Any]) -> None:
     for ids in memberships.values():
         if account_id in ids:
@@ -1761,6 +1979,68 @@ def update_memberships(memberships: dict[str, list[str]], account_id: str, accou
         ids = memberships.setdefault(str(group_id), [])
         if account_id not in ids:
             ids.append(account_id)
+
+
+class StockCapacityScan:
+    """One poll's bounded read-only checks. Mutation and recovery share the state lock."""
+
+    def __init__(self, rotation, current):
+        self.rotation = rotation
+        self.started = time.monotonic()
+        self.current = current
+        self.remaining = STOCK_SCAN_MAX_READS
+        self.deadline = self.started + STOCK_SCAN_SECONDS
+        self.retry_ids = set(rotation.stock_retry_errors)
+
+    def checked_time(self):
+        elapsed = time.monotonic() - self.started
+        if elapsed >= STOCK_SCAN_SECONDS:
+            raise CapacityDeferred("本轮容量核对超时")
+        return self.current + elapsed
+
+    @staticmethod
+    def scope(error):
+        return (str(error.get("account_id")), str(error.get("group_id")))
+
+    @classmethod
+    def order(cls, chronological, first):
+        """Share reads across account/group pairs, retaining chronological order in each pair."""
+        by_scope = {}
+        for event in chronological:
+            by_scope.setdefault(cls.scope(event), deque()).append(event)
+        scopes = deque(by_scope)
+        if first in by_scope:
+            scopes.rotate(-scopes.index(first))
+        ordered = []
+        while scopes:
+            scope = scopes.popleft()
+            ordered.append(by_scope[scope].popleft())
+            if by_scope[scope]:
+                scopes.append(scope)
+        return ordered
+
+    def read(self, client, account_id, dedup_id):
+        self.checked_time()
+        if self.remaining <= 0:
+            raise CapacityDeferred("本轮容量核对读取数已达上限")
+        rotation = self.rotation
+        future = rotation.start_capacity_read(account_id, lambda: read_account(client, account_id, deadline=self.deadline))
+        self.remaining -= 1
+        signature = rotation.file_signature
+        schedule_revision = rotation.schedule_revision
+        # An independent restore or settings save must not checkpoint this still pending error as handled.
+        seen_at = rotation.seen_error_ids.pop(dedup_id)
+        rotation.last_capacity_read[account_id] = time.monotonic()
+        rotation.lock.release()
+        try:
+            return await_capacity_read(future, self.deadline)
+        finally:
+            rotation.lock.acquire()
+            rotation.ensure_storage()
+            if signature != rotation.file_signature or schedule_revision != rotation.schedule_revision:
+                raise CapacityDeferred("容量核对期间轮换状态有变")
+            self.checked_time()
+            rotation.seen_error_ids[dedup_id] = seen_at
 
 
 class Store:
@@ -1978,6 +2258,8 @@ class Store:
                         sources[name] = {"state": "ok", "updated_at": stamp}
                     except APIError as exc:
                         unavailable = name == "logs" and str(exc).startswith(f"HTTP 404 {ENDPOINTS['logs']}:")
+                        if STOCK_ROTATION and name == "groups":
+                            unavailable = str(exc).startswith(("HTTP 403 /api/v1/admin/groups:", "HTTP 404 /api/v1/admin/groups:"))
                         sources[name] = {"state": "unavailable" if unavailable else "error", "error": friendly_error(exc)}
                         if not unavailable and name != "usage":
                             errors.append(friendly_error(exc))
@@ -1986,8 +2268,16 @@ class Store:
                 self.account_names = {key: pick(row, "name", "email") for key, row in account_map.items()}
             if sources["groups"]["state"] == "ok":
                 self.group_names = {str(pick(row, "id")): pick(row, "name") for row in rows(data["groups"])}
+            elif sources["groups"]["state"] == "unavailable":
+                self.group_names = {}
             upstream, request, logs = self._normalize(data.get("upstream", []), data.get("request", []), data.get("logs", []))
-            required = ("upstream", "request", "accounts", "groups")
+            required = ("upstream", "request", "accounts")
+            # Stock verifies group IDs on both target and backup account details.
+            # Only a denied/missing group-name API is optional when IDs are visible.
+            if sources["groups"]["state"] != "unavailable" or not memberships:
+                required += ("groups",)
+                if sources["groups"]["state"] == "unavailable":
+                    errors.append(sources["groups"]["error"])
             sources_ready = all(sources[name]["state"] == "ok" for name in required)
             previous_accounts = account_map.copy()
             try:
@@ -1997,8 +2287,8 @@ class Store:
                         self.rotation.resume_network(time.time())
                     else:
                         self.rotation.pause_for_network(next(sources[name]["error"] for name in required if sources[name]["state"] != "ok"))
-                    self.rotation.run(client, upstream + request, account_map, time.time(),
-                                      allow_new_rotations=sources_ready, recover=False)
+                self.rotation.run(client, upstream + request, account_map, time.time(),
+                                  allow_new_rotations=sources_ready, recover=False)
             except RotationStorageError:
                 pass  # Keep upstream monitoring live and expose the storage fault separately.
             except APIError as exc:
@@ -2225,58 +2515,202 @@ def read_schedule(client: Client, path: str, account_id: int) -> dict[str, Any]:
     return row
 
 
-def set_account_schedule(account_id: int, expected: bool, desired: bool, actor: str) -> tuple[int, dict[str, Any]]:
-    path = f"/api/v1/admin/accounts/{account_id}"
+def schedule_pending(account_id, operation, observed=None):
+    result = {**account_monitor.unknown_schedule(account_id), "outcome": "pending",
+              "operation_id": operation["id"], "desired": bool(operation["desired"]),
+              "schedule_revision": 2 * operation["seq"],
+              "error": "调度结果待核对，请读取该账号的最新状态"}
+    if type(observed) is bool:
+        result["observed_schedulable"] = observed
+    return result
 
-    def audit(outcome: str) -> None:
+
+def read_pause_backups(client, protected, resting, excluded, platform, deadline):
+    backups = {gid: {} for gid in protected}
+    for page in range(1, min(MAX_API_PAGES, STOCK_SCAN_MAX_READS) + 1):
+        if time.monotonic() >= deadline:
+            raise CapacityDeferred("容量核对超时")
+        raw = client.get("/api/v1/admin/accounts", {"page": str(page)}, deadline=deadline)
+        batch, meta = rows(raw), page_meta(raw)
+        for candidate in batch:
+            member = str(candidate.get("id") or "")
+            if (not member.isdecimal() or int(member) <= 0 or member in excluded
+                    or str(candidate.get("platform") or "").lower() != platform):
+                continue
+            for gid in protected.intersection(group_ids_for(candidate)):
+                if member not in resting[gid] and candidate_available(candidate, None, time.time()):
+                    backups[gid][member] = candidate
+        if all(len(members) >= MIN_GROUP_CAPACITY for members in backups.values()):
+            break
+        pages = meta.get("pages")
+        if not batch or (page >= pages if pages else len(batch) < (meta.get("page_size") or PAGE_SIZE)):
+            break
+    return backups
+
+
+def begin_schedule_change(client, account_id, row, operation_id, desired, membership_version):
+    """Serialize pause intents with stock membership writes, including after restart."""
+    if desired or not STOCK_ROTATION:
+        return schedule_journal.begin(account_id, operation_id, desired)
+    rotation = store.rotation
+
+    def reserve_pause():
+        seq = schedule_journal.begin(account_id, operation_id, False)
+        if seq:
+            rotation.schedule_revision += 1
+        return seq
+
+    with rotation.lock:
+        rotation.ensure_storage()
+        if membership_version != rotation.file_signature:
+            raise RotationConflict("核对账号期间分组状态发生变化，请重新操作")
+        resting = {}
+        for entry in rotation.entries.values():
+            if entry["status"] in ("quarantined", "quarantine_pending"):
+                resting.setdefault(int(entry["group_id"]), set()).add(str(entry["account_id"]))
+        membership_known = any(isinstance(row.get(key), list) for key in ("group_ids", "groups"))
+        protected = set(group_ids_for(row)) & resting.keys() if membership_known else set(resting)
+        if not protected:
+            return reserve_pause()
+        signature = rotation.file_signature, rotation.schedule_revision
+        excluded = schedule_journal.pending_pauses() | {str(account_id)}
+        platform = str(row.get("platform") or "").lower()
+        for gid in protected:
+            failures = rotation.recent_failures.get(json.dumps([platform, str(gid), ""]), {})
+            for member, failed_at in failures.items():
+                restored = float(rotation.entries.get(rotation.key(member, str(gid)), {}).get("restored_at") or 0)
+                if failed_at >= time.time() - ERROR_LOOKBACK_SECONDS and failed_at > restored:
+                    resting[gid].add(member)
+
+        # A late directory response can only produce a discarded list of backups.
+        # The request thread alone owns the intent reservation and any schedule write.
+        if not platform:
+            raise RotationConflict("无法核对账号平台，本次未暂停")
+        deadline = time.monotonic() + STOCK_SCAN_SECONDS
+        future = rotation.start_capacity_read(
+            ("pause", account_id), lambda: read_pause_backups(client, protected, resting, excluded, platform, deadline))
+    backups = await_capacity_read(future, deadline)
+    with rotation.lock:
+        rotation.ensure_storage()
+        if time.monotonic() >= deadline:
+            raise CapacityDeferred("容量核对超时")
+        if signature != (rotation.file_signature, rotation.schedule_revision):
+            raise RotationConflict("容量核对期间状态发生变化，请重新操作")
+        checked = time.time()
+        missing = sorted(gid for gid, members in backups.items()
+                         if sum(candidate_available(candidate, None, checked) for candidate in members.values()) < MIN_GROUP_CAPACITY)
+        if missing:
+            raise RotationConflict(f"分组 {', '.join(map(str, missing))} 有账号正在静置，"
+                                   f"暂停后无法确认保留 {MIN_GROUP_CAPACITY} 个健康备用账号")
+        return reserve_pause()
+
+
+def account_schedule(account_id, actor, *, expected=None, desired=None, operation_id=None, acknowledge=None):
+    """Serialize local decisions across workers. Only the explicit change path can dispatch a POST."""
+    path = f"/api/v1/admin/accounts/{account_id}"
+    operation_id = operation_id or (secrets.token_hex(16) if desired is not None else None)
+
+    def audit(outcome, receipt=None):
         print(json.dumps({"at": now(), "action": "account_schedulable", "operator": redact_text(actor),
-                          "account_id": account_id, "expected": expected, "desired": desired,
+                          "account_id": account_id, "desired": desired, "operation_id": receipt or operation_id,
                           "outcome": outcome}, ensure_ascii=False), flush=True)
 
-    with _schedule_locks[account_id % len(_schedule_locks)]:
-        if not API_KEY:
-            return 503, {"error": "未配置 Sub2API 管理密钥"}
-        try:
-            client = Client(BASE_URL, API_KEY)
-            row = read_schedule(client, path, account_id)
-        except (APIError, HTTPException, OSError):
-            audit("precheck_failed")
-            return 502, {"error": "无法读取上游账号，调度操作尚未执行"}
-        if row["schedulable"] != expected:
-            state = account_monitor.update_account(row)
-            audit("conflict")
-            return 409, {**state, "error": "调度状态已变化，请核对后再操作"}
-        if desired == expected:
-            return 200, account_monitor.update_account(row)
+    def observe(row):
+        state = account_monitor.update_account(row, publish=False)
+        seq = schedule_journal.observe(account_id, state)
+        return {**state, "schedule_revision": 2 * seq + 1}
 
-        audit("requested")
-        try:
-            client.post(path + "/schedulable", {"schedulable": desired})
-        except (APIError, HTTPException, OSError):
-            # A transport failure can occur after the upstream commits. Resolve by reading, never by replaying.
-            pass
-        try:
-            row = read_schedule(client, path, account_id)
-        except (APIError, HTTPException, OSError):
-            state = account_monitor.mark_schedule_unknown(account_id)
-            audit("unconfirmed")
-            return 502, {**state, "error": "无法确认调度结果，请刷新账号并核对后再操作"}
-        if row["schedulable"] != desired:
-            state = account_monitor.update_account(row)
-            audit("not_applied")
-            return 502, {**state, "error": "上游回读显示调度变更未生效"}
-        availability = None
-        if desired:
+    intent_seq = None
+    if not API_KEY:
+        return 503, {"outcome": "not_sent", "error": "未配置 Sub2API 管理密钥"}
+    try:
+        with schedule_journal.lock(account_id):
+            pending = schedule_journal.pending(account_id)
             try:
-                data = unwrap(client.get("/api/v1/admin/ops/account-availability"))
-                states = data.get("account") if isinstance(data, dict) else None
-                if isinstance(states, dict):
-                    availability = states.get(str(account_id))
+                client = Client(BASE_URL, API_KEY)
+                membership_version = store.rotation.file_signature if STOCK_ROTATION and desired is False else None
+                row = read_schedule(client, path, account_id)
             except (APIError, HTTPException, OSError):
-                pass  # The scheduling flag was verified independently of health.
-        state = account_monitor.update_account(row, availability)
-        audit("confirmed")
-        return 200, state
+                audit("precheck_failed")
+                if pending or desired is None:
+                    return 502, {"outcome": "unavailable", "error": "暂时无法核对该账号的调度状态"}
+                return 502, {"outcome": "not_sent", "error": "无法读取上游账号，本次请求未更改调度"}
+            if desired is None and not acknowledge and operation_id:
+                # Serialize a no-intent observation with any delayed dispatch
+                # carrying that ID, even when another operator has an open intent.
+                schedule_journal.begin(account_id, operation_id, None)
+            if pending:
+                if desired is not None or (acknowledge and acknowledge != pending["id"]):
+                    return 409, schedule_pending(account_id, pending)
+                if row["schedulable"] != bool(pending["desired"]) and not acknowledge:
+                    return 200, schedule_pending(account_id, pending, row["schedulable"])
+                state = account_monitor.update_account(row, publish=False)
+                schedule_journal.finish(account_id, pending["id"], state)
+                audit("acknowledged" if acknowledge else "verified", pending["id"])
+                return 200, {**state, "outcome": "verified", "operation_id": pending["id"],
+                             "schedule_revision": 2 * pending["seq"] + 1}
+            if acknowledge:
+                return 409, {"outcome": "rejected", "error": "该调度记录已变化，请重新核对"}
+            if desired is None:
+                return 200, {**observe(row), "outcome": "verified"}
+            if row["schedulable"] != expected:
+                return 409, {**observe(row), "outcome": "conflict",
+                             "error": "调度状态已变化，请核对后再操作"}
+            if desired == expected:
+                return 200, {**observe(row), "outcome": "verified"}
+            try:
+                intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired, membership_version)
+            except RotationConflict as exc:
+                audit("capacity_blocked")
+                return 409, {"outcome": "not_sent", "error": str(exc)}
+            except (RotationStorageError, CapacityDeferred, APIError, OSError, HTTPException):
+                audit("capacity_unavailable")
+                return 503, {"outcome": "not_sent", "error": "无法核实静置分组的备用容量，本次未暂停"}
+            if not intent_seq:
+                return 409, {**observe(row), "outcome": "rejected",
+                             "error": "此调度请求已处理，请核对当前状态"}
+            audit("requested")
+            operation = {"id": operation_id, "desired": desired, "seq": intent_seq}
+            try:
+                client.post(path + "/schedulable", {"schedulable": desired})
+            except RejectedWrite as exc:
+                state = account_monitor.update_account(row, publish=False)
+                schedule_journal.finish(account_id, operation_id, state)
+                audit("rejected")
+                error = ("上游拒绝更改调度，请检查该账号的 accounts.status 权限" if exc.status in (401, 403)
+                         else "上游已拒绝此次调度更改")
+                return (403 if exc.status in (401, 403) else exc.status), {
+                    **state, "outcome": "rejected", "error": error, "schedule_revision": 2 * intent_seq + 1}
+            except (APIError, HTTPException, OSError):
+                pass  # Only an authoritative account read may confirm this change.
+            try:
+                row = read_schedule(client, path, account_id)
+            except (APIError, HTTPException, OSError):
+                audit("unconfirmed")
+                return 502, schedule_pending(account_id, operation)
+            if row["schedulable"] != desired:
+                audit("unconfirmed")
+                return 502, schedule_pending(account_id, operation, row["schedulable"])
+            availability = None
+            if desired:
+                try:
+                    data = unwrap(client.get("/api/v1/admin/ops/account-availability"))
+                    states = data.get("account") if isinstance(data, dict) else None
+                    if isinstance(states, dict):
+                        availability = states.get(str(account_id))
+                except (APIError, HTTPException, OSError):
+                    pass
+            state = account_monitor.update_account(row, availability, publish=False)
+            schedule_journal.finish(account_id, operation_id, state)
+            audit("confirmed")
+            return 200, {**state, "outcome": "confirmed", "operation_id": operation_id, "schedule_revision": 2 * intent_seq + 1}
+    except account_monitor.CARD_STORE_ERRORS:
+        audit("journal_unavailable")
+        if intent_seq:
+            return 503, schedule_pending(account_id, {"id": operation_id, "desired": desired, "seq": intent_seq})
+        return 503, {"outcome": "unavailable", "error": "调度记录暂不可用，请稍后核对"}
+
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2333,12 +2767,76 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(304, b"", "application/json; charset=utf-8", {"ETag": tag})
         self.send_json(200, payload, {"ETag": tag})
 
-    def send_accounts(self, *, force: bool = False) -> None:
+    def send_accounts(self, actor: str, *, force: bool = False) -> None:
         try:
             snapshot = account_monitor.snapshot(force=force)
         except account_monitor.SnapshotUnavailable as exc:
             return self.send_json(503, {"error": str(exc)})
-        self.send_json(200, {**snapshot, "scheduling_enabled": ACCOUNT_SCHEDULING_ENABLED})
+        can_schedule = can_schedule_accounts(actor)
+        schedule_error = ""
+        schedule_changes = {}
+        if can_schedule:
+            try:
+                schedule_changes = schedule_journal.changes(snapshot)
+            except account_monitor.CARD_STORE_ERRORS:
+                can_schedule = False
+                schedule_error = "调度记录不可读取，暂时无法更改调度"
+        can_use = can_reset_cards(actor)
+        card_operations = {}
+        store_error = ""
+        if can_use:
+            try:
+                card_operations = reset_card_actions.latest_for(row["id"] for row in snapshot["accounts"])
+            except account_monitor.CARD_STORE_ERRORS:
+                can_use = False
+                store_error = "用卡记录不可读取，暂时无法使用重置卡"
+        # The directory is cached, while permission to view a private receipt
+        # can change immediately. Check active holds before historical receipts.
+        active = [account_id for account_id, state in schedule_changes.items() if "schedule_operation_id" in state]
+        active.extend(int(key) for key, op in card_operations.items() if op["outcome"] in ("pending", "unknown"))
+        access, live = account_monitor.receipt_access(chain(active, schedule_changes, map(int, card_operations)))
+        verified = {account_id for account_id, status in access.items() if status == "visible"}
+        statuses = set(access.values())
+        notes = []
+        if "denied" in statuses:
+            notes.append("已隐藏当前无权读取的账号")
+        if "unavailable" in statuses:
+            notes.append("暂时无法核验部分账号权限，可在账号行单独核对")
+        if "deferred" in statuses:
+            notes.append("部分操作记录超过本次核验预算，可在账号行单独核对")
+        rows = []
+        for row in snapshot["accounts"]:
+            account_id = row["id"]
+            if access.get(account_id) == "denied":
+                continue
+            if account_id in verified and account_id in schedule_changes:
+                change = schedule_changes[account_id]
+                if "schedule_operation_id" not in change:
+                    observed = live[account_id]
+                    # Detail omits availability. Keep verified health for the
+                    # same active flag, but never replace a newer flag with it.
+                    if (observed["schedulable"] is not change["schedulable"] or observed["status"] != "状态待确认"
+                            or change["status"] not in ("正常", "429 / 限流", "上游拥载", "不可用")):
+                        change = {**change, **observed}
+                row = {**row, **change}
+            rows.append(row)
+        self.send_json(200, {**snapshot, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
+                             "schedule_store_error": schedule_error, "reset_cards_enabled": can_use,
+                             "reset_card_operations": {k: v for k, v in card_operations.items() if int(k) in verified},
+                             "private_access_partial": bool(statuses & {"deferred", "unavailable"}),
+                             "verified_private_accounts": sorted(verified) if notes else [], "private_access_note": " · ".join(notes),
+                             "reset_card_store_error": store_error})
+
+    def allow_card_record(self, account_id: int) -> bool:
+        if account_id < 2**63:
+            status, _ = account_monitor.query_reset_cards(account_id, identity_only=True)
+            if status == 200:
+                return True
+            if status >= 500 or status == 429:
+                self.send_json(503, {"error": "暂时无法核验账号访问权限"})
+                return False
+        self.send_json(404, {"error": "没有可访问的用卡记录"})
+        return False
 
     def do_GET(self) -> None:
         if not self.allowed_host():
@@ -2346,9 +2844,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         local_healthcheck = parsed.path == "/health" and is_loopback_bind(self.client_address[0])
-        if not local_healthcheck and (REMOTE_BIND_REQUIRES_OPERATOR or AUDIT_PROXY_SECRET):
+        actor = ""
+        if not local_healthcheck:
             try:
-                self.operator()
+                actor = self.operator()
             except ValueError as exc:
                 return self.send_json(403, {"error": str(exc)})
         if parsed.path in {"/", "/index.html"}:
@@ -2364,7 +2863,45 @@ class Handler(BaseHTTPRequestHandler):
                       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
             return self.send_bytes(200, page.encode(), "text/html; charset=utf-8", {"Content-Security-Policy": policy})
         if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts":
-            return self.send_accounts()
+            return self.send_accounts(actor)
+        schedule = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/schedulable", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and schedule:
+            if not self.allowed_write() or not can_schedule_accounts(actor):
+                return self.send_json(403, {"error": "当前请求未获授权核对调度"})
+            account_id = int(schedule[1])
+            ids = query.get("operation_id", [])
+            if account_id >= 2**63 or (ids and (len(ids) != 1 or not re.fullmatch("[0-9a-f]{32}", ids[0]))):
+                return self.send_json(400, {"error": "无效账号或调度记录"})
+            status, result = account_schedule(account_id, actor, operation_id=ids[0] if ids else None)
+            return self.send_json(status, result)
+        receipt = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards/operations/([0-9a-f]{32}|latest)", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and receipt:
+            if not can_reset_cards(actor):
+                return self.send_json(403, {"error": "当前操作员未获授权查看用卡记录"})
+            account_id = int(receipt[1])
+            if self.allow_card_record(account_id):
+                if receipt[2] == "latest":
+                    try:
+                        result = {"operation": reset_card_actions.latest_for([account_id]).get(str(account_id))}
+                        status = 200
+                    except account_monitor.CARD_STORE_ERRORS:
+                        status, result = 503, {"error": "暂时无法取得用卡记录"}
+                else:
+                    status, result = reset_card_actions.find(account_id, receipt[2])
+                self.send_json(status, result)
+            return
+        cards = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and cards:
+            if query.get("prepare") == ["1"]:
+                if not self.allowed_write() or not can_reset_cards(actor):
+                    return self.send_json(403, {"error": "当前请求未获授权使用重置卡"})
+                seen = self.headers.get("X-Ops-Seen-Card-Operation")
+                if seen is not None and seen != "none" and not re.fullmatch("[0-9a-f]{32}", seen):
+                    return self.send_json(400, {"error": "无效的前次用卡记录"})
+                status, result = reset_card_actions.prepare(int(cards[1]), actor, seen=seen)
+            else:
+                status, result = account_monitor.query_reset_cards(int(cards[1]))
+            return self.send_json(status, result)
         if parsed.path == "/health":
             health = store.health()
             return self.send_json(200 if health["ok"] else 503, health)
@@ -2412,18 +2949,56 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(403, {"error": str(exc)})
         if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts/refresh":
             self.read_write_payload()
-            return self.send_accounts(force=True)
+            return self.send_accounts(actor, force=True)
+        use_card = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards/use", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and use_card:
+            if not can_reset_cards(actor):
+                return self.send_json(403, {"outcome": "rejected", "error": "当前操作员未获授权使用或核对重置卡"})
+            account_id = int(use_card[1])
+            payload = self.read_write_payload()
+            if set(payload) == {"acknowledge_operation_id"}:
+                operation_id = payload["acknowledge_operation_id"]
+                if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+                    return self.send_json(400, {"outcome": "rejected", "error": "无效的用卡操作 ID"})
+                if self.allow_card_record(account_id):
+                    status, result = reset_card_actions.acknowledge(account_id, actor, operation_id)
+                    print(json.dumps({"action": "reset_card_review", "at": now(), "operator": redact_text(actor),
+                                      "account_id": account_id, "operation_id": operation_id,
+                                      "outcome": result["outcome"]}, ensure_ascii=False), flush=True)
+                    self.send_json(status, result)
+                return
+            token = payload.get("use_token")
+            if (account_id >= 2**63 or set(payload) != {"use_token"} or not isinstance(token, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token)):
+                return self.send_json(400, {"outcome": "rejected", "error": "无效的账号或用卡确认凭证"})
+            audit = {"action": "reset_card_use", "operator": redact_text(actor), "account_id": account_id}
+            print(json.dumps({**audit, "at": now(), "outcome": "received"}, ensure_ascii=False), flush=True)
+            status, result = reset_card_actions.use(account_id, actor, token)
+            print(json.dumps({**audit, "at": now(), "outcome": result["outcome"],
+                              "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
+            return self.send_json(status, result)
         schedule = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/schedulable", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and schedule:
-            if not ACCOUNT_SCHEDULING_ENABLED:
-                return self.send_json(403, {"error": "账号调度处于只读模式"})
+            if not can_schedule_accounts(actor):
+                return self.send_json(403, {"outcome": "not_sent", "error": "当前操作员没有账号调度写入权限"})
             account_id = int(schedule[1])
             if account_id > 2**63 - 1:
                 return self.send_json(400, {"error": "无效账号 ID"})
             payload = self.read_write_payload()
-            if set(payload) != {"schedulable", "expected"} or any(type(v) is not bool for v in payload.values()):
-                return self.send_json(400, {"error": "请提供调度开关的新值和修改前的布尔值"})
-            status, result = set_account_schedule(account_id, payload["expected"], payload["schedulable"], actor)
+            if set(payload) == {"acknowledge_operation_id"}:
+                ack = payload["acknowledge_operation_id"]
+                if not isinstance(ack, str) or not re.fullmatch("[0-9a-f]{32}", ack):
+                    return self.send_json(400, {"error": "无效调度记录"})
+                status, result = account_schedule(account_id, actor, acknowledge=ack)
+            else:
+                valid_fields = ({"schedulable", "expected"}, {"schedulable", "expected", "operation_id"})
+                op = payload.get("operation_id")
+                if (set(payload) not in valid_fields or type(payload["schedulable"]) is not bool
+                        or type(payload["expected"]) is not bool or ("operation_id" in payload
+                        and (not isinstance(op, str) or not re.fullmatch("[0-9a-f]{32}", op)))):
+                    return self.send_json(400, {"error": "请提供有效的调度记录和更改前后的布尔值"})
+                status, result = account_schedule(account_id, actor, expected=payload["expected"],
+                                                  desired=payload["schedulable"], operation_id=op)
             return self.send_json(status, result)
         if parsed.path == "/api/refresh":
             store.poll()
