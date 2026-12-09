@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+import fcntl
 import gzip
 import hashlib
 from http.client import HTTPException
@@ -14,7 +16,9 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import secrets
+import sqlite3
 import ssl
 import threading
 import time
@@ -48,6 +52,7 @@ _daily_future = None
 _daily_scope = None
 _daily_started = 0.0
 _reset_card_slots = threading.BoundedSemaphore(4)
+CARD_STORE_ERRORS = (sqlite3.Error, OSError)
 
 
 class _AdminReadMeter:
@@ -206,7 +211,7 @@ def _reset_card_count(cards, *, live, checked_at):
     return min(count, available) or None
 
 
-def query_reset_cards(account_id, *, for_use=False):
+def query_reset_cards(account_id, *, for_use=False, identity_only=False):
     """Read one account's reset-credit count without activating Sub2API's automatic reset worker."""
     if type(account_id) is not int or not 0 < account_id < 2**63:
         return 400, {'error': '无效账号 ID'}
@@ -220,27 +225,35 @@ def query_reset_cards(account_id, *, for_use=False):
     # wakes its auto-reset worker, so for those keys only read the stored snapshot.
     source = 'live' if key.startswith('adm_sc_') else 'cached'
     detail_path = f'/api/v1/admin/accounts/{account_id}'
+    permission = '账号读取权限'
     try:
         opener = _opener()
-        note_admin_request()
+        if for_use or identity_only or source == 'cached':
+            note_admin_request()
+            account = _get(opener, base, key, detail_path)
+            if not isinstance(account, dict) or type(account.get('id')) is not int or account['id'] != account_id:
+                return 502, {'error': '上游未返回所查询的账号'}
+            if identity_only:
+                return 200, {}
+            if not _supports_reset_cards(account):
+                return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
+            if for_use and account.get('parent_account_id') is not None:
+                return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
         if source == 'live':
+            permission = 'openai.quota.read 权限'
+            note_admin_request()
             try:
                 usage = _get(opener, base, key, f'/api/v1/admin/openai/accounts/{account_id}/quota')
             except HTTPError as denied:
-                if denied.code != 403 or not for_use:
+                # Scoped Sub2API may hide a resource outside this permission's
+                # scope with a 404. Preparation already verified the account ID.
+                if denied.code not in (403, 404) or not for_use:
                     raise
-                # Quota reset and quota read are separate upstream permissions.
-                # Check account identity without disclosing counts from its cache.
                 denied.close()
                 source = 'unavailable'
-                note_admin_request()
-                usage = _get(opener, base, key, detail_path)
-        else:
-            usage = _get(opener, base, key, detail_path)
     except HTTPError as exc:
         exc.close()
         if exc.code in (401, 403):
-            permission = 'openai.quota.read 权限' if source == 'live' else '账号读取权限'
             return 403, {'error': f'上游拒绝查询，请检查该账号的{permission}'}
         if exc.code == 404:
             return 404, {'error': '账号不可见或上游未提供重置卡查询接口'}
@@ -254,19 +267,13 @@ def query_reset_cards(account_id, *, for_use=False):
     finally:
         _reset_card_slots.release()
 
-    if not isinstance(usage, dict):
-        return 502, {'error': '上游重置卡数据格式无效'}
     if source == 'live':
+        if not isinstance(usage, dict):
+            return 502, {'error': '上游重置卡数据格式无效'}
         cards = usage.get('rate_limit_reset_credits')
         sampled_at = usage.get('fetched_at')
     else:
-        if type(usage.get('id')) is not int or usage['id'] != account_id:
-            return 502, {'error': '上游未返回所查询的账号'}
-        if not _supports_reset_cards(usage):
-            return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
-        if for_use and usage.get('parent_account_id'):
-            return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
-        extra = usage.get('extra') if source == 'cached' else None
+        extra = account.get('extra') if source == 'cached' else None
         cards = extra.get('codex_reset_credit_snapshot') if isinstance(extra, dict) else None
         sampled_at = cards.get('fetched_at') if isinstance(cards, dict) else None
     checked_at = datetime.now(timezone.utc)
@@ -330,46 +337,218 @@ def _consume_reset_card(account_id):
 
 
 class ResetCardActions:
-    """Authorize one confirmed spend per preparation, across dashboard clients."""
+    """Persist the intent before dispatch. Never redispatch a previously recorded operation."""
 
-    def __init__(self):
+    def __init__(self, database=None, site=None):
+        rotation = Path(os.getenv('AUTO_ROTATION_STATE_FILE', './data/auto-rotation.json'))
+        self.database = Path(database) if database else rotation.with_name(rotation.name + '.reset-cards.sqlite3')
+        upstream = os.getenv('SUB2API_BASE_URL', '').strip().rstrip('/') if site is None else site
+        try:
+            parsed = urlsplit(upstream)
+            port = parsed.port or {'http': 80, 'https': 443}.get(parsed.scheme)
+            identity = (parsed.scheme.lower(), (parsed.hostname or '').lower(), port, parsed.path.rstrip('/'))
+        except ValueError:
+            identity = (upstream,)  # The upstream reader reports invalid configuration before any write.
+        self.site = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         self.lock = threading.Lock()
-        self.busy = set()
         self.tickets = OrderedDict()
 
-    def prepare(self, account_id, actor):
-        with self.lock:
-            if account_id in self.busy:
-                return 409, {'error': '该账号正在处理用卡操作，请等待结果'}
-            self.busy.add(account_id)
-            self.tickets.pop(account_id, None)
+    @contextmanager
+    def _db(self):
+        self.database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # A missing database after initialization must never look like an
+        # empty history. Serialize first-time setup across processes as well.
+        marker = self.database.with_name(self.database.name + '.initialized')
+        with marker.open('a+b') as initialized:
+            fcntl.flock(initialized, fcntl.LOCK_EX)
+            initialized.seek(0)
+            marked = bool(initialized.read(1))
+            new = not self.database.exists()
+            if new and marked:
+                raise sqlite3.DatabaseError('previous ledger missing')
+            if new:
+                os.close(os.open(self.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            uri = self.database.absolute().as_uri() + '?mode=rw'
+            db = sqlite3.connect(uri, uri=True, timeout=3)
+            try:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA synchronous=FULL")
+                if new:
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("""CREATE TABLE operations (
+                            seq INTEGER PRIMARY KEY, site TEXT NOT NULL, account_id INTEGER NOT NULL,
+                            id TEXT NOT NULL UNIQUE, outcome TEXT NOT NULL CHECK(outcome IN
+                            ('pending','unknown','confirmed','rejected','acknowledged')), message TEXT,
+                            updated_at TEXT NOT NULL, operator TEXT NOT NULL, reviewed_by TEXT)""")
+                        db.execute("CREATE INDEX account_operations ON operations(site, account_id, seq)")
+                if not marked:
+                    db.execute("SELECT id FROM operations LIMIT 0")
+                    initialized.write(b'1')
+                    initialized.flush()
+                    os.fsync(initialized.fileno())
+            except BaseException:
+                db.close()
+                raise
+        with closing(db):
+            with db:
+                yield db
+
+    @contextmanager
+    def _account_lock(self, account_id):
+        # The OS releases this lock on process exit. It separates a live POST
+        # from an orphaned intent even when workers on the same volume overlap.
+        directory = self.database.with_name(self.database.name + '.locks')
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = directory / f'{self.site}-{account_id}.lock'
+        with path.open('ab') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+    def _latest(self, db, account_id):
+        return db.execute("SELECT * FROM operations WHERE site=? AND account_id=? ORDER BY seq DESC LIMIT 1",
+                          (self.site, account_id)).fetchone()
+
+    @staticmethod
+    def _operation(row, outcome=None):
+        if row['outcome'] not in ('pending', 'unknown', 'confirmed', 'rejected', 'acknowledged'):
+            raise sqlite3.DatabaseError('invalid stored outcome')
+        # Historical receipts keep the action outcome independent of later
+        # changes to the upstream key's permission to read quota balances.
+        result = {'id': row['id'], 'seq': row['seq'], 'outcome': outcome or row['outcome'],
+                  'updated_at': row['updated_at']}
+        if row['message']:
+            result['warning' if result['outcome'] == 'confirmed' else 'error'] = row['message']
+        return result
+
+    def _read_operation(self, db, row):
+        if row['outcome'] != 'pending':
+            return self._operation(row)
         try:
-            status, result = query_reset_cards(account_id, for_use=True)
-            if status != 200 or (result['source'] == 'live' and result['available_count'] == 0):
-                return status, result
-            token = secrets.token_urlsafe(32)
-            with self.lock:
-                self.tickets[account_id] = (actor, token, time.monotonic() + 300)
-                if len(self.tickets) > 10_000:
-                    self.tickets.popitem(last=False)
-            return 200, {**result, 'use_token': token}
-        finally:
-            with self.lock:
-                self.busy.discard(account_id)
+            with self._account_lock(row['account_id']):
+                # The live owner might have committed just after the first SELECT.
+                row = db.execute("SELECT * FROM operations WHERE id=?", (row['id'],)).fetchone()
+                return self._operation(row, 'unknown' if row['outcome'] == 'pending' else row['outcome'])
+        except BlockingIOError:
+            return self._operation(row)
+
+    @staticmethod
+    def _unavailable():
+        return 503, {'outcome': 'rejected', 'error': '用卡记录不可读取或写入，暂时无法使用重置卡'}
+
+    def latest_for(self, account_ids):
+        result = {}
+        ids = list(account_ids)
+        with self._db() as db:
+            for start in range(0, len(ids), 400):
+                batch = ids[start:start + 400]
+                marks = ','.join('?' for _ in batch)
+                rows = db.execute(f"""SELECT * FROM operations WHERE seq IN (
+                    SELECT MAX(seq) FROM operations WHERE site=? AND account_id IN ({marks}) GROUP BY account_id)""",
+                                  (self.site, *batch)).fetchall()
+                for row in rows:
+                    result[str(row['account_id'])] = self._read_operation(db, row)
+        return result
+
+    def find(self, account_id, operation_id):
+        try:
+            with self._db() as db:
+                row = db.execute("SELECT * FROM operations WHERE site=? AND account_id=? AND id=?",
+                                 (self.site, account_id, operation_id)).fetchone()
+                if row:
+                    return 200, {'operation': self._read_operation(db, row)}
+        except (sqlite3.Error, OSError):
+            return self._unavailable()
+        return 404, {'error': '没有可访问的用卡记录'}
+
+    def prepare(self, account_id, actor):
+        status, result = query_reset_cards(account_id, for_use=True)
+        if status != 200:
+            return status, result
+        try:
+            last = self.latest_for([account_id]).get(str(account_id))
+        except (sqlite3.Error, OSError):
+            return self._unavailable()
+        if last and last['outcome'] in ('pending', 'unknown'):
+            return 409, {'error': '上一次用卡尚未确认，请核对主站记录', 'operation': last}
+        if result['source'] == 'live' and result['available_count'] == 0:
+            return status, result
+        token, operation_id = secrets.token_urlsafe(32), secrets.token_hex(16)
+        with self.lock:
+            owner = account_id, actor
+            self.tickets[owner] = (token, operation_id, last['id'] if last else None, time.monotonic() + 300)
+            self.tickets.move_to_end(owner)
+            if len(self.tickets) > 10_000:
+                self.tickets.popitem(last=False)
+        return 200, {**result, 'use_token': token, 'operation_id': operation_id}
 
     def use(self, account_id, actor, token):
+        invalid = 409, {'outcome': 'rejected', 'error': '本次用卡确认已失效或已提交，请先核对卡数和用卡记录'}
         with self.lock:
-            ticket = self.tickets.get(account_id)
-            if (account_id in self.busy or not ticket or ticket[0] != actor or time.monotonic() >= ticket[2]
-                    or not secrets.compare_digest(ticket[1].encode(), token.encode())):
-                return 409, {'outcome': 'rejected', 'error': '本次用卡确认已失效或已提交，请先核对卡数和用卡记录'}
-            del self.tickets[account_id]  # Invalidate before the upstream sees the first byte.
-            self.busy.add(account_id)
+            owner = account_id, actor
+            ticket = self.tickets.get(owner)
+            if (not ticket or time.monotonic() >= ticket[3]
+                    or not secrets.compare_digest(ticket[0].encode(), token.encode())):
+                return invalid
+            del self.tickets[owner]
+        _, operation_id, previous, _ = ticket
         try:
-            return _consume_reset_card(account_id)
-        finally:
-            with self.lock:
-                self.busy.discard(account_id)
+            with self._account_lock(account_id):
+                with self._db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    last = self._latest(db, account_id)
+                    if (last['id'] if last else None) != previous or (
+                            last and last['outcome'] not in ('confirmed', 'rejected', 'acknowledged')):
+                        return invalid
+                    seq = db.execute("""INSERT INTO operations(site, account_id, id, outcome, updated_at, operator)
+                                        VALUES(?, ?, ?, 'pending', ?, ?)""",
+                                     (self.site, account_id, operation_id, datetime.now(timezone.utc).isoformat(),
+                                      actor)).lastrowid
+                try:
+                    status, result = _consume_reset_card(account_id)
+                except Exception:
+                    # Once the intent is durable, an unexpected local failure
+                    # cannot establish whether the request reached Sub2API.
+                    status, result = 502, {'outcome': 'unknown', 'error': '用卡结果待确认，请核对主站记录'}
+                stamp = datetime.now(timezone.utc).isoformat()
+                try:
+                    with self._db() as db:
+                        changed = db.execute("""UPDATE operations SET outcome=?, message=?, updated_at=?
+                                               WHERE id=? AND outcome='pending'""",
+                                             (result['outcome'], result.get('warning') or result.get('error'),
+                                              stamp, operation_id)).rowcount
+                        if changed != 1:
+                            raise sqlite3.DatabaseError('missing operation')
+                except (sqlite3.Error, OSError):
+                    return 502, {'outcome': 'unknown', 'error': '用卡结果未能保存，请核对主站记录',
+                                 'operation': {'id': operation_id, 'seq': seq, 'outcome': 'unknown', 'updated_at': stamp}}
+                operation = {'id': operation_id, 'seq': seq, 'outcome': result['outcome'], 'updated_at': stamp}
+                for field in ('warning', 'error'):
+                    if result.get(field):
+                        operation[field] = result[field]
+                return status, {**result, 'operation': operation}
+        except BlockingIOError:
+            return invalid
+        except (sqlite3.Error, OSError):
+            return self._unavailable()
+
+    def acknowledge(self, account_id, actor, operation_id):
+        conflict = 409, {'outcome': 'rejected', 'error': '核对记录已变化或操作仍在执行，请刷新后核对'}
+        try:
+            with self._account_lock(account_id), self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                last = self._latest(db, account_id)
+                if not last or last['id'] != operation_id or last['outcome'] not in ('pending', 'unknown'):
+                    return conflict
+                stamp = datetime.now(timezone.utc).isoformat()
+                db.execute("""UPDATE operations SET outcome='acknowledged', updated_at=?, reviewed_by=?, message=NULL
+                              WHERE id=?""", (stamp, actor, operation_id))
+                return 200, {'outcome': 'acknowledged', 'operation': {
+                    'id': operation_id, 'seq': last['seq'], 'outcome': 'acknowledged', 'updated_at': stamp}}
+        except BlockingIOError:
+            return conflict
+        except (sqlite3.Error, OSError):
+            return self._unavailable()
 
 
 def normalize(account, availability=None, proxy_record=None):
@@ -424,6 +603,7 @@ def normalize(account, availability=None, proxy_record=None):
         'quota_7d_sampled_at': quota_sampled_at,
         'quota_7d_resets_at': quota_resets_at,
         'reset_cards_supported': _supports_reset_cards(account),
+        'reset_card_shadow': account.get('parent_account_id') is not None,
         'expires_at': expiry,
     }
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from itertools import chain, takewhile
 import fcntl
 import ipaddress
 import math
@@ -19,7 +20,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -41,9 +43,11 @@ ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_HOSTS.update(host.strip() for host in os.getenv("OPS_MONITOR_ALLOWED_HOSTS", "").split(",") if host.strip())
 WRITE_TOKEN = secrets.token_urlsafe(32)
 ACCOUNT_MONITOR_ENABLED = os.getenv("OPS_ACCOUNT_MONITOR_ENABLED", "true").lower() == "true"
-ACCOUNT_RESET_CARDS_ENABLED = os.getenv("OPS_ACCOUNT_RESET_CARDS_ENABLED", "true").lower() == "true"
+ACCOUNT_RESET_CARDS_ENABLED = os.getenv("OPS_ACCOUNT_RESET_CARDS_ENABLED", "false").strip().lower() == "true"
 reset_card_actions = account_monitor.ResetCardActions()
-ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "true").strip().lower() == "true"
+ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "false").strip().lower() == "true"
+RESET_CARD_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_RESET_CARDS_OPERATORS", "").split(",") if name.strip()}
+SCHEDULING_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_SCHEDULING_OPERATORS", "").split(",") if name.strip()}
 _schedule_locks = tuple(threading.Lock() for _ in range(32))
 AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
@@ -97,6 +101,21 @@ def is_loopback_bind(host: str) -> bool:
 REMOTE_BIND_REQUIRES_OPERATOR = not is_loopback_bind(BIND_HOST)
 
 
+def account_operator_allowed(actor: str, operators: set[str]) -> bool:
+    # actor comes only from Handler.operator(), after authenticating the proxy.
+    if AUDIT_PROXY_SECRET:
+        return actor != "@local" and actor in operators
+    return not REMOTE_BIND_REQUIRES_OPERATOR and "@local" in operators
+
+
+def can_reset_cards(actor: str) -> bool:
+    return ACCOUNT_RESET_CARDS_ENABLED and account_operator_allowed(actor, RESET_CARD_OPERATORS)
+
+
+def can_schedule_accounts(actor: str) -> bool:
+    return ACCOUNT_SCHEDULING_ENABLED and account_operator_allowed(actor, SCHEDULING_OPERATORS)
+
+
 def atomic_group_path_ready() -> bool:
     return GROUP_MUTATION_PATH == "/api/v1/admin/accounts/{account_id}/group-memberships"
 
@@ -104,6 +123,8 @@ def atomic_group_path_ready() -> bool:
 ROTATION_API = "/api/v1/admin/rotation"
 ROTATION_PROTOCOL = "membership-receipts-v1"
 ERROR_LOOKBACK_SECONDS = 600
+STOCK_SCAN_MAX_READS = max(2, int(os.getenv("STOCK_SCAN_MAX_READS", "16")))
+STOCK_SCAN_SECONDS = max(1, int(os.getenv("STOCK_SCAN_SECONDS", "10")))
 
 
 SENSITIVE_KEYS = {"api_key", "user_id", "user_email", "request_id", "trace_id"}
@@ -247,6 +268,10 @@ class APIError(RuntimeError):
     pass
 
 
+class CapacityDeferred(RuntimeError):
+    """No writes were made; retry this decision with a fresh view next poll."""
+
+
 class OperationNotRecorded(APIError):
     """Lookup found no receipt. This alone cannot establish the outcome of a write."""
 
@@ -321,7 +346,7 @@ class Client:
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/json", "User-Agent": "sub2api-ops-monitor/1.0", **({"x-api-key": self.api_key} if self.api_key else {})}
 
-    def _urlopen(self, request: urllib.request.Request):
+    def _urlopen(self, request: urllib.request.Request, *, deadline: float | None = None):
         # urllib otherwise copies x-api-key when following a redirect.
         handlers = [SameOriginRedirect, urllib.request.HTTPSHandler(context=SSL_CONTEXT)]
         if self.keyed_http:
@@ -332,26 +357,29 @@ class Client:
             try:
                 if self.api_key and self.base_url == BASE_URL and self.api_key == API_KEY:
                     account_monitor.note_admin_request()
-                return opener.open(request, timeout=TIMEOUT)
+                timeout = TIMEOUT if deadline is None else min(TIMEOUT, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise CapacityDeferred("容量核对超时")
+                return opener.open(request, timeout=timeout)
             except urllib.error.HTTPError:
                 raise
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 detail = str(getattr(exc, "reason", exc)).lower()
                 transient = any(token in detail for token in ("ssl", "eof", "timeout", "timed out", "connection reset", "unexpected"))
-                if attempt == 0 and transient and request.get_method() in {"GET", "HEAD"}:
+                if deadline is None and attempt == 0 and transient and request.get_method() in {"GET", "HEAD"}:
                     time.sleep(0.25)
                     continue
                 raise
         raise last_error or OSError("请求失败")
 
-    def get(self, path: str, extra_query: dict[str, str] | None = None) -> Any:
+    def get(self, path: str, extra_query: dict[str, str] | None = None, *, deadline: float | None = None) -> Any:
         query_values = {"page": "1", "page_size": str(PAGE_SIZE)}
         if extra_query:
             query_values.update(extra_query)
         request = urllib.request.Request(f"{self.base_url}{path}?{urllib.parse.urlencode(query_values)}", headers=self._headers(), method="GET")
         try:
-            with self._urlopen(request) as response:
+            with (self._urlopen(request) if deadline is None else self._urlopen(request, deadline=deadline)) as response:
                 body = response.read(8 * 1024 * 1024)
         except urllib.error.HTTPError as exc:
             raw_error = exc.read(500).decode("utf-8", "replace")
@@ -641,7 +669,7 @@ def pick(item: dict[str, Any], *keys: str) -> Any:
 def normalize_error(item: dict[str, Any], source: str) -> dict[str, Any]:
     created = pick(item, "created_at", "occurred_at", "timestamp", "time")
     message = pick(item, "message", "error", "detail", "response_body") or ""
-    return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"), "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
+    return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"), "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "upstream_model": pick(item, "upstream_model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
 
 
 def error_dedup_id(error: dict[str, Any]) -> str:
@@ -761,7 +789,8 @@ def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": pick(item, "id"), "request_id": pick(item, "request_id"),
         "created_at": created, "ts": parse_time(created), "status": "success",
-        "account_id": pick(item, "account_id"),
+        "account_id": pick(item, "account_id"), "group_id": pick(item, "group_id"),
+        "requested_model": pick(item, "requested_model", "model"),
         "model": pick(item, "model"), "stream": item.get("stream"),
         "service_tier": pick(item, "service_tier"),
         "reasoning_effort": pick(item, "reasoning_effort"),
@@ -813,6 +842,12 @@ def default_strategies(cooldowns: list[int] | None = None) -> list[dict[str, Any
 class RotationStore:
     def __init__(self) -> None:
         self.lock = threading.RLock()
+        self.poll_rotation_lock = threading.Lock()
+        self.stock_retry_errors = {}
+        self.next_stock_scope = None
+        self.stock_network_resume_at = None
+        self.last_capacity_read = {}
+        self.capacity_read_future = None
         self.started_at = time.time()
         self.enabled = AUTO_ROTATION_ENABLED
         self.resume_after_network = False
@@ -1075,6 +1110,8 @@ class RotationStore:
             except RotationStorageError:
                 self.enabled, self.resume_after_network, self.started_at, self.events = previous
                 raise
+            self.stock_retry_errors.clear()
+            self.next_stock_scope = self.stock_network_resume_at = None
             return self.enabled
 
     @property
@@ -1135,6 +1172,7 @@ class RotationStore:
                 self.enabled = True
                 if self.baseline_complete:
                     self.started_at = current
+                    self.stock_network_resume_at = current
                 self.events.append({"at": now(), "action": "network_resumed", "reason": "数据源恢复，重新开始处理新错误"})
                 self.save()
 
@@ -1190,8 +1228,9 @@ class RotationStore:
             self.restore_due(client, accounts, current)
 
     def run(self, client: Client, errors: list[dict[str, Any]], accounts: dict[str, dict[str, Any]],
-            current: float, allow_new_rotations: bool = True, *, recover: bool = True) -> None:
-        with self.lock:
+            current: float, allow_new_rotations: bool = True, *, recover: bool = True,
+            group_models=None, successes=None) -> None:
+        with self.poll_rotation_lock, self.lock:
             self.ensure_storage()
             deferred: set[str] = set()
             try:
@@ -1211,11 +1250,19 @@ class RotationStore:
                 self.baseline(errors)
                 if not self.enabled:
                     return
+                scan = StockCapacityScan(self, current) if STOCK_ROTATION else None
+                if scan:
+                    self.last_capacity_read = {key: ts for key, ts in self.last_capacity_read.items() if key in accounts}
+                    errors = list({error_dedup_id(e): e for e in [*self.stock_retry_errors.values(), *errors]}.values())
+                    self.stock_retry_errors.clear()
+                resumed = scan and self.stock_network_resume_at == self.started_at
                 recent = [error for error in errors
                           if (created := parse_time(error.get("created_at"))) is not None
-                          and max(self.started_at, current - ERROR_LOOKBACK_SECONDS) <= created <= current + 1]
+                          and current - ERROR_LOOKBACK_SECONDS <= created <= current + 1
+                          and (created >= self.started_at or resumed and error_dedup_id(error) in scan.retry_ids)]
                 for scope, failures in list(self.recent_failures.items()):
-                    fresh = {key: ts for key, ts in failures.items() if ts >= max(self.started_at, current - ERROR_LOOKBACK_SECONDS)}
+                    cutoff = current - ERROR_LOOKBACK_SECONDS
+                    fresh = {key: ts for key, ts in failures.items() if ts >= (cutoff if resumed else max(self.started_at, cutoff))}
                     if fresh:
                         self.recent_failures[scope] = fresh
                     else:
@@ -1226,10 +1273,19 @@ class RotationStore:
                         failures = self.recent_failures.setdefault(json.dumps(scope), {})
                         key = str(error.get("account_id") or "")
                         failures[key] = max(failures.get(key, 0), parse_time(error["created_at"]))
+                        if STOCK_ROTATION and error.get("upstream_model"):
+                            physical = json.dumps([*scope[:2], str(error["upstream_model"])])
+                            by_account = self.recent_failures.setdefault(physical, {})
+                            by_account[key] = max(by_account.get(key, 0), failures[key])
                 identified = {error_dedup_id(dict(e, attempt_id="")) for e in recent if e.get("attempt_id") and e.get("request_id")}
-                for error in sorted(recent, key=lambda item: parse_time(item.get("created_at")) or 0):
+                ordered = sorted(recent, key=lambda item: parse_time(item.get("created_at")) or 0)
+                if scan:
+                    ordered = scan.order(ordered, self.next_stock_scope)
+                for index, error in enumerate(ordered):
                     account_id = str(error.get("account_id"))
                     if account_id in deferred:
+                        if scan and error_dedup_id(error) in scan.retry_ids:
+                            self.stock_retry_errors[error_dedup_id(error)] = error
                         continue
                     alias = error_dedup_id(dict(error, attempt_id="")) if error.get("request_id") else ""
                     alias_seen = alias in self.seen_error_ids
@@ -1243,12 +1299,26 @@ class RotationStore:
                             self.seen_error_ids[key] = current
                         continue
                     try:
-                        self.handle_error(client, error, accounts, current)
+                        reads_before = scan.remaining if scan else 0
+                        self.handle_error(client, error, accounts, current, scan=scan,
+                                          group_models=group_models, successes=successes)
                         if alias and error_dedup_id(error) in self.seen_error_ids:
                             if error.get("attempt_id"):
                                 self.seen_error_ids[alias] = current
                             elif not alias_seen:
                                 self.seen_error_ids["unattributed:" + alias] = current
+                    except CapacityDeferred as exc:
+                        self.seen_error_ids.pop(error_dedup_id(error), None)
+                        self.stock_retry_errors.update({error_dedup_id(e): e for e in ordered[index:]
+                                                        if self.match_strategy(e) and error_dedup_id(e) not in self.seen_error_ids})
+                        lane = scan.scope(error)
+                        self.next_stock_scope = lane
+                        if reads_before != scan.remaining:
+                            self.next_stock_scope = next((scan.scope(e) for e in chain(ordered[index+1:], ordered[:index])
+                                                          if scan.scope(e) != lane), lane)
+                        self.events.append({"at": now(), "action": "pending", "account_id": account_id,
+                                            "group_id": error.get("group_id"), "reason": f"{exc}，下轮重新核对"})
+                        break
                     except RejectedWrite:
                         continue
                     except APIError:
@@ -1256,6 +1326,8 @@ class RotationStore:
                         if entry.get("remove_command") or entry.get("review_reason"):
                             continue
                         self.seen_error_ids.pop(error_dedup_id(error), None)
+                        if scan:
+                            self.stock_retry_errors[error_dedup_id(error)] = error
                         deferred.add(account_id)
             finally:
                 if not self.storage_error:
@@ -1277,6 +1349,7 @@ class RotationStore:
         accounts: dict[str, dict[str, Any]],
         current: float,
         excluded_accounts: set[str] | None = None,
+        *, scan=None, group_models=None, successes=None,
     ) -> None:
         strategy = self.match_strategy(error)
         if not strategy or ROTATION_REMOVALS_BLOCKED:
@@ -1327,7 +1400,7 @@ class RotationStore:
             return
 
         try:
-            account = read_account(client, account_id)
+            account = scan.read(client, account_id, dedup_id) if scan else read_account(client, account_id)
         except APIError as exc:
             self.events.append(dict(decision, at=now(), action="verification_failed", reason=f"写入前核对：{friendly_error(exc)}"))
             raise
@@ -1376,26 +1449,47 @@ class RotationStore:
                                     reason=f"{guard}，{group_status}"))
             return
         required_models = {model}
+        success_index = successes or {}
         if STOCK_ROTATION:
-            try:
-                required_models = stock_models(client, account)
-            except APIError:
-                self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法读取目标账号模型目录"))
+            target_mapping = stock_mapping(account)
+            if target_mapping is None:
+                required_models = (group_models or {}).get(group_id, set())
+                if not required_models:
+                    self.events.append(dict(decision, at=now(), action="guard_blocked",
+                                            guard="默认模型账号需要明确的分组模型白名单或 STOCK_ROTATION_GROUP_MODELS"))
+                    return
+            else:
+                required_models = set(target_mapping)
+            if target_mapping is None and set(success_index.get((group_id, account_id), {})) - required_models:
+                self.events.append(dict(decision, at=now(), action="guard_blocked", guard="目标账号近期成功模型超出分组模型清单"))
                 return
             if not model or model not in required_models:
                 self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对目标账号的错误模型"))
                 return
         model_counts = dict.fromkeys(required_models, 0)
+        witnesses = {name: [] for name in required_models}
+        proof_since = current - ERROR_LOOKBACK_SECONDS
+        if scan and created is not None and created < self.started_at:
+            proof_since = max(proof_since, self.started_at)
         unreadable = 0
-        unreadable_models = 0
         if model:
-            for member_id, member in accounts.items():
+            members = accounts.items()
+            if scan:
+                members = sorted(members, key=lambda item: (
+                    not bool(success_index.get((group_id, item[0]))),
+                    self.last_capacity_read.get(item[0], 0)))
+            for member_id, member in members:
                 if member_id == account_id or member_id in excluded or group_number not in group_ids_for(member):
                     continue
                 if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
                     continue
+                if STOCK_ROTATION:
+                    observed = success_index.get((group_id, member_id), {})
+                    if not any(model_counts.get(name, MIN_GROUP_MODEL_CAPACITY) < MIN_GROUP_MODEL_CAPACITY
+                               and proof_since <= ts <= current for name, ts in observed.items()):
+                        continue
                 try:
-                    member = read_account(client, member_id)
+                    member = scan.read(client, member_id, dedup_id) if scan else read_account(client, member_id)
                 except APIError:
                     unreadable += 1
                     continue
@@ -1405,24 +1499,27 @@ class RotationStore:
                 if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
                     continue
                 if STOCK_ROTATION:
-                    # Avoid a model-catalog read for a candidate already unavailable for every needed model.
-                    eligible = {name for name in required_models if model_counts[name] < MIN_GROUP_MODEL_CAPACITY
-                                and candidate_available(member, name, current)}
-                    if not eligible:
-                        continue
-                    try:
-                        shared_models = stock_models(client, member) & eligible
-                    except APIError:
-                        unreadable_models += 1
-                        continue
-                    for name in shared_models:
-                        model_scope = json.dumps([*scope, name])
-                        if member_id not in self.recent_failures.get(model_scope, {}):
+                    check_at = scan.checked_time() if scan else current
+                    mapping = stock_mapping(member)
+                    supported = {name for name, ts in success_index.get((group_id, member_id), {}).items()
+                                 if max(proof_since, check_at - ERROR_LOOKBACK_SECONDS) <= ts <= check_at
+                                 and (mapping is None or name in mapping)}
+                    for name in supported & required_models:
+                        upstream = (mapping or {}).get(name, name)
+                        aliases = [alias for alias, target in (mapping or {}).items() if target == upstream]
+                        if (all(member_id not in self.recent_failures.get(json.dumps([*scope, alias]), {})
+                                for alias in {name, upstream, *aliases}) and candidate_available(member, name, check_at)):
                             model_counts[name] += 1
+                            witnesses[name].append((member, observed[name]))
                 elif candidate_available(member, model, current):
                     model_counts[model] += 1
                 if min(model_counts.values()) >= MIN_GROUP_MODEL_CAPACITY:
                     break
+        if scan:
+            # One witness's proof or account can expire while another is being read.
+            check_at = scan.checked_time()
+            model_counts = {name: sum(ts >= check_at - ERROR_LOOKBACK_SECONDS and candidate_available(row, name, check_at)
+                                      for row, ts in verified) for name, verified in witnesses.items()}
         limiting_model = min(sorted(model_counts), key=model_counts.get)
         remaining = model_counts[limiting_model]
         if remaining < MIN_GROUP_MODEL_CAPACITY:
@@ -1434,13 +1531,22 @@ class RotationStore:
                 reason = "错误记录缺少模型，无法核对备用账号"
             if unreadable:
                 reason += f"，另有 {unreadable} 个账号详情读取失败"
-            if unreadable_models:
-                reason += f"，另有 {unreadable_models} 个备用账号模型目录无法核对"
-            self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
-                                    reason=f"{reason}（{group_status}）"))
+            if STOCK_ROTATION:
+                reason += f"，备用须有同账号、同组、同模型近 {ERROR_LOOKBACK_SECONDS // 60} 分钟的成功记录"
+            if scan:
+                # Successful usage is collected independently and may arrive after this error.
+                self.stock_retry_errors[dedup_id] = error
+                self.seen_error_ids.pop(dedup_id, None)
+            if not scan or dedup_id not in scan.retry_ids:
+                self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
+                                        reason=f"{reason}（{group_status}）"))
             return
 
         self.check_support(client)
+        if scan:
+            current = scan.checked_time()
+            if created is not None and created < current - ERROR_LOOKBACK_SECONDS:
+                raise CapacityDeferred("错误已超出本轮处理时间窗")
         safe_message = redact_text(str(error.get("message") or ""))
         if STOCK_ROTATION:
             self.save_pending(entry, status="quarantine_pending", restore_at=current + duration,
@@ -1766,8 +1872,9 @@ class RotationStore:
             return True
 
 
-def read_account(client: Client, account_id: str) -> dict[str, Any]:
-    account = unwrap(client.get(f"/api/v1/admin/accounts/{account_id}"))
+def read_account(client: Client, account_id: str, *, deadline: float | None = None) -> dict[str, Any]:
+    path = f"/api/v1/admin/accounts/{account_id}"
+    account = unwrap(client.get(path) if deadline is None else client.get(path, deadline=deadline))
     if not isinstance(account, dict) or str(account.get("id")) != account_id:
         raise APIError("账号详情返回的 ID 不一致")
     groups = account.get("group_ids")
@@ -1799,30 +1906,61 @@ def group_ids_for(account: dict[str, Any]) -> list[int]:
     return result
 
 
-def stock_models(client: Client, account: dict[str, Any]) -> set[str]:
+def stock_mapping(account: dict[str, Any]) -> dict[str, str] | None:
+    """None is an ordinary OpenAI OAuth default, {} is unverifiable."""
     credentials = account.get("credentials")
     mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
     if isinstance(mapping, dict) and mapping:
         if any(not isinstance(label, str) or not label.strip() or "*" in label
                for pair in mapping.items() for label in pair):
-            raise APIError("账号模型映射不是完整的明确模型列表")
-        return set(mapping)
-    if mapping not in (None, {}) or account.get("platform") != "openai" or account.get("type") != "oauth":
-        raise APIError("无法核对账号模型映射")
-    # Ordinary OpenAI OAuth accounts inherit the account catalog when they have no explicit mapping.
-    # Validate the entire catalog: dropping one malformed target entry could strand that model.
-    result = client.get(f"/api/v1/admin/accounts/{account['id']}/models")
-    catalog = unwrap(result)
-    if (isinstance(result, dict) and result.get("code") not in (None, 0, 200)
-            or not isinstance(catalog, list) or not catalog):
-        raise APIError("账号模型目录不可用")
-    models = set()
-    for item in catalog:
-        name = item.get("id") if isinstance(item, dict) else None
-        if not isinstance(name, str) or not name.strip() or name.strip() != name or "*" in name:
-            raise APIError("账号模型目录包含无效模型")
-        models.add(name)
-    return models
+            return {}
+        return mapping
+    if (credentials is None or isinstance(credentials, dict)) and mapping in (None, {}) and (
+            account.get("platform") == "openai" and account.get("type") == "oauth"):
+        return None
+    return {}
+
+
+def stock_group_models(groups: list[dict[str, Any]]) -> dict[str, set[str]]:
+    def exact(values: Any) -> set[str]:
+        if not isinstance(values, list) or not values or any(
+            not isinstance(v, str) or not v or v != v.strip() or "*" in v for v in values
+        ):
+            return set()
+        return set(values)
+
+    try:
+        declared = json.loads(os.getenv("STOCK_ROTATION_GROUP_MODELS", "{}"))
+    except ValueError:
+        declared = {}
+    result = {key: exact(value) for key, value in declared.items()} if isinstance(declared, dict) else {}
+    for group in groups:
+        policy = group.get("model_allowlist")
+        if isinstance(policy, dict) and policy.get("enabled") is True:
+            # An active wildcard policy is not an enumerable model boundary.
+            key = str(group.get("id"))
+            upstream = exact(policy.get("models"))
+            if upstream:
+                result[key] = upstream
+            else:
+                result.pop(key, None)
+    return result
+
+
+def stock_successes(records, current: float) -> dict[tuple[str, str], dict[str, float]]:
+    successes = {}
+    for row in records:
+        ts, group, account = row.get("ts"), row.get("group_id"), row.get("account_id")
+        name = row.get("requested_model") or row.get("model")
+        code = row.get("status_code")
+        if (row.get("status") != "success" or row.get("explicit_outcome") is False
+                or code is not None and (type(code) is not int or not 200 <= code < 300) or not group or not account
+                or not isinstance(name, str) or not name or not isinstance(ts, (int, float))
+                or not current - ERROR_LOOKBACK_SECONDS <= ts <= current):
+            continue
+        scope = successes.setdefault((str(group), str(account)), {})
+        scope[name] = max(ts, scope.get(name, 0))
+    return successes
 
 
 def update_memberships(memberships: dict[str, list[str]], account_id: str, account: dict[str, Any]) -> None:
@@ -1833,6 +1971,80 @@ def update_memberships(memberships: dict[str, list[str]], account_id: str, accou
         ids = memberships.setdefault(str(group_id), [])
         if account_id not in ids:
             ids.append(account_id)
+
+
+class StockCapacityScan:
+    """One poll's bounded read-only checks. Mutation and recovery share the state lock."""
+
+    def __init__(self, rotation, current):
+        self.rotation = rotation
+        self.started = time.monotonic()
+        self.current = current
+        self.remaining = STOCK_SCAN_MAX_READS
+        self.deadline = self.started + STOCK_SCAN_SECONDS
+        self.retry_ids = set(rotation.stock_retry_errors)
+
+    def checked_time(self):
+        elapsed = time.monotonic() - self.started
+        if elapsed >= STOCK_SCAN_SECONDS:
+            raise CapacityDeferred("本轮容量核对超时")
+        return self.current + elapsed
+
+    @staticmethod
+    def scope(error):
+        return (str(error.get("account_id")), str(error.get("group_id")))
+
+    @classmethod
+    def order(cls, chronological, first):
+        """Share reads across account/group pairs, retaining chronological order in each pair."""
+        by_scope = {}
+        for event in chronological:
+            by_scope.setdefault(cls.scope(event), deque()).append(event)
+        scopes = deque(by_scope)
+        if first in by_scope:
+            scopes.rotate(-scopes.index(first))
+        ordered = []
+        while scopes:
+            scope = scopes.popleft()
+            ordered.append(by_scope[scope].popleft())
+            if by_scope[scope]:
+                scopes.append(scope)
+        return ordered
+
+    def read(self, client, account_id, dedup_id):
+        self.checked_time()
+        if self.remaining <= 0:
+            raise CapacityDeferred("本轮容量核对读取数已达上限")
+        self.remaining -= 1
+        rotation = self.rotation
+        if rotation.capacity_read_future is not None and not rotation.capacity_read_future.done():
+            raise CapacityDeferred("上一轮容量读取尚未结束")
+        signature = rotation.file_signature
+        # An independent restore or settings save must not checkpoint this still pending error as handled.
+        seen_at = rotation.seen_error_ids.pop(dedup_id)
+        rotation.last_capacity_read[account_id] = time.monotonic()
+        # urllib's socket timeout is an idle timeout. An independently bounded wait
+        # also handles a slow, continuously streaming response or a stuck resolver.
+        future = rotation.capacity_read_future = Future()
+        def lookup():
+            try:
+                future.set_result(read_account(client, account_id, deadline=self.deadline))
+            except Exception as exc:
+                future.set_exception(exc)
+        worker = threading.Thread(target=lookup, daemon=True, name="stock-capacity-read")
+        rotation.lock.release()
+        try:
+            worker.start()
+            return future.result(timeout=max(0, self.deadline - time.monotonic()))
+        except FutureTimeout:
+            raise CapacityDeferred("本轮容量核对超时") from None
+        finally:
+            rotation.lock.acquire()
+            rotation.ensure_storage()
+            if signature != rotation.file_signature:
+                raise CapacityDeferred("容量核对期间轮换状态有变")
+            self.checked_time()
+            rotation.seen_error_ids[dedup_id] = seen_at
 
 
 class Store:
@@ -2062,6 +2274,19 @@ class Store:
             required = ("upstream", "request", "accounts", "groups")
             sources_ready = all(sources[name]["state"] == "ok" for name in required)
             previous_accounts = account_map.copy()
+            successes = {}
+            model_bounds = {}
+            if STOCK_ROTATION and sources_ready:
+                check_at = time.time()
+                with self.lock:
+                    previous_usage = self.value["usage_logs"]
+                    previous_logs = self.value["request_logs"]
+                # History writers replace these newest-first lists. Only inspect the active error window.
+                def recent(row):
+                    return (row.get("ts") or 0) >= check_at - ERROR_LOOKBACK_SECONDS
+                successes = stock_successes(chain(logs, takewhile(recent, previous_usage),
+                                                   takewhile(recent, previous_logs)), check_at)
+                model_bounds = stock_group_models(rows(data["groups"]))
             try:
                 with self.rotation.lock:
                     self.rotation.ensure_storage()
@@ -2069,8 +2294,9 @@ class Store:
                         self.rotation.resume_network(time.time())
                     else:
                         self.rotation.pause_for_network(next(sources[name]["error"] for name in required if sources[name]["state"] != "ok"))
-                    self.rotation.run(client, upstream + request, account_map, time.time(),
-                                      allow_new_rotations=sources_ready, recover=False)
+                self.rotation.run(client, upstream + request, account_map, time.time(),
+                                  allow_new_rotations=sources_ready, recover=False,
+                                  group_models=model_bounds, successes=successes)
             except RotationStorageError:
                 pass  # Keep upstream monitoring live and expose the storage fault separately.
             except APIError as exc:
@@ -2410,13 +2636,34 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(304, b"", "application/json; charset=utf-8", {"ETag": tag})
         self.send_json(200, payload, {"ETag": tag})
 
-    def send_accounts(self, *, force: bool = False) -> None:
+    def send_accounts(self, actor: str, *, force: bool = False) -> None:
         try:
             snapshot = account_monitor.snapshot(force=force)
         except account_monitor.SnapshotUnavailable as exc:
             return self.send_json(503, {"error": str(exc)})
-        self.send_json(200, {**snapshot, "scheduling_enabled": ACCOUNT_SCHEDULING_ENABLED,
-                             "reset_cards_enabled": ACCOUNT_RESET_CARDS_ENABLED})
+        can_use = can_reset_cards(actor)
+        card_operations = {}
+        store_error = ""
+        if can_use:
+            try:
+                card_operations = reset_card_actions.latest_for(row["id"] for row in snapshot["accounts"])
+            except account_monitor.CARD_STORE_ERRORS:
+                can_use = False
+                store_error = "用卡记录不可读取，暂时无法使用重置卡"
+        self.send_json(200, {**snapshot, "scheduling_enabled": can_schedule_accounts(actor),
+                             "reset_cards_enabled": can_use, "reset_card_operations": card_operations,
+                             "reset_card_store_error": store_error})
+
+    def allow_card_record(self, account_id: int) -> bool:
+        if account_id < 2**63:
+            status, _ = account_monitor.query_reset_cards(account_id, identity_only=True)
+            if status == 200:
+                return True
+            if status >= 500 or status == 429:
+                self.send_json(503, {"error": "暂时无法核验账号访问权限"})
+                return False
+        self.send_json(404, {"error": "没有可访问的用卡记录"})
+        return False
 
     def do_GET(self) -> None:
         if not self.allowed_host():
@@ -2424,9 +2671,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         local_healthcheck = parsed.path == "/health" and is_loopback_bind(self.client_address[0])
-        if not local_healthcheck and (REMOTE_BIND_REQUIRES_OPERATOR or AUDIT_PROXY_SECRET):
+        actor = ""
+        if not local_healthcheck:
             try:
-                self.operator()
+                actor = self.operator()
             except ValueError as exc:
                 return self.send_json(403, {"error": str(exc)})
         if parsed.path in {"/", "/index.html"}:
@@ -2442,13 +2690,22 @@ class Handler(BaseHTTPRequestHandler):
                       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
             return self.send_bytes(200, page.encode(), "text/html; charset=utf-8", {"Content-Security-Policy": policy})
         if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts":
-            return self.send_accounts()
+            return self.send_accounts(actor)
+        receipt = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards/operations/([0-9a-f]{32})", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and receipt:
+            if not can_reset_cards(actor):
+                return self.send_json(403, {"error": "当前操作员未获授权查看用卡记录"})
+            account_id = int(receipt[1])
+            if self.allow_card_record(account_id):
+                status, result = reset_card_actions.find(account_id, receipt[2])
+                self.send_json(status, result)
+            return
         cards = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and cards:
-            if query.get("prepare") == ["1"] and ACCOUNT_RESET_CARDS_ENABLED:
-                if not self.allowed_write():
-                    return self.send_json(403, {"error": "请求来源验证失败"})
-                status, result = reset_card_actions.prepare(int(cards[1]), self.operator())
+            if query.get("prepare") == ["1"]:
+                if not self.allowed_write() or not can_reset_cards(actor):
+                    return self.send_json(403, {"error": "当前请求未获授权使用重置卡"})
+                status, result = reset_card_actions.prepare(int(cards[1]), actor)
             else:
                 status, result = account_monitor.query_reset_cards(int(cards[1]))
             return self.send_json(status, result)
@@ -2499,13 +2756,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(403, {"error": str(exc)})
         if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts/refresh":
             self.read_write_payload()
-            return self.send_accounts(force=True)
+            return self.send_accounts(actor, force=True)
         use_card = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards/use", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and use_card:
-            if not ACCOUNT_RESET_CARDS_ENABLED:
-                return self.send_json(403, {"outcome": "rejected", "error": "当前部署已关闭重置卡使用"})
+            if not can_reset_cards(actor):
+                return self.send_json(403, {"outcome": "rejected", "error": "当前操作员未获授权使用或核对重置卡"})
             account_id = int(use_card[1])
             payload = self.read_write_payload()
+            if set(payload) == {"acknowledge_operation_id"}:
+                operation_id = payload["acknowledge_operation_id"]
+                if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+                    return self.send_json(400, {"outcome": "rejected", "error": "无效的用卡操作 ID"})
+                if self.allow_card_record(account_id):
+                    status, result = reset_card_actions.acknowledge(account_id, actor, operation_id)
+                    print(json.dumps({"action": "reset_card_review", "at": now(), "operator": redact_text(actor),
+                                      "account_id": account_id, "operation_id": operation_id,
+                                      "outcome": result["outcome"]}, ensure_ascii=False), flush=True)
+                    self.send_json(status, result)
+                return
             token = payload.get("use_token")
             if (account_id >= 2**63 or set(payload) != {"use_token"} or not isinstance(token, str)
                     or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token)):
@@ -2513,12 +2781,13 @@ class Handler(BaseHTTPRequestHandler):
             audit = {"action": "reset_card_use", "operator": redact_text(actor), "account_id": account_id}
             print(json.dumps({**audit, "at": now(), "outcome": "received"}, ensure_ascii=False), flush=True)
             status, result = reset_card_actions.use(account_id, actor, token)
-            print(json.dumps({**audit, "at": now(), "outcome": result["outcome"]}, ensure_ascii=False), flush=True)
+            print(json.dumps({**audit, "at": now(), "outcome": result["outcome"],
+                              "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
         schedule = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/schedulable", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and schedule:
-            if not ACCOUNT_SCHEDULING_ENABLED:
-                return self.send_json(403, {"error": "账号调度处于只读模式"})
+            if not can_schedule_accounts(actor):
+                return self.send_json(403, {"error": "当前操作员没有账号调度写入权限"})
             account_id = int(schedule[1])
             if account_id > 2**63 - 1:
                 return self.send_json(400, {"error": "无效账号 ID"})

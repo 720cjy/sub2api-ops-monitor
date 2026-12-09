@@ -21,7 +21,7 @@ class Accounts:
         self.model_reads = []
         self.writes = []
 
-    def get(self, path):
+    def get(self, path, *, deadline=None):
         if path.endswith("/models"):
             assert path in {"/api/v1/admin/accounts/10/models", "/api/v1/admin/accounts/11/models"}
             self.model_reads.append(path)
@@ -47,8 +47,12 @@ def check_rotation():
     event = {"id": "fixture", "request_id": "fixture", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock)),
              "account_id": "10", "group_id": "19", "platform": "openai",
              "model": "gpt-5.2", "status_code": 503, "message": "overloaded"}
-    store.run(fixture, [event], copy.deepcopy(fixture.rows), clock)
-    assert len(fixture.model_reads) == 2
+    groups = [{"id": 19, "model_allowlist": {"enabled": True, "models": ["gpt-5.2", "gpt-5.6-sol"]}}]
+    usage = [app.normalize_usage({"account_id": 11, "group_id": 19, "model": name, "created_at": event["created_at"]})
+             for name in groups[0]["model_allowlist"]["models"]]
+    store.run(fixture, [event], copy.deepcopy(fixture.rows), clock,
+              group_models=app.stock_group_models(groups), successes=app.stock_successes(usage, clock))
+    assert not fixture.model_reads
     assert fixture.writes == [("10", [20])]
     restarted = app.RotationStore()
     restarted.recover(fixture, {}, clock + 59)

@@ -33,7 +33,7 @@ class FakeClient:
         self.receipts = {}
         self.versions = {}
 
-    def get(self, path, query=None):
+    def get(self, path, query=None, *, deadline=None):
         if path.endswith("/models"):
             account_id = int(path.split("/")[-2])
             self.model_reads.append(account_id)
@@ -157,8 +157,8 @@ class OpsRegressionTests(unittest.TestCase):
     def removal_id(self):
         return self.rotation.entries["1:10"]["remove_command"]["operation_id"]
 
-    def remove(self):
-        self.rotation.handle_error(self.client, self.error, self.accounts, 100)
+    def remove(self, **kwargs):
+        self.rotation.handle_error(self.client, self.error, self.accounts, 100, **kwargs)
 
     def test_empty_baseline_survives_restart_and_first_new_error_rotates(self):
         self.rotation.started_at = 0
@@ -734,42 +734,85 @@ class OpsRegressionTests(unittest.TestCase):
                 "auto_pause_on_expired": True, "expires_at": 1_900_000_000,
             }
         with patch.object(app, "STOCK_ROTATION", True):
-            self.rotation.handle_error(self.client, self.error, self.accounts, 1_800_000_000)
+            self.rotation.handle_error(self.client, self.error, self.accounts, 1_800_000_000,
+                                       successes={("10", "2"): {model: 1_800_000_000}})
         self.assertEqual(self.client.writes, [(1, set())])
         self.assertEqual(self.client.model_reads, [])
 
-    def test_default_catalog_requires_backup_for_every_target_model(self):
+    def test_default_models_require_complete_group_scope_and_real_success(self):
         model = self.error["model"]
-        self.client.model_catalogs[1] = {"code": 0, "data": [{"id": model}, {"id": "gpt-secondary"}]}
-        self.client.model_catalogs[2] = {"code": 0, "data": [{"id": model}]}
+        bound = {"10": {model, "other"}}
+        evidence = {("10", "2"): {model: 99, "other": 99}}
+        # The picker can return this same 200 after an upstream auth failure.
+        self.client.model_catalogs = {n: {"data": [{"id": model}, {"id": "other"}]} for n in (1, 2)}
         with patch.object(app, "STOCK_ROTATION", True):
-            self.remove()
+            for index, (bounds, successes) in enumerate([
+                    ({}, evidence), (bound, {}), (bound, {("20", "2"): {model: 99, "other": 99}}),
+                    (bound, {("10", "2"): {model: 99}}), (bound, {("10", "2"): {model: -601, "other": 99}}),
+                    (bound, {**evidence, ("10", "1"): {"undeclared": 98}})]):
+                self.rotation.handle_error(self.client, dict(self.error, id=index+1), self.accounts, 100,
+                                           group_models=bounds, successes=successes)
+                self.assertFalse(self.client.writes)
+            self.client.detail_overrides[2] = {"schedulable": False}
+            self.rotation.handle_error(self.client, dict(self.error, id=20), self.accounts, 100,
+                                       group_models=bound, successes=evidence)
             self.assertFalse(self.client.writes)
-            self.assertIn("模型 gpt-secondary 可确认的备用账号 0 个", self.rotation.events[-1]["reason"])
-            self.client.detail_overrides[3] = {"credentials": {"model_mapping": {"gpt-secondary": "secondary"}}}
-            self.accounts["3"] = dict(self.accounts["2"], id=3)
-            self.client.groups[3] = {10}
-            self.rotation.handle_error(self.client, dict(self.error, id=2), self.accounts, 101)
+            self.client.detail_overrides[2] = {"schedulable": True}
+            self.rotation.handle_error(self.client, dict(self.error, id=21), self.accounts, 100,
+                                       group_models=bound, successes=evidence)
         self.assertEqual(self.client.writes, [(1, {20, 30})])
-        self.assertEqual(self.client.model_reads, [1, 2, 1, 2])
+        self.assertEqual(self.client.model_reads, [])
 
-    def test_incomplete_or_unreadable_default_catalog_cannot_authorize_removal(self):
+    def test_group_model_bounds_only_accept_enabled_explicit_lists(self):
+        group = {"id": 10, "model_allowlist": {"enabled": True, "models": ["a", "b"]}}
+        with patch.dict(os.environ, {"STOCK_ROTATION_GROUP_MODELS": '{"19":["c"]}'}):
+            self.assertEqual(app.stock_group_models([group]), {"10": {"a", "b"}, "19": {"c"}})
+            for policy in ({}, {"enabled": False, "models": ["a"]}, {"enabled": True, "models": ["a", "gpt*"]}):
+                self.assertNotIn("10", app.stock_group_models([dict(group, model_allowlist=policy)]))
+        with patch.dict(os.environ, {"STOCK_ROTATION_GROUP_MODELS": '{"10":["a"]}'}):
+            self.assertNotIn("10", app.stock_group_models([dict(group, model_allowlist={"enabled": True, "models": ["*"]})]))
+
+    def test_only_attributed_success_counts_towards_a_default_backup(self):
+        row = {"id": 45, "account_id": 2, "group_id": 10, "model": "old", "requested_model":"alias",
+               "created_at": "1970-01-01T00:01:30Z"}
+        usage = app.normalize_usage(row)
+        rows = [usage, app.normalize_log(dict(row, group_id=8, status_code=200)),
+                app.normalize_log(dict(row, account_id=6, success=True, status_code=503)),
+                app.normalize_log(dict(row, account_id=7, success=False))]
+        self.assertEqual(app.stock_successes(rows, 100), {("10","2"): {"alias": 90}})
+        self.assertFalse(app.stock_successes([usage], 1000))
+
+    def test_poll_uses_upstream_group_and_usage_proofs_for_default_accounts(self):
         model = self.error["model"]
-        self.client.model_catalogs[2] = {"data": [{"id": model}]}
-        with patch.object(app, "STOCK_ROTATION", True):
-            for index, bad in enumerate([None, [], {"data": [{"id": model}, {}]}, {"data": [{"id": "*"}]},
-                                         {"code": 403, "data": [{"id": model}]}, {"data": {"items": [{"id": model}]}}]):
-                with self.subTest(catalog=bad):
-                    if bad is not None:
-                        self.client.model_catalogs[1] = bad
-                    self.rotation.handle_error(self.client, dict(self.error, id=index+1), self.accounts, 100)
-                    self.assertEqual(self.rotation.events[-1]["guard"], "无法读取目标账号模型目录")
-                    self.assertFalse(self.client.writes)
-            self.client.model_catalogs[1] = {"data": [{"id": model}]}
-            del self.client.model_catalogs[2]
-            self.rotation.handle_error(self.client, dict(self.error, id=20), self.accounts, 100)
-            self.assertIn("1 个备用账号模型目录无法核对", self.rotation.events[-1]["reason"])
+        store = app.Store()
+        store.rotation.enabled, store.rotation.started_at = True, 0
+        get = self.client.get
+        def response(path, *args, **kwargs):
+            if path.endswith("/groups"):
+                return {"items": [{"id": 10, "model_allowlist": {"enabled": True, "models": [model]}}]}
+            if path.endswith("/accounts"):
+                return {"items": list(self.accounts.values())}
+            return get(path, *args, **kwargs)
+
+        with (patch.object(app, "Client", return_value=self.client), patch.object(app, "STOCK_ROTATION", True),
+              patch.object(self.client, "get", side_effect=response),
+              patch.object(self.client, "head", side_effect=lambda path: [
+                  dict(self.error, created_at=app.now())] if path == app.ENDPOINTS["upstream"] else []),
+              patch.object(store, "_ensure_history"), patch.object(store, "_ensure_usage_history")):
+            store.poll()
             self.assertFalse(self.client.writes)
+            self.assertTrue(store.rotation.stock_retry_errors)
+            reason = store.rotation.events[-1]["reason"]
+            self.assertIn(f"模型 {model} 可确认的备用账号 0 个，至少需要 1 个", reason)
+            self.assertIn("近 10 分钟的成功记录", reason)
+            # The usage worker finishes after this error's original poll.
+            store.value["usage_logs"] = [app.normalize_usage({"group_id": 10, "account_id": 2,
+                "requested_model": model, "created_at": app.now()})]
+            with patch.object(self.client, "head", return_value=[]):
+                store.poll()
+        self.assertTrue(store.value["connected"], store.value["last_error"])
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
+        self.assertEqual(self.client.model_reads, [])
 
     def test_capacity_expiry_handles_no_deadline_and_rejects_unverifiable_dates(self):
         member = dict(self.accounts["2"], auto_pause_on_expired=True)
@@ -800,12 +843,13 @@ class OpsRegressionTests(unittest.TestCase):
         }
         with patch.object(app, "STOCK_ROTATION", True):
             self.client.unreadable_account_ids.add(2)
-            self.remove()
+            self.remove(successes={("10","2"): {model: 99}, ("10","3"): {alternative: 99}})
             self.assertFalse(self.client.writes)
             self.assertIn("模型 gpt-6-sol 可确认的备用账号 0 个", self.rotation.events[-1]["reason"])
             self.assertIn("1 个账号详情读取失败", self.rotation.events[-1]["reason"])
             self.client.unreadable_account_ids.clear()
-            self.rotation.handle_error(self.client, dict(self.error, id=2), self.accounts, 101)
+            self.rotation.handle_error(self.client, dict(self.error, id=2), self.accounts, 101,
+                                       successes={("10","2"): {model: 99}, ("10","3"): {alternative: 99}})
         self.assertEqual(self.client.writes, [(1, {20, 30})])
 
     def test_stock_recent_failures_exclude_only_the_affected_models(self):
@@ -821,7 +865,8 @@ class OpsRegressionTests(unittest.TestCase):
         backup = dict(target, id=3, account_id=3, model="")
         self.rotation.seen_error_ids[app.error_dedup_id(backup)] = 99
         with patch.object(app, "STOCK_ROTATION", True):
-            self.rotation.run(self.client, [backup, target], self.accounts, 100)
+            self.rotation.run(self.client, [backup, target], self.accounts, 100,
+                              successes={("10","2"): {model: 99}, ("10","3"): {"other": 99}})
             self.assertFalse(self.client.writes)
             self.assertIn("模型 other", self.rotation.events[-1]["reason"])
             # After the unknown-model failure expires, a failure confined to the
@@ -830,8 +875,180 @@ class OpsRegressionTests(unittest.TestCase):
             created = app.datetime.fromtimestamp(later, app.timezone.utc).isoformat()
             backup = dict(backup, model=model, created_at=created, id=4)
             self.rotation.seen_error_ids[app.error_dedup_id(backup)] = later
-            self.rotation.run(self.client, [backup, dict(target, id=5, created_at=created)], self.accounts, later)
+            self.rotation.run(self.client, [backup, dict(target, id=5, created_at=created)], self.accounts, later,
+                              successes={("10","2"): {model: later}, ("10","3"): {"other": later}})
         self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_stock_recent_failure_excludes_aliases_with_same_upstream(self):
+        model = self.error["model"]
+        for account_id, mapping in {1: {model: "x", "alias": "x"}, 2: {model: "x"},
+                                    3: {model: "x", "alias": "x"}}.items():
+            self.client.detail_overrides[account_id] = {"credentials": {"model_mapping": mapping}}
+        self.client.groups[3] = {10}
+        self.accounts["3"] = dict(self.accounts["2"], id=3)
+        self.rotation.recent_failures[json.dumps(["openai", "10", model])] = {"3": 98}
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.remove(successes={("10", "2"): {model: 99}, ("10", "3"): {"alias": 99}})
+        self.assertFalse(self.client.writes)
+        self.assertIn("模型 alias", self.rotation.events[-1]["reason"])
+
+    def test_capacity_budget_retries_next_poll_and_skips_already_read_bad_backups(self):
+        model = self.error["model"]
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        self.client.detail_overrides[2] = {"schedulable": False}
+        self.client.groups[3] = {10}
+        self.accounts["3"] = dict(self.accounts["2"], id=3)
+        options = {"group_models": {"10": {model}}, "successes": {("10", "2"): {model: 99}, ("10", "3"): {model: 99}}}
+        event = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        with patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_MAX_READS", 2):
+            self.rotation.run(self.client, [event], self.accounts, 100, **options)
+            self.assertFalse(self.client.writes)
+            self.assertIn("下轮重新核对", self.rotation.events[-1]["reason"])
+            self.assertNotIn(app.error_dedup_id(event), self.rotation.seen_error_ids)
+            self.rotation.run(self.client, [], self.accounts, 101, **options)
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_pending_capacity_survives_unavailable_sources_and_requires_new_proof_after_resume(self):
+        model = self.error["model"]
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        event = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        bounds = {"10": {model}}
+        pending = app.error_dedup_id(event)
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.rotation.run(self.client, [event], self.accounts, 100, group_models=bounds)
+            self.assertIn(pending, self.rotation.stock_retry_errors)
+            self.rotation.pause_for_network("未同步")
+            self.rotation.run(self.client, [], self.accounts, 101, allow_new_rotations=False)
+            self.assertIn(pending, self.rotation.stock_retry_errors)
+            self.rotation.resume_network(102)
+            with patch.object(self.rotation, "check_support", side_effect=app.APIError("上游不可用")):
+                self.rotation.run(self.client, [], self.accounts, 103)
+            self.assertIn(pending, self.rotation.stock_retry_errors)
+            self.rotation.run(self.client, [], self.accounts, 104, group_models=bounds,
+                              successes={("10", "2"): {model: 99}})
+            self.assertFalse(self.client.writes)
+            self.assertIn(pending, self.rotation.stock_retry_errors)
+            self.rotation.run(self.client, [], self.accounts, 105, group_models=bounds,
+                              successes={("10", "2"): {model: 104}})
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_old_accounts_cannot_starve_a_new_group_of_capacity_reads(self):
+        model = self.error["model"]
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        self.rotation.strategies[0]["group_ids"] = [10, 20]
+        errors = []
+        for i in range(1, 8):
+            group = 10 if i <= 5 else 20
+            self.client.groups[i] = {group}
+            self.accounts[str(i)] = dict(self.accounts["2"], id=i, group_ids=[group])
+            if i <= 4 or i == 6:
+                errors.append(dict(self.error, id=i, account_id=i, group_id=group, created_at=f"1970-01-01T00:01:{30+i}Z"))
+        options = {"group_models": {"10": {model}, "20": {model}}, "successes": {("20", "7"): {model: 98}}}
+        with patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_MAX_READS", 2):
+            self.rotation.run(self.client, errors[:-1], self.accounts, 100, **options)
+            self.rotation.run(self.client, [errors[-1]], self.accounts, 101, **options)
+            self.rotation.run(self.client, [], self.accounts, 102, **options)
+        self.assertEqual(self.client.writes, [(6, set())])
+
+    def test_capacity_round_robin_preserves_order_within_each_account_group(self):
+        events = [{"account_id": a, "group_id": g, "id": i} for i, (a, g) in enumerate(
+            [(1, 10), (1, 10), (2, 20), (1, 20), (2, 20)])]
+        result = app.StockCapacityScan.order(events, ("2", "20"))
+        self.assertEqual([e["id"] for e in result], [2, 3, 0, 4, 1])
+
+    def test_state_changes_while_waiting_for_capacity_cancel_the_decision(self):
+        model = self.error["model"]
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        waiting, resumed = threading.Event(), threading.Event()
+        get = self.client.get
+        def delayed(path, *args, **kwargs):
+            if path.endswith("/accounts/2"):
+                waiting.set()
+                if not resumed.wait(2):
+                    raise AssertionError("capacity scan held the rotation lock")
+            return get(path, *args, **kwargs)
+
+        event = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        with patch.object(app, "STOCK_ROTATION", True), patch.object(self.client, "get", side_effect=delayed):
+            worker = threading.Thread(target=self.rotation.run, args=(self.client, [event], self.accounts, 100),
+                                      kwargs={"group_models": {"10": {model}}, "successes": {("10", "2"): {model: 99}}})
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(1))
+                self.assertTrue(self.rotation.lock.acquire(timeout=1))
+                try:
+                    self.rotation.set_enabled(False)
+                    saved = json.loads(app.AUTO_ROTATION_STATE_FILE.read_text())
+                    self.assertNotIn(app.error_dedup_id(event), saved["seen_error_ids"])
+                finally:
+                    self.rotation.lock.release()
+            finally:
+                resumed.set()
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(self.client.writes)
+        self.assertIn("轮换状态有变", self.rotation.events[-1]["reason"])
+
+    def test_capacity_wait_expires_while_upstream_request_is_still_running(self):
+        model = self.error["model"]
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        release, finished = threading.Event(), threading.Event()
+        get = self.client.get
+        def slow_read(path, *args, **kwargs):
+            release.wait(3)
+            finished.set()
+            return get(path, *args, **kwargs)
+
+        options = {"group_models": {"10": {model}}, "successes": {("10", "2"): {model: 98}}}
+        event = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        with (patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_SECONDS", 0.1),
+              patch.object(self.client, "get", side_effect=slow_read) as read):
+            try:
+                start = time.monotonic()
+                self.rotation.run(self.client, [event], self.accounts, 100, **options)
+                self.assertLess(time.monotonic() - start, 1.0)
+                self.rotation.run(self.client, [], self.accounts, 101, **options)
+                self.assertFalse(finished.is_set())
+                self.assertEqual(read.call_count, 1)
+                self.assertFalse(self.client.writes)
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(1))
+
+    def test_due_account_restores_during_another_capacity_read(self):
+        model = self.error["model"]
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        self.client.groups[3] = set()
+        self.rotation.entries["3:20"] = {"account_id": 3, "group_id": 20, "errors": [],
+            "status": "quarantined", "stock_removed": True, "stock_remaining_groups": [], "restore_at": 99}
+        self.rotation.save()
+        get = self.client.get
+        waiting, resume = threading.Event(), threading.Event()
+        def slow_candidate(path, *args, **kwargs):
+            if path.endswith("/accounts/2"):
+                waiting.set()
+                assert resume.wait(2)
+            return get(path, *args, **kwargs)
+        event = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        with (patch.object(app, "STOCK_ROTATION", True), patch.object(self.client, "get", side_effect=slow_candidate)):
+            worker = threading.Thread(target=self.rotation.run, args=(self.client, [event], self.accounts, 100),
+                                      kwargs={"recover": False, "group_models": {"10": {model}},
+                                              "successes": {("10", "2"): {model: 98}}})
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(1))
+                self.assertTrue(self.rotation.lock.acquire(timeout=1))
+                try:
+                    self.rotation.recover(self.client, {}, 100)
+                    self.rotation.save()
+                finally:
+                    self.rotation.lock.release()
+            finally:
+                resume.set()
+                worker.join(2)
+        self.assertEqual(self.client.writes, [(3, {20})])
+        self.assertEqual(self.rotation.entries["3:20"]["status"], "ready")
+        self.assertIn(app.error_dedup_id(event), self.rotation.stock_retry_errors)
 
     def test_quarantine_cap_is_scoped_to_target_group(self):
         # Five of seven accounts in group 10 are already quarantined. A large
