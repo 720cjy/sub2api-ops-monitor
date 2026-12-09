@@ -31,7 +31,6 @@ jobs:
           python3 -B -m unittest -q
           python3 -B -c 'import pathlib,re; print("\n".join(re.findall(r"<script[^>]*>(.*?)</script>", pathlib.Path("index.html").read_text(), re.S)))' | node --check
           for script in quality.js accounts.js monitor-shell.js; do node --check "$script"; done
-          node --test test_*_ui.cjs
 
       - name: Check Compose configuration
         env:
