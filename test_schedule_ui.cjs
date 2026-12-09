@@ -40,8 +40,14 @@ async function page(onRequest, storage = new Map()) {
     const event = {target:{closest:s => s === 'button[data-schedule]' ? {dataset:{schedule:'21', check}} : null}};
     for (const listener of listeners) await listener(event);
   }
+  async function cardQuery() {
+    const button = {dataset:{account:'21', cardAction:'query'}, getAttribute:() => null};
+    const event = {target:{closest:s => s === 'button[data-card-action]' ? button : null}};
+    for (const listener of listeners) await listener(event);
+    vm.runInContext('render()', context);
+  }
   const html = () => element('rows').innerHTML;
-  return {click, html, requests, refresh:() => vm.runInContext('refreshAccounts()', context)};
+  return {click, cardQuery, html, requests, refresh:() => vm.runInContext('refreshAccounts()', context)};
 }
 
 test('lost POST survives page reload, stale list and failed check; an account read alone verifies the late commit', async () => {
@@ -163,4 +169,55 @@ test('a partial list only offers a read; one authoritative detail unlocks an ord
   assert.equal(ui.requests.length, 1);
   await ui.click('read');
   assert.match(ui.html(), /aria-checked="true"/);
+});
+
+for (const first of ['list', 'reply']) {
+  test('another operator’s newer hold survives when the '+first+' arrives first', async () => {
+    const list = delay(), reply = delay(), dispatched = delay();
+    let waiting = false;
+    const nextOp = 'b'.repeat(32);
+    const ui = await page((url, options) => {
+      if (url === '/api/accounts' && waiting) return list.promise;
+      if (options.method === 'POST') {
+        dispatched.resolve(JSON.parse(options.body).operation_id);
+        return reply.promise;
+      }
+      if (url.startsWith(path)) return Response.json({id:21, outcome:'pending', operation_id:nextOp,
+        schedule_revision:4, observed_schedulable:false});
+    });
+    const click = ui.click(), original = await dispatched.promise;
+    waiting = true;
+    const listing = ui.refresh();
+    const oldReply = () => reply.resolve(Response.json({...status(false), outcome:'confirmed', operation_id:original,
+      schedule_revision:3}));
+    const newHold = () => list.resolve(Response.json({accounts:[{...status(null), name:'测试账号', groups:[],
+      schedule_operation_id:nextOp, schedule_revision:4}], updated_at:new Date().toISOString(), scheduling_enabled:true}));
+    if (first === 'list') {
+      newHold(); await listing; oldReply(); await click;
+    } else {
+      oldReply(); await click; newHold(); await listing;
+    }
+    assert.match(ui.html(), /核对调度/);
+    assert.doesNotMatch(ui.html(), /role="switch"/);
+    await ui.click('read');
+    assert.match(ui.html(), /确认核对并解锁/);
+    assert.equal(ui.requests.filter(r => r.method === 'POST').length, 1);
+  });
+}
+
+test('verifying a schedule in a partial list does not skip looking up that account’s card receipt', async () => {
+  const row = {...status(true), name:'测试账号', groups:[], reset_cards_supported:true};
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[row], updated_at:new Date().toISOString(),
+      scheduling_enabled:true, reset_cards_enabled:true, private_access_partial:true, verified_private_accounts:[]});
+    if (url === path) return Response.json({...status(true), outcome:'verified', schedule_revision:3});
+    if (url.endsWith('/operations/latest')) return Response.json({operation:{id:'e'.repeat(32),
+      seq:1, outcome:'confirmed', warning:'历史卡回执'}});
+    if (url.endsWith('/reset-cards')) return Response.json({available_count:2, source:'live'});
+    assert.fail('unexpected request '+url);
+  });
+  await ui.click('read');
+  await ui.cardQuery();
+  assert.equal(ui.requests.filter(r => r.url.endsWith('/operations/latest')).length, 1);
+  assert.match(ui.html(), /历史卡回执/);
 });

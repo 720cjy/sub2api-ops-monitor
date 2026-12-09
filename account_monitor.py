@@ -235,10 +235,12 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, timeout
                 return 502, {'error': '上游未返回所查询的账号'}
             if (for_use or not identity_only) and not _supports_reset_cards(account):
                 return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
-            if for_use and account.get('parent_account_id') is not None:
+            if for_use and _reset_card_shadow(account, scoped=source == 'live') is True:
                 return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
             if identity_only:
-                return 200, {}
+                # Preserve just the public schedule fields from this authorized
+                # detail read. Credentials in the upstream row stay on the server.
+                return 200, _account_state(account, {})
         if source == 'live':
             permission = 'openai.quota.read 权限'
             note_admin_request()
@@ -281,13 +283,25 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, timeout
         count = _reset_card_count(cards, live=source == 'live', checked_at=checked_at)
     except ValueError:
         return 502, {'error': '上游重置卡数据格式无效'}
-    return 200, {'available_count': count, 'source': source,
-                 'sampled_at': _timestamp(sampled_at) if type(sampled_at) in (str, int) else None,
-                 'checked_at': checked_at.isoformat(timespec='seconds')}
+    result = {'available_count': count, 'source': source,
+              'sampled_at': _timestamp(sampled_at) if type(sampled_at) in (str, int) else None,
+              'checked_at': checked_at.isoformat(timespec='seconds')}
+    if for_use:
+        result['shadow_unknown'] = _reset_card_shadow(account, scoped=key.startswith('adm_sc_')) is None
+    return 200, result
 
 
 def _supports_reset_cards(account):
     return account.get('platform') == 'openai' and account.get('type') == 'oauth'
+
+
+def _reset_card_shadow(account, *, scoped):
+    if account.get('parent_account_id') is not None:
+        return True
+    if type(account.get('is_shadow')) is bool:
+        return account['is_shadow']
+    # Older scoped account projections omit both fields even for shadow accounts.
+    return None if scoped and 'parent_account_id' not in account else False
 
 
 def _consume_reset_card(account_id):
@@ -306,7 +320,9 @@ def _consume_reset_card(account_id):
         result = _request_json(_opener(), request, 45)
     except HTTPError as exc:
         exc.close()
-        if exc.code in (400, 401, 403, 404, 409, 422, 429):
+        if exc.code == 409:
+            return 409, {'outcome': 'rejected', 'error': '主站拒绝用卡（HTTP 409）；若为影子账号，请改选母账号，否则请核对可用卡数'}
+        if exc.code in (400, 401, 403, 404, 422, 429):
             message = ('上游拒绝用卡，请检查该账号的 openai.quota.reset 权限' if exc.code in (401, 403)
                        else f'上游拒绝用卡（HTTP {exc.code}），请核对账号和卡数')
             return (403 if exc.code == 401 else exc.code), {'outcome': 'rejected', 'error': message}
@@ -351,8 +367,10 @@ def receipt_access(account_ids):
     result = {}
     def check(account_id):
         try:
-            status, _ = query_reset_cards(account_id, identity_only=True, timeout=RECEIPT_ACCESS_SECONDS)
-            return 'visible' if status == 200 else 'denied' if status in (403, 404) else 'unavailable'
+            status, state = query_reset_cards(account_id, identity_only=True, timeout=RECEIPT_ACCESS_SECONDS)
+            if status == 200:
+                return 'visible', state
+            return ('denied' if status in (403, 404) else 'unavailable'), None
         finally:
             _receipt_access_slots.release()
     for account_id in ids[:RECEIPT_ACCESS_LIMIT]:
@@ -362,8 +380,10 @@ def receipt_access(account_ids):
     if futures:
         done, _ = wait(futures, timeout=RECEIPT_ACCESS_SECONDS)
         for task, account_id in futures.items():
-            result[account_id] = task.result() if task in done else 'unavailable'
-    return {account_id: result.get(account_id, 'deferred') for account_id in ids}
+            result[account_id] = task.result() if task in done else ('unavailable', None)
+    access = {account_id: result[account_id][0] if account_id in result else 'deferred' for account_id in ids}
+    states = {account_id: state for account_id, (status, state) in result.items() if status == 'visible'}
+    return access, states
 
 
 class ScheduleJournal:
@@ -402,11 +422,26 @@ class ScheduleJournal:
             row = db.execute("""INSERT OR IGNORE INTO schedule_operations
                 (site,account_id,id,desired,pending) VALUES(?,?,?,?,?)""",
                              (self.store.site, account_id, operation_id, desired, int(desired is not None)))
-            return row.rowcount == 1
+            return row.lastrowid if row.rowcount == 1 else None
+
+    def pending_pauses(self):
+        # A stock-only installation can run without an account write ledger.
+        database = self.store.database
+        try:
+            database.stat()
+        except FileNotFoundError:
+            try:
+                database.with_name(database.name + '.initialized').stat()
+            except FileNotFoundError:
+                return set()
+        with self._db() as db:
+            rows = db.execute("""SELECT account_id FROM schedule_operations
+                WHERE site=? AND pending=1 AND desired=0""", (self.store.site,))
+            return {str(row['account_id']) for row in rows}
 
     def pending(self, account_id):
         with self._db() as db:
-            row = db.execute("""SELECT id, desired FROM schedule_operations
+            row = db.execute("""SELECT id, desired, seq FROM schedule_operations
                 WHERE site=? AND account_id=? AND pending=1""", (self.store.site, account_id)).fetchone()
             return dict(row) if row else None
 
@@ -423,12 +458,14 @@ class ScheduleJournal:
         # outside this Monitor. The account lock excludes an unfinished intent.
         with self._db() as db:
             values = (json.dumps(state), time.time(), self.store.site, account_id)
-            cursor = db.execute("""UPDATE schedule_operations SET state=?,verified_at=? WHERE seq=(
-                SELECT MAX(seq) FROM schedule_operations WHERE site=? AND account_id=? AND desired IS NOT NULL
-                AND pending=0)""", values)
-            if not cursor.rowcount:
-                db.execute("""INSERT INTO schedule_operations(state,verified_at,site,account_id,id,desired,pending)
-                    VALUES(?,?,?,?,'observation',?,0)""", (*values, state['schedulable']))
+            row = db.execute("""SELECT MAX(seq) FROM schedule_operations WHERE site=? AND account_id=?
+                AND desired IS NOT NULL AND pending=0""", (self.store.site, account_id)).fetchone()
+            if row[0] is not None:
+                db.execute("UPDATE schedule_operations SET state=?,verified_at=? WHERE seq=?", (*values[:2], row[0]))
+                return row[0]
+            cursor = db.execute("""INSERT INTO schedule_operations(state,verified_at,site,account_id,id,desired,pending)
+                VALUES(?,?,?,?,'observation',?,0)""", (*values, state['schedulable']))
+            return cursor.lastrowid
 
     def changes(self, snapshot):
         # Only overlay a settled receipt on a directory read begun before it.
@@ -445,9 +482,10 @@ class ScheduleJournal:
                 for receipt in records:
                     account_id = receipt['account_id']
                     if receipt['pending']:
-                        changes[account_id] = {**unknown_schedule(account_id), 'schedule_operation_id': receipt['id']}
+                        changes[account_id] = {**unknown_schedule(account_id), 'schedule_operation_id': receipt['id'],
+                                               'schedule_revision': 2 * receipt['seq']}
                     elif receipt['verified_at'] >= started:
-                        changes[account_id] = json.loads(receipt['state'])
+                        changes[account_id] = {**json.loads(receipt['state']), 'schedule_revision': 2 * receipt['seq'] + 1}
         return changes
 
 
@@ -488,7 +526,9 @@ class ResetCardActions:
             try:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA synchronous=FULL")
-                if new:
+                # The first process may have exited after creating the file but
+                # before committing its schema. A marked ledger must never reset.
+                if not marked and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                     with db:
                         db.execute("BEGIN IMMEDIATE")
                         db.execute("""CREATE TABLE operations (
@@ -498,6 +538,11 @@ class ResetCardActions:
                             updated_at TEXT NOT NULL, operator TEXT NOT NULL, reviewed_by TEXT)""")
                         db.execute("CREATE INDEX account_operations ON operations(site, account_id, seq)")
                 db.execute("SELECT id FROM operations LIMIT 0")
+                # Tickets are short-lived. Use requires a matching reservation,
+                # so even loss of this table cannot authorize a delayed spend.
+                db.execute("""CREATE TABLE IF NOT EXISTS card_confirmations (
+                    site TEXT NOT NULL, account_id INTEGER NOT NULL, operator TEXT NOT NULL,
+                    id TEXT NOT NULL, expires REAL NOT NULL, PRIMARY KEY(site, account_id, operator))""")
                 if not marked:
                     initialized.write(b'1')
                     initialized.flush()
@@ -566,17 +611,37 @@ class ResetCardActions:
         return result
 
     def find(self, account_id, operation_id):
+        awaiting = 409, {'receipt_status': 'awaiting_submission',
+                         'error': '原用卡请求仍可能送达，请稍后再次查询，暂勿重新提交'}
         try:
             with self._db() as db:
                 row = db.execute("SELECT * FROM operations WHERE site=? AND account_id=? AND id=?",
                                  (self.site, account_id, operation_id)).fetchone()
                 if row:
                     return 200, {'operation': self._read_operation(db, row)}
+            # Recheck under the dispatch lock. A request that claimed its ticket
+            # just before expiration may still be committing its durable intent.
+            with self._account_lock(account_id), self._db() as db:
+                row = db.execute("SELECT * FROM operations WHERE site=? AND account_id=? AND id=?",
+                                 (self.site, account_id, operation_id)).fetchone()
+                if row:
+                    return 200, {'operation': self._operation(row, 'unknown' if row['outcome'] == 'pending' else row['outcome'])}
+                identity = self.site, account_id, operation_id
+                issued = db.execute("""SELECT expires FROM card_confirmations
+                    WHERE site=? AND account_id=? AND id=?""", identity).fetchone()
+                if issued:
+                    if issued['expires'] > time.time():
+                        return awaiting
+                    # Once we report absence, a clock correction must not
+                    # revive this expired, previously eligible confirmation.
+                    db.execute("DELETE FROM card_confirmations WHERE site=? AND account_id=? AND id=?", identity)
+        except BlockingIOError:
+            return awaiting
         except (sqlite3.Error, OSError):
             return self._unavailable()
-        return 404, {'error': '没有可访问的用卡记录'}
+        return 404, {'receipt_status': 'not_received', 'error': '未收到本次用卡提交'}
 
-    def prepare(self, account_id, actor):
+    def prepare(self, account_id, actor, *, seen=None):
         status, result = query_reset_cards(account_id, for_use=True)
         if status != 200:
             return status, result
@@ -586,11 +651,21 @@ class ResetCardActions:
             return self._unavailable()
         if last and last['outcome'] in ('pending', 'unknown'):
             return 409, {'error': '上一次用卡尚未确认，请核对主站记录', 'operation': last}
+        if seen is not None and seen != (last['id'] if last else 'none'):
+            return 409, {'error': '此账号的用卡记录已变化，请先查看最新回执，再决定是否另用一张', 'operation': last}
         if result['source'] == 'live' and result['available_count'] == 0:
             return status, result
         token, operation_id = secrets.token_urlsafe(32), secrets.token_hex(16)
         with self.lock:
             owner = account_id, actor
+            try:
+                with self._db() as db:
+                    current = time.time()
+                    db.execute("DELETE FROM card_confirmations WHERE expires<=?", (current,))
+                    db.execute("""INSERT OR REPLACE INTO card_confirmations(site,account_id,operator,id,expires)
+                                  VALUES(?,?,?,?,?)""", (self.site, account_id, actor, operation_id, current + 300))
+            except CARD_STORE_ERRORS:
+                return self._unavailable()
             self.tickets[owner] = (token, operation_id, last['id'] if last else None, time.monotonic() + 300)
             self.tickets.move_to_end(owner)
             if len(self.tickets) > 10_000:
@@ -619,6 +694,11 @@ class ResetCardActions:
                     last = self._latest(db, account_id)
                     if (last['id'] if last else None) != previous or (
                             last and last['outcome'] not in ('confirmed', 'rejected', 'acknowledged')):
+                        return invalid
+                    claimed = db.execute("""DELETE FROM card_confirmations
+                        WHERE site=? AND account_id=? AND operator=? AND id=? AND expires>?""",
+                                         (self.site, account_id, actor, operation_id, time.time())).rowcount
+                    if claimed != 1:
                         return invalid
                     seq = db.execute("""INSERT INTO operations(site, account_id, id, outcome, updated_at, operator)
                                         VALUES(?, ?, ?, 'pending', ?, ?)""",
@@ -671,7 +751,7 @@ class ResetCardActions:
             return self._unavailable()
 
 
-def normalize(account, availability=None, proxy_record=None):
+def normalize(account, availability=None, proxy_record=None, *, scoped=False):
     availability = availability if isinstance(availability, dict) else {}
     credentials = account.get('credentials') if isinstance(account.get('credentials'), dict) else {}
     extra = account.get('extra') if isinstance(account.get('extra'), dict) else {}
@@ -723,7 +803,7 @@ def normalize(account, availability=None, proxy_record=None):
         'quota_7d_sampled_at': quota_sampled_at,
         'quota_7d_resets_at': quota_resets_at,
         'reset_cards_supported': _supports_reset_cards(account),
-        'reset_card_shadow': account.get('parent_account_id') is not None,
+        'reset_card_shadow': _reset_card_shadow(account, scoped=scoped),
         'expires_at': expiry,
     }
 
@@ -1130,7 +1210,7 @@ def _collect():
     # Get the required directory before optional lookups spend the shared time budget.
     # Only retain the normalized row, status and proxy reference from each raw account.
     directory_started = time.time()
-    directory = [(normalize(a), _label(a.get('status')), _label(a.get('proxy_id')),
+    directory = [(normalize(a, scoped=key.startswith('adm_sc_')), _label(a.get('status')), _label(a.get('proxy_id')),
                   bool(not a.get('groups') and a.get('group_ids')))
                  for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
     warnings = []

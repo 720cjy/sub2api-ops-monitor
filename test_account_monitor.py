@@ -167,6 +167,57 @@ class AccountMonitorTests(unittest.TestCase):
             self.assertEqual(actions.use(7, 'Alice', token)[0], 409)
             consume.assert_called_once_with(7)
 
+    def test_receipt_missing_only_after_reservation_cannot_dispatch(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        observer = account_monitor.ResetCardActions(self.card_db)
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': None})), \
+             patch('account_monitor._consume_reset_card', return_value=(200, {'outcome': 'confirmed'})) as send, \
+             patch('account_monitor.time.time', return_value=1000) as wall:
+            ticket = actions.prepare(7, 'Alice', seen='none')[1]
+            self.assertEqual(observer.find(7, ticket['operation_id'])[1]['receipt_status'], 'awaiting_submission')
+            self.assertEqual(observer.find(8, ticket['operation_id'])[0], 404)
+            self.assertEqual(observer.latest_for([7]), {})
+            wall.return_value = 1301  # The issuing worker's monotonic timer may still be valid.
+            self.assertEqual(observer.find(7, ticket['operation_id'])[0], 404)
+            wall.return_value = 1100  # A clock correction must not revive it after the 404.
+            self.assertEqual(actions.use(7, 'Alice', ticket['use_token'])[0], 409)
+            send.assert_not_called()
+            old = actions.prepare(7, 'Alice')[1]
+            observer.prepare(7, 'Alice')
+            self.assertEqual(observer.find(7, old['operation_id'])[0], 404)
+            self.assertEqual(actions.use(7, 'Alice', old['use_token'])[0], 409)
+            send.assert_not_called()
+
+    def test_first_boot_crash_before_schema_commit_recovers(self):
+        child = """
+import os, sqlite3, sys, account_monitor as m
+sqlite3.connect = lambda *args, **kwargs: os._exit(36)
+m.ResetCardActions(sys.argv[1]).latest_for([7])
+"""
+        interrupted = subprocess.run([sys.executable, '-B', '-c', child, str(self.card_db)],
+                                     cwd=Path(account_monitor.__file__).parent, timeout=5)
+        self.assertEqual(interrupted.returncode, 36)
+        self.assertEqual(self.card_db.stat().st_size, 0)
+        restarted = account_monitor.ResetCardActions(self.card_db)
+        self.assertEqual(restarted.latest_for([7]), {})
+        self.assertTrue(account_monitor.ScheduleJournal(restarted).begin(7, 'a' * 32, True))
+
+    def test_shadow_status_from_scoped_account_projection(self):
+        self.assertIsNone(normalize(self.account, scoped=True)['reset_card_shadow'])
+        for changes, shadow in (({'is_shadow': True}, True), ({'is_shadow': False}, False),
+                                ({'parent_account_id': 3}, True)):
+            self.assertIs(normalize({**self.account, **changes}, scoped=True)['reset_card_shadow'], shadow)
+        with patch('account_monitor._config', return_value=('https://fixture.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._get') as read, patch('account_monitor._opener'):
+            read.side_effect = [self.account, {'rate_limit_reset_credits': {'available_count': 2}}]
+            self.assertTrue(account_monitor.query_reset_cards(7, for_use=True)[1]['shadow_unknown'])
+            read.side_effect = [{**self.account, 'is_shadow': True}]
+            self.assertEqual(account_monitor.query_reset_cards(7, for_use=True, identity_only=True)[0], 409)
+            with patch('account_monitor._request_json', side_effect=HTTPError('local', 409, 'conflict', {}, None)):
+                status, result = account_monitor._consume_reset_card(7)
+                self.assertEqual((status, result['outcome']), (409, 'rejected'))
+                self.assertIn('若为影子账号', result['error'])
+
     def test_preparation_and_replay_cannot_race_an_inflight_redemption(self):
         actions = account_monitor.ResetCardActions(self.card_db)
         started, release = Event(), Event()
@@ -428,7 +479,7 @@ class ScheduleJournalTests(unittest.TestCase):
         state = {'id': 17, 'schedulable': False, 'status': '调度停止', 'status_category': 'stopped', 'healthy': False}
         with patch.object(account_monitor.time, 'time', return_value=2.0):
             self.journal.finish(17, 'a'*32, state)
-        self.assertEqual(self.journal.changes(stale), {17: state})
+        self.assertEqual(self.journal.changes(stale), {17: {**state, 'schedule_revision': 3}})
         self.assertTrue(stale['accounts'][0]['schedulable'])
         self.assertEqual(self.journal.changes({**stale, 'directory_started_at': 3.0}), {})
 
@@ -440,18 +491,18 @@ class ScheduleJournalTests(unittest.TestCase):
         snapshot = {'accounts': [new.copy()], 'directory_started_at': 1.0}
         self.journal.begin(17, 'a'*32, False)
         self.journal.finish(17, 'a'*32, old)
-        self.assertEqual(reader.changes(snapshot), {17: old})
+        self.assertEqual(reader.changes(snapshot), {17: {**old, 'schedule_revision': 3}})
         reader.observe(17, new)
-        self.assertEqual(self.journal.changes(snapshot), {17: new})
+        self.assertEqual(self.journal.changes(snapshot), {17: {**new, 'schedule_revision': 3}})
 
     def test_receipt_visibility_checks_only_budgeted_candidates_once(self):
         def access(account_id, **options):
             self.assertTrue(options['identity_only'])
             return {1:200, 2:403, 3:404, 4:503}[account_id], {}
         with patch.object(account_monitor, 'query_reset_cards', side_effect=access) as check:
-            self.assertEqual(account_monitor.receipt_access([]), {})
-            self.assertEqual(account_monitor.receipt_access([1,1,2,3,4,5,6]), {
-                1:'visible', 2:'denied', 3:'denied', 4:'unavailable', 5:'deferred', 6:'deferred'})
+            self.assertEqual(account_monitor.receipt_access([]), ({}, {}))
+            self.assertEqual(account_monitor.receipt_access([1,1,2,3,4,5,6]), ({
+                1:'visible', 2:'denied', 3:'denied', 4:'unavailable', 5:'deferred', 6:'deferred'}, {1: {}}))
         self.assertEqual(check.call_count, 4)
 
     def test_truncated_or_missing_schedule_schema_fails_closed(self):

@@ -152,6 +152,134 @@ class OpsRegressionTests(unittest.TestCase):
     def remove(self, **kwargs):
         self.rotation.handle_error(self.client, self.error, self.accounts, 100, **kwargs)
 
+    def setup_stock_scheduling(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        ledger = app.account_monitor.ResetCardActions(app.AUTO_ROTATION_STATE_FILE.with_suffix(".sqlite3"), "fixture")
+        for override in (patch.object(app.store, "rotation", self.rotation),
+                         patch.object(app, "schedule_journal", app.account_monitor.ScheduleJournal(ledger)),
+                         patch.object(app, "STOCK_ROTATION", True), patch.object(app, "API_KEY", "fixture"),
+                         patch.object(app, "Client", return_value=self.client)):
+            override.start()
+            self.addCleanup(override.stop)
+        return dict(self.error, created_at="1970-01-01T00:01:39Z")
+
+    def test_stock_skips_pending_pause_even_after_restart(self):
+        error = self.setup_stock_scheduling()
+        with patch.object(self.client, "post", create=True, side_effect=app.APIError("delayed pause")) as write:
+            status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+            self.assertEqual((status, result["outcome"]), (502, "pending"))
+            write.assert_called_once()
+        ledger = app.schedule_journal.store
+        reopened = app.account_monitor.ResetCardActions(ledger.database, "fixture")
+        with patch.object(app, "schedule_journal", app.account_monitor.ScheduleJournal(reopened)):
+            self.rotation.run(self.client, [error], self.accounts, 100)
+        self.assertEqual(self.client.writes, [])
+        self.assertEqual(self.client.groups[1], {10, 20, 30})
+        # After the operator verifies that the delayed pause did not take effect,
+        # the still-fresh original 503 can be retried without a new error.
+        status, result = app.account_schedule(2, "operator", acknowledge=result["operation_id"])
+        self.assertEqual((status, result["schedulable"]), (200, True))
+        self.rotation.run(self.client, [], self.accounts, 101)
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_stock_rechecks_if_pause_is_confirmed_during_standby_read(self):
+        error = self.setup_stock_scheduling()
+        started = []
+        raw_get = self.client.get
+
+        def get(path, query=None, **kwargs):
+            old_state = raw_get(path, query, **kwargs)
+            if path.endswith("/accounts/2") and not started:
+                started.append(True)
+                status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+                self.assertEqual((status, result["outcome"]), (200, "confirmed"))
+            return old_state
+
+        def pause(path, body):
+            self.client.detail_overrides[2] = dict(body)
+
+        with patch.object(self.client, "get", get), patch.object(self.client, "post", pause, create=True):
+            self.rotation.run(self.client, [error], self.accounts, 100)
+            self.rotation.run(self.client, [], self.accounts, 101)
+        self.assertTrue(started)
+        self.assertEqual(self.client.writes, [])
+
+    def test_pause_after_quarantine_checks_other_healthy_group_members(self):
+        error = self.setup_stock_scheduling()
+        self.rotation.run(self.client, [error], self.accounts, 100)
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
+        raw_get = self.client.get
+
+        def read_directory(path, query=None, **kwargs):
+            if path.endswith("/accounts"):
+                return {"items": [raw_get(f"/accounts/{aid}")["data"] for aid in self.client.groups]}
+            return raw_get(path, query, **kwargs)
+
+        def pause(path, body):
+            self.client.detail_overrides[2] = dict(body)
+
+        with patch.object(self.client, "get", read_directory), patch.object(self.client, "post", side_effect=pause, create=True) as write:
+            status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+            self.assertEqual((status, result["outcome"]), (409, "not_sent"))
+            write.assert_not_called()
+            def expired(path, *args, **kwargs):
+                if path.endswith("/accounts"):
+                    raise app.CapacityDeferred("deadline")
+                return raw_get(path, *args, **kwargs)
+
+            with patch.object(self.client, "get", expired):
+                status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+                self.assertEqual((status, result["outcome"]), (503, "not_sent"))
+                write.assert_not_called()
+            self.client.groups[3] = {10}
+            # Earlier state files may store numeric timestamps as strings.
+            self.rotation.entries["3:10"] = {"account_id": 3, "group_id": 10, "status": "ready",
+                                             "errors": [], "restored_at": str(time.time())}
+            self.rotation.recent_failures[json.dumps(["openai", "10", ""])] = {"3": time.time() - 10}
+            status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+            self.assertEqual((status, result["outcome"]), (200, "confirmed"))
+            write.assert_called_once()
+
+    def test_late_pause_directory_result_releases_account_lock_and_cannot_dispatch(self):
+        error = self.setup_stock_scheduling()
+        self.rotation.run(self.client, [error], self.accounts, 100)
+        self.client.groups[3] = {10}  # The eventual directory response would allow pausing account 2.
+        get = self.client.get
+        release = threading.Event()
+        list_reads = []
+
+        def directory(path, query=None, **kwargs):
+            if path.endswith("/accounts"):
+                list_reads.append(threading.current_thread())
+                if not release.wait(3):
+                    raise AssertionError("test did not release the directory")
+                return {"items": [get(f"/accounts/{aid}")["data"] for aid in self.client.groups]}
+            return get(path, query, **kwargs)
+
+        def pause(path, body):
+            self.client.detail_overrides[2] = dict(body)
+
+        with (patch.object(app, "STOCK_SCAN_SECONDS", .1), patch.object(self.client, "get", directory),
+              patch.object(self.client, "post", side_effect=pause, create=True) as write):
+            try:
+                start = time.monotonic()
+                status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+                self.assertLess(time.monotonic() - start, 1)
+                self.assertEqual((status, result["outcome"]), (503, "not_sent"))
+                self.assertEqual(app.account_schedule(2, "operator")[0], 200)
+                self.assertEqual(app.account_schedule(2, "operator", expected=True, desired=False)[0], 503)
+                self.assertEqual(len(list_reads), 1)
+            finally:
+                release.set()
+                for thread in list_reads:
+                    thread.join(1)
+            self.assertFalse(list_reads[0].is_alive())
+            self.assertIsNone(app.schedule_journal.pending(2))
+            write.assert_not_called()
+            status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+            self.assertEqual((status, result["outcome"]), (200, "confirmed"))
+            write.assert_called_once()
+
     def test_empty_baseline_survives_restart_and_first_new_error_rotates(self):
         self.rotation.started_at = 0
         self.rotation.run(self.client, [], self.accounts, 10, allow_new_rotations=False)
@@ -727,6 +855,52 @@ class OpsRegressionTests(unittest.TestCase):
             self.rotation.handle_error(self.client, self.error, self.accounts, 1_800_000_000)
         self.assertEqual(self.client.writes, [(1, set())])
 
+    def test_stock_matches_each_source_before_deduplicating_a_request(self):
+        raw = dict(self.error, request_id="one-request", created_at="1970-01-01T00:01:39Z")
+        overloaded = app.normalize_error(raw, "upstream")
+        gateway = app.normalize_error(dict(raw, id=2, status_code=502, message="gateway failure"), "request")
+        wrong_code = app.normalize_error(dict(raw, id=3, status_code=502), "upstream")
+        wrong_text = app.normalize_error(dict(raw, id=4, message="gateway failure"), "request")
+        for events, removes in (([overloaded, gateway], True), ([gateway, overloaded], True),
+                                ([wrong_code, wrong_text], False)):
+            with (self.subTest(events=events), tempfile.TemporaryDirectory() as directory,
+                  patch.object(app, "AUTO_ROTATION_STATE_FILE", Path(directory) / "state.json"),
+                  patch.object(app, "STOCK_ROTATION", True)):
+                rotation, client = app.RotationStore(), FakeClient()
+                rotation.enabled, rotation.started_at, rotation.probe_enabled = True, 0, False
+                rotation.strategies = self.rotation.strategies
+                rotation.run(client, events, self.accounts.copy(), 100)
+                rotation.run(client, events, self.accounts.copy(), 101)
+                self.assertEqual(client.writes, [(1, {20, 30})] if removes else [])
+
+    def test_stock_retry_keeps_matching_source_when_only_an_unrelated_duplicate_arrives(self):
+        raw = dict(self.error, request_id="retry", created_at="1970-01-01T00:01:39Z")
+        upstream = app.normalize_error(raw, "upstream")
+        request = app.normalize_error(dict(raw, status_code=502, message="gateway failure"), "request")
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.client.detail_overrides[2] = {"schedulable": False}
+            self.rotation.run(self.client, [upstream], self.accounts, 100)
+            self.assertIn(app.error_dedup_id(upstream), self.rotation.stock_retry_errors)
+            self.client.detail_overrides[2] = {}
+            self.rotation.run(self.client, [request], self.accounts, 101)
+            self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_stock_detail_failure_retries_all_matched_groups_for_that_account(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        self.rotation.strategies[0]["group_ids"] = [10, 20]
+        self.client.groups[2].add(20)
+        self.accounts["2"]["group_ids"] = [10, 20]
+        first = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        second = dict(first, id=2, group_id=20)
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.client.unreadable_account_ids.add(1)
+            self.rotation.run(self.client, [first, second], self.accounts, 100)
+            self.assertEqual(set(self.rotation.stock_retry_errors), {app.error_dedup_id(first), app.error_dedup_id(second)})
+            self.client.unreadable_account_ids.clear()
+            self.rotation.run(self.client, [], self.accounts, 190)
+            self.assertEqual(self.client.groups[1], {30})
+
     def test_stock_poll_removes_only_failing_group_without_model_or_usage(self):
         store = app.Store()
         store.rotation.enabled, store.rotation.started_at = True, 0
@@ -951,6 +1125,34 @@ class OpsRegressionTests(unittest.TestCase):
             self.rotation.run(self.client, [], self.accounts, 101)
         self.assertEqual(self.client.writes, [(1, {20, 30})])
 
+    def test_stock_finds_two_spares_across_polls_and_rechecks_both_before_removal(self):
+        event = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        for stale in (False, True):
+            with (self.subTest(stale=stale), tempfile.TemporaryDirectory() as directory,
+                  patch.object(app, "AUTO_ROTATION_STATE_FILE", Path(directory) / "state.json"),
+                  patch.object(app, "STOCK_ROTATION", True), patch.object(app, "MIN_GROUP_CAPACITY", 2),
+                  patch.object(app, "STOCK_SCAN_MAX_READS", 3)):
+                rotation, client = app.RotationStore(), FakeClient()
+                rotation.enabled, rotation.started_at, rotation.probe_enabled = True, 0, False
+                rotation.strategies = self.rotation.strategies
+                accounts = self.accounts.copy()
+                for account_id in range(2, 6):
+                    accounts[str(account_id)] = dict(self.accounts["2"], id=account_id)
+                    client.groups[account_id] = {10}
+                    client.detail_overrides[account_id] = {"schedulable": account_id in (2, 4)}
+                rotation.run(client, [event], accounts, 100)
+                self.assertFalse(client.writes)
+                if stale:
+                    client.detail_overrides[2] = {"schedulable": False}
+                with patch.object(client, "get", wraps=client.get) as read:
+                    rotation.run(client, [], accounts, 101)
+                    self.assertIn("/api/v1/admin/accounts/2", [call.args[0] for call in read.call_args_list])
+                if stale:
+                    rotation.run(client, [], accounts, 102)
+                    self.assertFalse(client.writes)
+                else:
+                    self.assertEqual(client.writes, [(1, {20, 30})])
+
     def test_pending_capacity_survives_unavailable_sources_and_rechecks_account_health_after_resume(self):
         self.rotation.enabled, self.rotation.started_at = True, 0
         event = dict(self.error, created_at="1970-01-01T00:01:39Z")
@@ -1052,6 +1254,72 @@ class OpsRegressionTests(unittest.TestCase):
             finally:
                 release.set()
                 self.assertTrue(finished.wait(1))
+
+    def test_slow_target_does_not_block_an_unrelated_group_or_spawn_duplicate_reads(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        self.rotation.strategies[0]["group_ids"] = [10, 20]
+        for account_id in (3, 4):
+            self.client.groups[account_id] = {20}
+            self.accounts[str(account_id)] = dict(self.accounts["2"], id=account_id, group_ids=[20])
+        release, finished = threading.Event(), threading.Event()
+        get = self.client.get
+        def delayed(path, *args, **kwargs):
+            if path.endswith("/accounts/1"):
+                release.wait(3)
+                finished.set()
+            return get(path, *args, **kwargs)
+
+        blocked = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        other = dict(blocked, id=2, group_id=20, account_id=3)
+        with (patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_SECONDS", 0.1),
+              patch.object(self.client, "get", side_effect=delayed) as read):
+            try:
+                self.rotation.run(self.client, [blocked], self.accounts, 100)
+                self.rotation.run(self.client, [other], self.accounts, 101)
+                self.assertFalse(finished.is_set())
+                self.assertEqual(self.client.writes, [(3, set())])
+                paths = [call.args[0] for call in read.call_args_list]
+                self.assertEqual(paths.count("/api/v1/admin/accounts/1"), 1)
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(1))
+
+    def test_stock_limits_unfinished_lookups_across_polls(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        release = threading.Event()
+        get = self.client.get
+        def delayed(path, *args, **kwargs):
+            release.wait(3)
+            return get(path, *args, **kwargs)
+        with (patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_SECONDS", 0.05),
+              patch.object(app, "STOCK_MAX_PENDING_READS", 2), patch.object(self.client, "get", side_effect=delayed) as read):
+            try:
+                for i in range(1, 5):
+                    self.client.groups[i] = {10}
+                    self.accounts[str(i)] = dict(self.accounts["2"], id=i)
+                    event = dict(self.error, account_id=i, id=i, created_at="1970-01-01T00:01:39Z")
+                    self.rotation.run(self.client, [event], self.accounts, 100 + i)
+                self.assertEqual(read.call_count, 2)
+                self.assertFalse(self.client.writes)
+            finally:
+                release.set()
+                for worker in self.rotation.pending_capacity_reads.values():
+                    worker.join(1)
+
+    def test_stock_detail_body_stops_on_deadline_even_while_bytes_arrive(self):
+        clock = [0]
+        class SlowBody(io.BytesIO):
+            def read1(self, size):
+                clock[0] += 1
+                return super().read(1)
+        client = app.Client("https://example.test", "")
+        body = SlowBody(b'{"id": 1, "group_ids": []}')
+        with (patch.object(client, "_urlopen", return_value=body),
+              patch.object(app.time, "monotonic", side_effect=lambda: clock[0])):
+            with self.assertRaises(app.CapacityDeferred):
+                client.get("/api/v1/admin/accounts/1", deadline=2)
+        self.assertTrue(body.closed)
+        self.assertEqual(clock[0], 2)
 
     def test_due_account_restores_during_another_capacity_read(self):
         self.rotation.enabled, self.rotation.started_at = True, 0

@@ -13,6 +13,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -458,6 +459,51 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertIn("openai.quota.reset", raw)
             self.assertNotIn(PRIVATE_FIELD, raw)
 
+    def test_delayed_card_post_requires_observing_receipt_before_another_spend(self):
+        route = "/api/accounts/21/reset-cards"
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as storage:
+            config = dict(overload=False, reset_cards=True, reset_card_operators="fixture-operator,other",
+                          upstream=upstream, state_dir=storage)
+            with running_monitor(**config) as (base, _):
+                headers = account_write_headers(base)
+                other = {**headers, "X-Ops-Operator": "other", "X-Ops-Seen-Card-Operation": "none"}
+                original = json.loads(fetch(base + route + "?prepare=1", headers=headers)[2])
+                body = json.dumps({"use_token": original["use_token"]}).encode()
+                # Start the real HTTP POST, keeping its body in transit while
+                # the other tab checks the receipt and loads its account list.
+                connection = HTTPConnection("127.0.0.1", urlsplit(base).port, timeout=10)
+                try:
+                    connection.putrequest("POST", route + "/use")
+                    for name, value in headers.items():
+                        connection.putheader(name, value)
+                    connection.putheader("Content-Type", "application/json")
+                    connection.putheader("Content-Length", str(len(body)))
+                    connection.endheaders()
+                    code, _, raw = fetch(base + route + "/operations/" + original["operation_id"], headers=other)
+                    self.assertEqual((code, json.loads(raw)["receipt_status"]), (409, "awaiting_submission"))
+                    self.assertEqual(json.loads(fetch(base + "/api/accounts", headers=other)[2])["reset_card_operations"], {})
+                    self.assertEqual(upstream.write_log, [])
+                    connection.send(body)
+                    response = connection.getresponse()
+                    self.assertEqual((response.status, json.load(response)["outcome"]), (200, "confirmed"))
+                finally:
+                    connection.close()
+                stale = fetch(base + route + "?prepare=1", headers=other)
+                self.assertEqual(stale[0], 409)
+                self.assertNotIn("use_token", json.loads(stale[2]))
+                self.assertEqual(json.loads(stale[2])["operation"]["id"], original["operation_id"])
+                observed = {**other, "X-Ops-Seen-Card-Operation": original["operation_id"]}
+                unused = json.loads(fetch(base + route + "?prepare=1", headers=observed)[2])
+                self.assertIn("use_token", unused)
+            with running_monitor(**config) as (base, _):
+                other = {**account_write_headers(base), "X-Ops-Operator": "other"}
+                stale = fetch(base + route + "?prepare=1", headers={**other, "X-Ops-Seen-Card-Operation": "none"})
+                self.assertEqual((stale[0], json.loads(stale[2])["operation"]["outcome"]), (409, "confirmed"))
+                old = fetch(base + route + "/use", headers=other, data={"use_token": unused["use_token"]})
+                self.assertEqual(old[0], 409)
+                self.assertEqual(fetch(base + route + "?prepare=1", headers={**other, "X-Ops-Seen-Card-Operation": "bad"})[0], 400)
+                self.assertEqual(upstream.write_log, [("/api/v1/admin/openai/accounts/21/reset-quota", {})])
+
     def test_reset_card_partial_success_and_unknown_outcomes_are_not_replayed(self):
         with running_monitor(overload=False, reset_cards=True,
                              reset_card_operators=IDENTITY["X-Ops-Operator"]) as (base, upstream):
@@ -668,6 +714,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                     return next(item for item in result["accounts"] if item["id"] == 21)
                 self.assertIsNone(row(headers)["schedulable"])
                 self.assertEqual(row(headers)["schedule_operation_id"], op)
+                pending_revision = row(headers)["schedule_revision"]
                 viewer = {**headers, "X-Ops-Operator": "reader"}
                 self.assertNotIn("schedule_operation_id", row(viewer))
                 self.assertEqual(fetch(base + path, headers=viewer)[0], 403)
@@ -685,6 +732,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 upstream.schedulable[21] = False
                 confirmed = json.loads(fetch(base + path + "?operation_id="+late_ids[1], headers=headers)[2])
                 self.assertEqual((confirmed["outcome"], confirmed["schedulable"]), ("verified", False))
+                self.assertGreater(confirmed["schedule_revision"], pending_revision)
                 self.assertFalse(row(headers)["schedulable"])
                 # Even a delayed POST whose expectation now matches is cancelled.
                 for operation_id in late_ids:
@@ -705,7 +753,10 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             url = base + "/api/accounts/21/schedulable"
             self.assertEqual(fetch(url, headers=first, data={"expected": True, "schedulable": False})[0], 200)
             self.assertFalse(cached(second))
-            upstream.schedulable[21] = True
+            upstream.schedulable[21] = True  # Changed directly in Sub2API.
+            before = upstream.calls["accounts/21"]
+            self.assertTrue(cached(second))
+            self.assertEqual(upstream.calls["accounts/21"] - before, 1)
             status, _, raw = fetch(url, headers=second, data={"expected": False, "schedulable": True})
             self.assertEqual((status, json.loads(raw)["schedulable"]), (409, True))
             self.assertTrue(cached(first))

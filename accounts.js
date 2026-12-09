@@ -5,6 +5,7 @@ let schedulingEnabled = false, resetCardsEnabled = false;
 const schedulePending = new Set();
 const scheduleUncertain = new Map();
 const scheduleRevisions = new Map();
+const scheduleServerRevisions = new Map();
 let scheduleRevision = 0;
 const scheduleSessionKey = 'ops-schedule-pending-v1';
 try {
@@ -23,6 +24,7 @@ function saveScheduleRequests() {
 const cardLookups = new Map();
 let privateAccessPartial = false;
 let verifiedPrivateAccounts = new Set();
+let verifiedScheduleAccounts = new Set();
 let overloadSampled = '', overloadPending = false, overloadEnabled = false;
 const el = id => document.getElementById(id);
 function esc(value){return String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
@@ -159,7 +161,10 @@ function recordOperation(state, operation) {
 async function refreshReceipt(id, state) {
   const operationId = state.waitingFor || state.operation?.id;
   const {response, result} = await cardRequest(id, '/operations/'+(operationId || 'latest'));
-  if (response.status === 404) return '暂未查到本次用卡回执，请稍后再次查询，或核对主站用卡记录后重新载入页面';
+  if (response.status === 409 && result.receipt_status === 'awaiting_submission') return result.error;
+  if (response.status === 404) return result.receipt_status === 'not_received'
+    ? '暂未查到本次用卡回执，原凭证已失效。可核对主站用卡记录后重新载入页面。'
+    : '暂时无法核验账号或用卡回执，请稍后再次查询';
   if (!response.ok) throw Error(result.error || '暂时无法核对用卡记录');
   recordOperation(state, result.operation);
 }
@@ -244,7 +249,9 @@ el('rows').addEventListener('click', async event => {
       return;
     }
     if (action !== 'use') return;
-    const {response, result} = await cardRequest(id, '?prepare=1', {headers:{'X-Ops-Token':writeToken}});
+    const {response, result} = await cardRequest(id, '?prepare=1', {headers:{
+      'X-Ops-Token':writeToken, 'X-Ops-Seen-Card-Operation':state.operation?.id || 'none'
+    }});
     if (cardLookups.get(id) !== state) return;
     recordOperation(state, result.operation);
     if (!response.ok) throw Error(result.error || '查询失败');
@@ -255,7 +262,8 @@ el('rows').addEventListener('click', async event => {
         ? '当前可用 0 张，无法使用重置卡' : '暂时无法使用重置卡，请检查写入权限';
       return;
     }
-    if (!confirm('确定要为账号「'+account.name+'」使用 1 张重置卡？确认后将立即提交消费。')) return;
+    const shadowNote = result.shadow_unknown ? '该主站未提供影子账号标识。若为影子账号，请取消并选择母账号。' : '';
+    if (!confirm(shadowNote+'确定要为账号「'+account.name+'」使用 1 张重置卡？确认后将立即提交消费。')) return;
     state.waitingFor = result.operation_id;
     state.message = '正在提交用卡…';
     showCardState(id, state);
@@ -365,7 +373,7 @@ function markScheduleUnknown(account) {
 function scheduleControl(account) {
   const uncertain = scheduleUncertain.get(account.id);
   if (!Number.isSafeInteger(account.id)) return '<small>调度状态未知</small>';
-  const needsAccess = schedulingEnabled && privateAccessPartial && !verifiedPrivateAccounts.has(account.id);
+  const needsAccess = schedulingEnabled && privateAccessPartial && !verifiedScheduleAccounts.has(account.id);
   if (needsAccess || uncertain || typeof account.schedulable !== 'boolean') {
     if (!schedulingEnabled) return '<small>调度待核对</small>';
     const disabled = schedulePending.has(account.id) ? ' disabled aria-busy="true"' : '';
@@ -397,6 +405,7 @@ el('rows').addEventListener('click', async event => {
   if (!account || schedulePending.has(id)) return;
   const check = button.dataset.check;
   const current = scheduleUncertain.get(id);
+  const startingRevision = scheduleServerRevisions.get(id) || 0;
   const previous = account.schedulable;
   const desired = !previous;
   const initialState = {schedulable:previous, status:account.status, status_category:account.status_category, healthy:account.healthy};
@@ -407,7 +416,7 @@ el('rows').addEventListener('click', async event => {
       (current.observed ? '开启' : '暂停')+'。确认已核对并解锁？')) return;
     body = {acknowledge_operation_id:current.serverId};
   } else if (!check) {
-    if (current || (privateAccessPartial && !verifiedPrivateAccounts.has(id)) || typeof previous !== 'boolean' || !confirm('确认'+(desired?'开启':'暂停')+'账号「'+account.name+'」的调度？')) return;
+    if (current || (privateAccessPartial && !verifiedScheduleAccounts.has(id)) || typeof previous !== 'boolean' || !confirm('确认'+(desired?'开启':'暂停')+'账号「'+account.name+'」的调度？')) return;
     request = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
     body = {schedulable:desired, expected:previous, operation_id:request};
     scheduleUncertain.set(id, {request});
@@ -428,6 +437,13 @@ el('rows').addEventListener('click', async event => {
     const result = await response.json();
     const row = accounts.find(item => item.id === id);
     if (!row || !schedulingEnabled) return;
+    const seen = scheduleServerRevisions.get(id) || 0;
+    const revision = result.schedule_revision;
+    // A later operator can have opened another hold before this HTTP reply arrives.
+    if (Number.isSafeInteger(revision)) {
+      if (revision < seen) return;
+      scheduleServerRevisions.set(id, revision);
+    } else if (seen > startingRevision) return;
     if (result.outcome === 'pending' && result.id === id && /^[0-9a-f]{32}$/.test(result.operation_id)) {
       scheduleUncertain.set(id, {request:request || result.operation_id, serverId:result.operation_id,
         observed:result.observed_schedulable, canAcknowledge:check === 'read' && typeof result.observed_schedulable === 'boolean'});
@@ -439,7 +455,7 @@ el('rows').addEventListener('click', async event => {
                ((response.ok && ['confirmed','verified'].includes(result.outcome)) ||
                 ['conflict','rejected'].includes(result.outcome))) {
       for (const key of ['schedulable', 'status', 'status_category', 'healthy']) row[key] = result[key];
-      verifiedPrivateAccounts.add(id);
+      verifiedScheduleAccounts.add(id);
       scheduleUncertain.delete(id);
       scheduleNotice(id, result.error || ('已确认账号「'+row.name+'」的调度'+(row.schedulable?'开启':'暂停')+'。'), !response.ok);
     } else if (!check && result.outcome === 'not_sent') {
@@ -451,7 +467,7 @@ el('rows').addEventListener('click', async event => {
     }
   } catch (error) {
     const row = accounts.find(item => item.id === id);
-    if (row && schedulingEnabled) {
+    if (row && schedulingEnabled && (scheduleServerRevisions.get(id) || 0) <= startingRevision) {
       scheduleUncertain.set(id, {request, serverId:current?.serverId});
       markScheduleUnknown(row);
       scheduleNotice(id, (error.message || '连接中断')+'。请点击“核对调度”读取该账号的最新状态。', true);
@@ -596,12 +612,14 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision) {
   if (previouslyAuthorized && !resetCardsEnabled) cardLookups.clear();
   privateAccessPartial = snapshot.private_access_partial === true;
   verifiedPrivateAccounts = new Set(snapshot.verified_private_accounts || []);
+  // A later detail read verifies scheduling; it does not deliver a card receipt.
+  verifiedScheduleAccounts = new Set(verifiedPrivateAccounts);
   const previousRows = new Map(accounts.map(row => [row.id, row]));
   accounts = snapshot.accounts;
   const visible = new Set(accounts.map(row => row.id));
   const notice = el('schedule-notice');
   const noticeAccount = Number(notice.dataset.account);
-  if (!schedulingEnabled || !visible.has(noticeAccount) || (privateAccessPartial && !verifiedPrivateAccounts.has(noticeAccount))) {
+  if (!schedulingEnabled || !visible.has(noticeAccount) || (privateAccessPartial && !verifiedScheduleAccounts.has(noticeAccount))) {
     notice.hidden = true;
     notice.textContent = '';
   }
@@ -609,21 +627,31 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision) {
     if (!schedulingEnabled || !visible.has(id)) {
       scheduleUncertain.delete(id);
       scheduleRevisions.delete(id);
-    } else if (privateAccessPartial && !verifiedPrivateAccounts.has(id)) {
+    } else if (privateAccessPartial && !verifiedScheduleAccounts.has(id)) {
       scheduleUncertain.set(id, {request:state.request});
     }
   }
-  saveScheduleRequests();
+  for (const id of scheduleServerRevisions.keys()) {
+    if (!schedulingEnabled || !visible.has(id)) scheduleServerRevisions.delete(id);
+  }
   for (const row of accounts) {
     const previous = previousRows.get(row.id);
-    if (previous && schedulingEnabled && (!privateAccessPartial || verifiedPrivateAccounts.has(row.id)) && scheduleRevisions.get(row.id) > readRevision) {
-      // This list request began before a newer single-account response.
+    const seen = scheduleServerRevisions.get(row.id) || 0;
+    const revision = row.schedule_revision || 0;
+    const stale = (revision && revision < seen) || (revision <= seen && scheduleRevisions.get(row.id) > readRevision);
+    if (previous && schedulingEnabled && (!privateAccessPartial || verifiedScheduleAccounts.has(row.id)) && stale) {
       for (const key of ['schedulable','status','status_category','healthy']) row[key] = previous[key];
-    } else if (row.schedule_operation_id && !scheduleUncertain.has(row.id)) {
-      scheduleUncertain.set(row.id, {request:row.schedule_operation_id, serverId:row.schedule_operation_id});
+    } else {
+      if (revision > seen) scheduleServerRevisions.set(row.id, revision);
+      const local = scheduleUncertain.get(row.id);
+      if (row.schedule_operation_id && local?.serverId !== row.schedule_operation_id) {
+        // Keep the browser's original nonce until its possibly delayed POST is accounted for.
+        scheduleUncertain.set(row.id, {request:local?.request || row.schedule_operation_id, serverId:row.schedule_operation_id});
+      }
     }
     if (scheduleUncertain.has(row.id)) markScheduleUnknown(row);
   }
+  saveScheduleRequests();
   const operations = snapshot.reset_card_operations || {};
   for (const account of accounts) {
     const previous = cardLookups.get(account.id);
@@ -668,6 +696,7 @@ function discardSnapshot(message, forgetAccess = false) {
   if (forgetAccess) {
     scheduleUncertain.clear();
     scheduleRevisions.clear();
+    scheduleServerRevisions.clear();
     saveScheduleRequests();
   }
   clearTimeout(expiryTimer);
