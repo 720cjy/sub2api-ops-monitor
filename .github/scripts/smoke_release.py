@@ -11,16 +11,16 @@ import app
 
 class Accounts:
     def __init__(self):
+        model_mapping = {"gpt-5.2": "gpt-5.2"}
         self.rows = {
             "10": {"id": 10, "platform": "openai", "type": "oauth", "status": "active",
-                   "schedulable": True, "group_ids": [19, 20], "credentials": {"model_mapping": {}}},
+                   "schedulable": True, "group_ids": [19, 20], "credentials": {"model_mapping": model_mapping}},
             "11": {"id": 11, "platform": "openai", "type": "oauth", "status": "active",
-                   "auto_pause_on_expired": True, "expires_at": int(time.time()) + 86400,
-                   "schedulable": True, "group_ids": [19]},
+                   "schedulable": True, "group_ids": [19], "credentials": {"model_mapping": model_mapping}},
         }
         self.writes = []
 
-    def get(self, path, *, deadline=None):
+    def get(self, path):
         return {"data": copy.deepcopy(self.rows[path.rsplit("/", 1)[-1]])}
 
     def put(self, path, body):
@@ -31,6 +31,7 @@ class Accounts:
 
 def check_rotation():
     assert app.STOCK_ROTATION and not app.PROBE_ENABLED
+    clock = time.time()
     fixture = Accounts()
     store = app.RotationStore()
     assert not store.enabled and not store.storage_error
@@ -38,11 +39,10 @@ def check_rotation():
     store.strategies = [{"id": "test", "name": "synthetic", "status_codes": [503],
                          "keywords": ["overloaded"], "platforms": ["openai"],
                          "group_ids": [19], "cooldowns": [60]}]
-    clock = int(time.time()) + 1
-    event = {"id": "fixture", "request_id": "fixture", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock)),
+    event = {"id": "fixture", "request_id": "fixture", "created_at": app.now(),
              "account_id": "10", "group_id": "19", "platform": "openai",
-             "status_code": 503, "message": "overloaded"}
-    store.run(fixture, [event], copy.deepcopy(fixture.rows), clock)
+             "model": "gpt-5.2", "status_code": 503, "message": "overloaded"}
+    store.handle_error(fixture, event, copy.deepcopy(fixture.rows), clock)
     assert fixture.writes == [("10", [20])]
     restarted = app.RotationStore()
     restarted.recover(fixture, {}, clock + 59)
