@@ -131,8 +131,10 @@ tbody tr:hover { background: #edf3f9; }
 .schedule-notice[data-error="true"] { color: var(--hub-danger); }
 .reset-cards { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; font-size: 11px; }
 .reset-cards button { color: var(--hub-accent); background: transparent; border: 0; padding: 3px 0; text-decoration: underline; text-underline-offset: 2px; }
-.reset-cards button[aria-disabled="true"] { cursor: progress; }
-.reset-cards output { color: var(--hub-muted); }
+.reset-cards [data-card-action="use"] { padding: 2px 6px; border: 1px solid var(--hub-line); border-radius: 4px; background: var(--hub-accent-bg); text-decoration: none; }
+.reset-cards button[aria-disabled="true"] { opacity: .65; cursor: default; }
+.reset-cards output { flex-basis: 100%; color: var(--hub-muted); }
+.reset-cards output:empty { display: none; }
 #account-list :focus-visible { outline: 2px solid var(--hub-focus); outline-offset: 2px; }
 </style>
   <link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script>

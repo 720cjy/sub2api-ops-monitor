@@ -75,6 +75,86 @@ class AccountMonitorTests(unittest.TestCase):
                 self.assertEqual(result['sampled_at'], '2025-01-01T00:00:00+00:00')
             self.assertTrue(all(call.args[-1] == '/api/v1/admin/accounts/7' for call in read.call_args_list))
 
+    def test_prepare_falls_back_to_identity_only_when_quota_read_is_denied(self):
+        account = {**self.account, 'extra': {'codex_reset_credit_snapshot': {'available_count': 42}}}
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read:
+            read.side_effect = [HTTPError('local', 403, 'denied', {}, None), account]
+            code, result = account_monitor.ResetCardActions().prepare(7, 'Alice')
+            self.assertEqual(code, 200)
+            self.assertEqual(result['source'], 'unavailable')
+            self.assertIsNone(result['available_count'])
+            self.assertTrue(result['use_token'])
+            self.assertEqual([call.args[-1] for call in read.call_args_list],
+                             ['/api/v1/admin/openai/accounts/7/quota', '/api/v1/admin/accounts/7'])
+
+    def test_use_ticket_bound_to_query_actor_account_and_deadline(self):
+        actions = account_monitor.ResetCardActions()
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': None})), \
+             patch('account_monitor._consume_reset_card', return_value=(502, {'outcome': 'unknown'})) as consume, \
+             patch('account_monitor.time.monotonic', return_value=1) as clock:
+            old = actions.prepare(7, 'Alice')[1]['use_token']
+            token = actions.prepare(7, 'Alice')[1]['use_token']
+            for account_id, actor, value in ((8, 'Alice', token), (7, 'Bob', token), (7, 'Alice', old)):
+                self.assertEqual(actions.use(account_id, actor, value)[0], 409)
+            clock.return_value = 301
+            self.assertEqual(actions.use(7, 'Alice', token)[0], 409)
+            consume.assert_not_called()
+            token = actions.prepare(7, 'Alice')[1]['use_token']
+            self.assertEqual(actions.use(7, 'Alice', token), (502, {'outcome': 'unknown'}))
+            self.assertEqual(actions.use(7, 'Alice', token)[0], 409)
+            consume.assert_called_once_with(7)
+
+    def test_preparation_and_replay_cannot_race_an_inflight_redemption(self):
+        actions = account_monitor.ResetCardActions()
+        started, release = Event(), Event()
+        def consume(_):
+            started.set()
+            self.assertTrue(release.wait(3))
+            return 200, {'outcome': 'confirmed'}
+        with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'live', 'available_count': 2})), \
+             patch('account_monitor._consume_reset_card', side_effect=consume) as send, ThreadPoolExecutor(1) as pool:
+            token = actions.prepare(7, 'Alice')[1]['use_token']
+            pending = pool.submit(actions.use, 7, 'Alice', token)
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(actions.use(7, 'Alice', token)[0], 409)
+                self.assertEqual(actions.prepare(7, 'Bob')[0], 409)
+                self.assertEqual(actions.prepare(8, 'Bob')[0], 200)
+            finally:
+                release.set()
+            self.assertEqual(pending.result()[0], 200)
+            send.assert_called_once_with(7)
+
+    def test_consumption_decodes_business_receipt_and_preserves_partial_success(self):
+        cases = [
+            ({'code': 'ok', 'quota': {'rate_limit_reset_credits': {'available_count': 0}}}, 'confirmed', 200),
+            ({'code': 'success', 'warning_code': 'account_state_recovery_failed'}, 'confirmed', 200),
+            ({'code': 'no_credit'}, 'rejected', 409),
+            ({'code': 'unrecognized'}, 'unknown', 502),
+            ({}, 'unknown', 502),
+        ]
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._request_json') as send:
+            for receipt, outcome, status in cases:
+                send.return_value = {**receipt, 'account': {'credentials': 'private-canary'}}
+                code, result = account_monitor._consume_reset_card(7)
+                self.assertEqual((code, result['outcome']), (status, outcome))
+                self.assertNotIn('private-canary', str(result))
+                if 'warning_code' in receipt:
+                    self.assertEqual(result['warning'], '账号状态恢复失败')
+                if 'quota' in receipt:
+                    self.assertEqual(result['available_count'], 0)
+                request = send.call_args.args[1]
+                self.assertEqual(request.full_url, 'https://example.invalid/api/v1/admin/openai/accounts/7/reset-quota')
+                self.assertEqual((request.method, request.data), ('POST', b'{}'))
+            send.reset_mock()
+            send.side_effect = TimeoutError('private-canary')
+            code, result = account_monitor._consume_reset_card(7)
+            self.assertEqual((code, result['outcome']), (502, 'unknown'))
+            self.assertNotIn('private-canary', str(result))
+            send.assert_called_once()
+
     def test_quota_reset_uses_absolute_timestamp_or_sample_plus_countdown(self):
         extra = {
             'codex_7d_used_percent': 12,

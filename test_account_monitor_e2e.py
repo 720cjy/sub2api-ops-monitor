@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +39,12 @@ def fetch(url, *, headers=None, data=None):
         return response.status, response.headers, body
 
 
+def account_write_headers(base):
+    html = fetch(base + "/accounts", headers=IDENTITY)[2]
+    token = re.search(r'<meta name="ops-write-token" content="([^"]+)"', html).group(1)
+    return {**IDENTITY, "Origin": base, "X-Ops-Token": token}
+
+
 class SyntheticAPI(ThreadingHTTPServer):
     def __init__(self, key=TEST_KEY):
         super().__init__(("127.0.0.1", 0), FixtureHandler)
@@ -49,10 +56,15 @@ class SyntheticAPI(ThreadingHTTPServer):
         self.directory_scans = 0
         self.schedulable = {21: True, 22: False}
         self.drop_write = False
+        self.schedule_denied = False
         self.fail_readback = False
         self.fail_next_detail = False
         self.accounts_down = False
         self.groups_denied = False
+        self.reset_card_count = 0
+        self.reset_result = (200, {"code": "success", "cache_refreshed": True, "account_state_recovered": True,
+                                    "quota": {"rate_limit_reset_credits": {"available_count": 0}},
+                                    "account": {"credentials": {"access_token": PRIVATE_FIELD}}})
 
     def accounts(self):
         return [{"id": i, "name": name, "status": "active", "platform": "openai", "type": "oauth",
@@ -110,7 +122,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 }
             return 200, row
         if path == "openai/accounts/21/quota":
-            return 200, {"rate_limit_reset_credits": {"available_count": 0}, "fetched_at": 1735689600,
+            return 200, {"rate_limit_reset_credits": {"available_count": server.reset_card_count}, "fetched_at": 1735689600,
                          "email": PRIVATE_FIELD, "credits": {"balance": PRIVATE_FIELD}}
         if path == "openai/accounts/22/quota":
             return 403, {"error": PRIVATE_FIELD}
@@ -151,8 +163,15 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return self.respond({}, 401)
         with self.server.lock:
             self.server.write_log.append((path, body))
+            if path == "/api/v1/admin/openai/accounts/21/reset-quota" and body == {}:
+                status, result = self.server.reset_result
+                return self.respond(result, status)
+            if path == "/api/v1/admin/openai/accounts/22/reset-quota" and body == {}:
+                return self.respond({"detail": PRIVATE_FIELD}, 403)
             if path != "/api/v1/admin/accounts/21/schedulable" or set(body) != {"schedulable"} or type(body["schedulable"]) is not bool:
                 return self.respond({}, 400)
+            if self.server.schedule_denied:
+                return self.respond({"detail": PRIVATE_FIELD}, 403)
             if not self.server.drop_write:
                 self.server.schedulable[21] = body["schedulable"]
             self.server.fail_next_detail = self.server.fail_readback
@@ -161,7 +180,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def running_monitor(*, feature=True, scheduling=False, overload=True, key=TEST_KEY):
+def running_monitor(*, feature=True, scheduling=None, reset_cards=None, overload=True, key=TEST_KEY):
     with SyntheticAPI(key) as upstream, tempfile.TemporaryDirectory() as temp:
         thread = threading.Thread(target=upstream.serve_forever, daemon=True)
         thread.start()
@@ -177,8 +196,10 @@ def running_monitor(*, feature=True, scheduling=False, overload=True, key=TEST_K
             "AUTO_ROTATION_STATE_FILE": str(Path(temp) / "rotation.json"), "AUTO_ROTATION_ENABLED": "false",
             "POLL_INTERVAL_SECONDS": "5",
         }
-        if scheduling:
-            config["OPS_ACCOUNT_SCHEDULING_ENABLED"] = "true"
+        if scheduling is not None:
+            config["OPS_ACCOUNT_SCHEDULING_ENABLED"] = str(scheduling)
+        if reset_cards is not None:
+            config["OPS_ACCOUNT_RESET_CARDS_ENABLED"] = str(reset_cards)
         with subprocess.Popen([sys.executable, "-B", str(ROOT / "app.py")], env={**config, "PATH": os.defpath},
                               cwd=temp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
             try:
@@ -208,7 +229,7 @@ def running_monitor(*, feature=True, scheduling=False, overload=True, key=TEST_K
 
 class IntegratedAccountMonitorTests(unittest.TestCase):
     def test_modes_and_cached_metrics(self):
-        with running_monitor() as (base, upstream):
+        with running_monitor(scheduling=False) as (base, upstream):
             for path in ("/", "/accounts", "/api/status", "/api/accounts"):
                 self.assertEqual(fetch(base + path)[0], 403, path)
             self.assertEqual(upstream.calls["ops/account-availability"], 0)
@@ -306,6 +327,92 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertEqual(upstream.directory_scans, 0)
             self.assertFalse(upstream.write_log)
 
+    def test_reset_card_disabled_retains_lookup_and_rejects_consumption(self):
+        with running_monitor(overload=False, reset_cards=False) as (base, upstream):
+            path = base + "/api/accounts/21/reset-cards"
+            headers = account_write_headers(base)
+            status, _, raw = fetch(path, headers=IDENTITY)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw)["available_count"], 1)
+            self.assertNotIn("use_token", raw)
+            prepared = fetch(path + "?prepare=1", headers=headers)
+            self.assertNotIn("use_token", prepared[2])
+            self.assertEqual(fetch(path + "/use", headers=headers, data={"use_token": "synthetic"})[0], 403)
+            self.assertFalse(upstream.write_log)
+
+    def test_default_reset_card_use_validates_operator_and_consumes_once(self):
+        with running_monitor(overload=False, key="adm_sc_synthetic") as (base, upstream):
+            path = base + "/api/accounts/21/reset-cards"
+            headers = account_write_headers(base)
+            self.assertNotIn("use_token", fetch(path + "?prepare=1", headers=headers)[2])  # Live count is zero.
+            upstream.reset_card_count = 1
+            self.assertEqual(fetch(path + "?prepare=1", headers=IDENTITY)[0], 403)
+            self.assertNotIn("use_token", fetch(path, headers=headers)[2])
+            status, _, raw = fetch(path + "?prepare=1", headers=headers)
+            self.assertEqual(status, 200, raw)
+            ticket = {"use_token": json.loads(raw)["use_token"]}
+            unauthorized = ({}, IDENTITY, {**headers, "Origin": "https://other.example.invalid"},
+                            {**headers, "X-Ops-Proxy-Secret": "wrong-secret"})
+            for invalid_headers in unauthorized:
+                self.assertEqual(fetch(path + "/use", headers=invalid_headers, data=ticket)[0], 403)
+            self.assertEqual(fetch(path + "/use", headers={**headers, "X-Ops-Operator": "second-operator"},
+                                   data=ticket)[0], 409)
+            self.assertEqual(fetch(base + "/api/accounts/22/reset-cards/use", headers=headers, data=ticket)[0], 409)
+            self.assertFalse(upstream.write_log)
+            # Two overlapping clicks using a single confirmation can produce only one upstream POST.
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                requests = [workers.submit(fetch, path + "/use", headers=headers, data=ticket) for _ in range(2)]
+                results = [request.result() for request in requests]
+            self.assertEqual(sorted(row[0] for row in results), [200, 409])
+            raw = next(row[2] for row in results if row[0] == 200)
+            self.assertNotIn(PRIVATE_FIELD, raw)
+            result = json.loads(raw)
+            self.assertEqual(result["outcome"], "confirmed")
+            self.assertEqual(result["available_count"], 0)
+            self.assertEqual(upstream.write_log, [("/api/v1/admin/openai/accounts/21/reset-quota", {})])
+
+            other_path = base + "/api/accounts/22/reset-cards"
+            code, _, raw = fetch(other_path + "?prepare=1", headers=headers)
+            self.assertEqual(code, 200, raw)
+            other = json.loads(raw)
+            self.assertEqual(other["source"], "unavailable")
+            self.assertIsNone(other["available_count"])
+            code, _, raw = fetch(other_path + "/use", headers=headers, data={"use_token": other["use_token"]})
+            self.assertEqual(code, 403)
+            self.assertEqual(json.loads(raw)["outcome"], "rejected")
+            self.assertIn("openai.quota.reset", raw)
+            self.assertNotIn(PRIVATE_FIELD, raw)
+
+    def test_reset_card_partial_success_and_unknown_outcomes_are_not_replayed(self):
+        with running_monitor(overload=False, reset_cards=True) as (base, upstream):
+            headers = account_write_headers(base)
+            path = base + "/api/accounts/21/reset-cards"
+            cases = [
+                ((200, {"code": "success", "warning_code": "reset_credit_cache_refresh_failed",
+                        "cache_refreshed": False, "account_state_recovered": True}), "confirmed"),
+                ((200, {"code": "no_credit"}), "rejected"),
+                ((503, {"detail": PRIVATE_FIELD}), "unknown"),
+                ((200, {"code": PRIVATE_FIELD}), "unknown"),
+            ]
+            for idx, (response, outcome) in enumerate(cases, start=1):
+                with self.subTest(outcome=outcome):
+                    upstream.reset_result = response
+                    prepared = json.loads(fetch(path + "?prepare=1", headers=headers)[2])
+                    ticket = {"use_token": prepared["use_token"]}
+                    code, _, raw = fetch(path + "/use", headers=headers, data=ticket)
+                    self.assertNotIn(PRIVATE_FIELD, raw)
+                    result = json.loads(raw)
+                    self.assertEqual(result["outcome"], outcome, raw)
+                    if outcome == "confirmed":
+                        self.assertEqual(code, 200)
+                        self.assertTrue(result["warning"])
+                    elif outcome == "unknown":
+                        self.assertEqual(code, 502)
+                    else:
+                        self.assertGreaterEqual(code, 400)
+                    self.assertEqual(fetch(path + "/use", headers=headers, data=ticket)[0], 409)
+                    self.assertEqual(len(upstream.write_log), idx)
+
     def test_overload_off_does_not_collect_daily_but_keeps_hourly_cache(self):
         with running_monitor(overload=False) as (base, upstream):
             status, _, raw = fetch(base + "/api/accounts", headers=IDENTITY)
@@ -331,9 +438,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
 
     def test_opt_in_schedule_and_upstream_readback(self):
         with running_monitor(scheduling=True) as (base, upstream):
-            html = fetch(base + "/accounts", headers=IDENTITY)[2]
-            token = re.search(r'<meta name="ops-write-token" content="([^"]+)"', html).group(1)
-            headers = {**IDENTITY, "Origin": base, "X-Ops-Token": token}
+            headers = account_write_headers(base)
             path = "/api/accounts/21/schedulable"
             stop = {"schedulable": False, "expected": True}
             self.assertEqual(fetch(base + path, headers=IDENTITY, data=stop)[0], 403)
@@ -361,11 +466,9 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertNotEqual(account["status"], "正常")
             self.assertEqual(len(upstream.write_log), 3)
 
-    def test_schedule_switch_round_trip_from_account_page(self):
-        with running_monitor(scheduling=True, overload=False) as (base, upstream):
-            html = fetch(base + "/accounts", headers=IDENTITY)[2]
-            token = re.search(r'<meta name="ops-write-token" content="([^"]+)"', html).group(1)
-            headers = {**IDENTITY, "Origin": base, "X-Ops-Token": token}
+    def test_default_schedule_switch_round_trip_from_account_page(self):
+        with running_monitor(overload=False) as (base, upstream):
+            headers = account_write_headers(base)
             initial = json.loads(fetch(base + "/api/accounts", headers=IDENTITY)[2])
             self.assertTrue(initial["scheduling_enabled"])
             for desired, label in ((False, "调度停止"), (True, "正常")):
@@ -383,6 +486,13 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 ("/api/v1/admin/accounts/21/schedulable", {"schedulable": False}),
                 ("/api/v1/admin/accounts/21/schedulable", {"schedulable": True}),
             ])
+            upstream.schedule_denied = True
+            status, _, body = fetch(base + "/api/accounts/21/schedulable", headers=headers,
+                                    data={"schedulable": False, "expected": True})
+            self.assertEqual(status, 403)
+            self.assertIn("accounts.status", body)
+            self.assertNotIn(PRIVATE_FIELD, body)
+            self.assertTrue(upstream.schedulable[21])
 
     def test_cold_directory_failure_is_bounded(self):
         with running_monitor() as (base, upstream):

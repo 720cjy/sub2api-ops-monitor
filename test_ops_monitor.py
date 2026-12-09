@@ -27,11 +27,19 @@ class FakeClient:
         self.unreadable_account_ids = set()
         self.before_change_group = None
         self.detail_overrides = {}
+        self.model_catalogs = {}
+        self.model_reads = []
         self.probes = []
         self.receipts = {}
         self.versions = {}
 
     def get(self, path, query=None):
+        if path.endswith("/models"):
+            account_id = int(path.split("/")[-2])
+            self.model_reads.append(account_id)
+            if account_id not in self.model_catalogs:
+                raise app.APIError("模型目录读取失败")
+            return self.model_catalogs[account_id]
         if path.endswith("/accounts"):
             if self.failed_source == "accounts":
                 raise app.APIError("账号分页不可用")
@@ -728,6 +736,40 @@ class OpsRegressionTests(unittest.TestCase):
         with patch.object(app, "STOCK_ROTATION", True):
             self.rotation.handle_error(self.client, self.error, self.accounts, 1_800_000_000)
         self.assertEqual(self.client.writes, [(1, set())])
+        self.assertEqual(self.client.model_reads, [])
+
+    def test_default_catalog_requires_backup_for_every_target_model(self):
+        model = self.error["model"]
+        self.client.model_catalogs[1] = {"code": 0, "data": [{"id": model}, {"id": "gpt-secondary"}]}
+        self.client.model_catalogs[2] = {"code": 0, "data": [{"id": model}]}
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.remove()
+            self.assertFalse(self.client.writes)
+            self.assertIn("模型 gpt-secondary 可确认的备用账号 0 个", self.rotation.events[-1]["reason"])
+            self.client.detail_overrides[3] = {"credentials": {"model_mapping": {"gpt-secondary": "secondary"}}}
+            self.accounts["3"] = dict(self.accounts["2"], id=3)
+            self.client.groups[3] = {10}
+            self.rotation.handle_error(self.client, dict(self.error, id=2), self.accounts, 101)
+        self.assertEqual(self.client.writes, [(1, {20, 30})])
+        self.assertEqual(self.client.model_reads, [1, 2, 1, 2])
+
+    def test_incomplete_or_unreadable_default_catalog_cannot_authorize_removal(self):
+        model = self.error["model"]
+        self.client.model_catalogs[2] = {"data": [{"id": model}]}
+        with patch.object(app, "STOCK_ROTATION", True):
+            for index, bad in enumerate([None, [], {"data": [{"id": model}, {}]}, {"data": [{"id": "*"}]},
+                                         {"code": 403, "data": [{"id": model}]}, {"data": {"items": [{"id": model}]}}]):
+                with self.subTest(catalog=bad):
+                    if bad is not None:
+                        self.client.model_catalogs[1] = bad
+                    self.rotation.handle_error(self.client, dict(self.error, id=index+1), self.accounts, 100)
+                    self.assertEqual(self.rotation.events[-1]["guard"], "无法读取目标账号模型目录")
+                    self.assertFalse(self.client.writes)
+            self.client.model_catalogs[1] = {"data": [{"id": model}]}
+            del self.client.model_catalogs[2]
+            self.rotation.handle_error(self.client, dict(self.error, id=20), self.accounts, 100)
+            self.assertIn("1 个备用账号模型目录无法核对", self.rotation.events[-1]["reason"])
+            self.assertFalse(self.client.writes)
 
     def test_capacity_expiry_handles_no_deadline_and_rejects_unverifiable_dates(self):
         member = dict(self.accounts["2"], auto_pause_on_expired=True)

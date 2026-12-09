@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import ssl
 import threading
 import time
@@ -125,6 +126,10 @@ def _opener():
 def _get(opener, base, key, path, params=None, *, timeout=25):
     url = base + path + ('?' + urlencode(params) if params else '')
     request = Request(url, headers={'Accept': 'application/json', 'Accept-Encoding': 'gzip', 'x-api-key': key})
+    return _request_json(opener, request, timeout)
+
+
+def _request_json(opener, request, timeout):
     with opener.open(request, timeout=timeout) as response:
         if response.headers.get('Content-Encoding', '').lower() == 'gzip':
             with gzip.GzipFile(fileobj=response) as decoded:
@@ -201,7 +206,7 @@ def _reset_card_count(cards, *, live, checked_at):
     return min(count, available) or None
 
 
-def query_reset_cards(account_id):
+def query_reset_cards(account_id, *, for_use=False):
     """Read one account's reset-credit count without activating Sub2API's automatic reset worker."""
     if type(account_id) is not int or not 0 < account_id < 2**63:
         return 400, {'error': '无效账号 ID'}
@@ -213,15 +218,29 @@ def query_reset_cards(account_id):
         return 429, {'error': '重置卡查询繁忙，请稍后重试'}
     # Sub2API's scoped quota handler is read-only. The unrestricted handler
     # wakes its auto-reset worker, so for those keys only read the stored snapshot.
-    live = key.startswith('adm_sc_')
-    path = f'/api/v1/admin/openai/accounts/{account_id}/quota' if live else f'/api/v1/admin/accounts/{account_id}'
+    source = 'live' if key.startswith('adm_sc_') else 'cached'
+    detail_path = f'/api/v1/admin/accounts/{account_id}'
     try:
+        opener = _opener()
         note_admin_request()
-        usage = _get(_opener(), base, key, path)
+        if source == 'live':
+            try:
+                usage = _get(opener, base, key, f'/api/v1/admin/openai/accounts/{account_id}/quota')
+            except HTTPError as denied:
+                if denied.code != 403 or not for_use:
+                    raise
+                # Quota reset and quota read are separate upstream permissions.
+                # Check account identity without disclosing counts from its cache.
+                denied.close()
+                source = 'unavailable'
+                note_admin_request()
+                usage = _get(opener, base, key, detail_path)
+        else:
+            usage = _get(opener, base, key, detail_path)
     except HTTPError as exc:
         exc.close()
         if exc.code in (401, 403):
-            permission = 'openai.quota.read 权限' if live else '账号读取权限'
+            permission = 'openai.quota.read 权限' if source == 'live' else '账号读取权限'
             return 403, {'error': f'上游拒绝查询，请检查该账号的{permission}'}
         if exc.code == 404:
             return 404, {'error': '账号不可见或上游未提供重置卡查询接口'}
@@ -237,7 +256,7 @@ def query_reset_cards(account_id):
 
     if not isinstance(usage, dict):
         return 502, {'error': '上游重置卡数据格式无效'}
-    if live:
+    if source == 'live':
         cards = usage.get('rate_limit_reset_credits')
         sampled_at = usage.get('fetched_at')
     else:
@@ -245,21 +264,112 @@ def query_reset_cards(account_id):
             return 502, {'error': '上游未返回所查询的账号'}
         if not _supports_reset_cards(usage):
             return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
-        extra = usage.get('extra')
+        if for_use and usage.get('parent_account_id'):
+            return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
+        extra = usage.get('extra') if source == 'cached' else None
         cards = extra.get('codex_reset_credit_snapshot') if isinstance(extra, dict) else None
         sampled_at = cards.get('fetched_at') if isinstance(cards, dict) else None
     checked_at = datetime.now(timezone.utc)
     try:
-        count = _reset_card_count(cards, live=live, checked_at=checked_at)
+        count = _reset_card_count(cards, live=source == 'live', checked_at=checked_at)
     except ValueError:
         return 502, {'error': '上游重置卡数据格式无效'}
-    return 200, {'available_count': count, 'source': 'live' if live else 'cached',
+    return 200, {'available_count': count, 'source': source,
                  'sampled_at': _timestamp(sampled_at) if type(sampled_at) in (str, int) else None,
                  'checked_at': checked_at.isoformat(timespec='seconds')}
 
 
 def _supports_reset_cards(account):
     return account.get('platform') == 'openai' and account.get('type') == 'oauth'
+
+
+def _consume_reset_card(account_id):
+    try:
+        base, key = _config()
+    except SnapshotUnavailable as exc:
+        return 503, {'outcome': 'rejected', 'error': str(exc)}
+    request = Request(f'{base}/api/v1/admin/openai/accounts/{account_id}/reset-quota', data=b'{}',
+                      method='POST', headers={'Content-Type': 'application/json', 'Accept': 'application/json',
+                                              'x-api-key': key})
+    unknown = {'outcome': 'unknown', 'error': '用卡结果待确认，请先核对上游记录，避免重复扣卡'}
+    try:
+        note_admin_request()
+        # The upstream creates a different redemption ID for each POST.
+        # Use a single request, no redirects or retries, even for transport errors.
+        result = _request_json(_opener(), request, 45)
+    except HTTPError as exc:
+        exc.close()
+        if exc.code in (400, 401, 403, 404, 409, 422, 429):
+            message = ('上游拒绝用卡，请检查该账号的 openai.quota.reset 权限' if exc.code in (401, 403)
+                       else f'上游拒绝用卡（HTTP {exc.code}），请核对账号和卡数')
+            return (403 if exc.code == 401 else exc.code), {'outcome': 'rejected', 'error': message}
+        return 502, unknown
+    except (OSError, EOFError, HTTPException, ValueError, RuntimeError, zlib.error):
+        return 502, unknown
+
+    code = result.get('code') if isinstance(result, dict) else None
+    if code == 'no_credit':
+        return 409, {'outcome': 'rejected', 'error': '上游确认当前没有可用重置卡'}
+    if code not in ('ok', 'success'):
+        return 502, unknown
+    warnings = {'reset_credit_cache_refresh_failed': '额度缓存刷新失败',
+                'account_state_recovery_failed': '账号状态恢复失败',
+                'account_state_refresh_failed': '账号状态刷新失败'}
+    warning_code = result.get('warning_code')
+    warning = (warnings.get(warning_code, '上游报告后续处理异常')
+               if isinstance(warning_code, str) and warning_code else None)
+    if not warning and (result.get('cache_refreshed') is False or result.get('account_state_recovered') is False):
+        warning = '上游尚未完成额度缓存或账号状态更新'
+    quota = result.get('quota')
+    cards = quota.get('rate_limit_reset_credits') if isinstance(quota, dict) else None
+    try:
+        count = _reset_card_count(cards, live=True, checked_at=datetime.now(timezone.utc))
+    except ValueError:
+        count = None  # A malformed post-use sample cannot undo a confirmed redemption.
+    return 200, {'outcome': 'confirmed', 'available_count': count, 'warning': warning}
+
+
+class ResetCardActions:
+    """Authorize one confirmed spend per preparation, across dashboard clients."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.busy = set()
+        self.tickets = OrderedDict()
+
+    def prepare(self, account_id, actor):
+        with self.lock:
+            if account_id in self.busy:
+                return 409, {'error': '该账号正在处理用卡操作，请等待结果'}
+            self.busy.add(account_id)
+            self.tickets.pop(account_id, None)
+        try:
+            status, result = query_reset_cards(account_id, for_use=True)
+            if status != 200 or (result['source'] == 'live' and result['available_count'] == 0):
+                return status, result
+            token = secrets.token_urlsafe(32)
+            with self.lock:
+                self.tickets[account_id] = (actor, token, time.monotonic() + 300)
+                if len(self.tickets) > 10_000:
+                    self.tickets.popitem(last=False)
+            return 200, {**result, 'use_token': token}
+        finally:
+            with self.lock:
+                self.busy.discard(account_id)
+
+    def use(self, account_id, actor, token):
+        with self.lock:
+            ticket = self.tickets.get(account_id)
+            if (account_id in self.busy or not ticket or ticket[0] != actor or time.monotonic() >= ticket[2]
+                    or not secrets.compare_digest(ticket[1].encode(), token.encode())):
+                return 409, {'outcome': 'rejected', 'error': '本次用卡确认已失效或已提交，请先核对卡数和用卡记录'}
+            del self.tickets[account_id]  # Invalidate before the upstream sees the first byte.
+            self.busy.add(account_id)
+        try:
+            return _consume_reset_card(account_id)
+        finally:
+            with self.lock:
+                self.busy.discard(account_id)
 
 
 def normalize(account, availability=None, proxy_record=None):

@@ -41,7 +41,9 @@ ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_HOSTS.update(host.strip() for host in os.getenv("OPS_MONITOR_ALLOWED_HOSTS", "").split(",") if host.strip())
 WRITE_TOKEN = secrets.token_urlsafe(32)
 ACCOUNT_MONITOR_ENABLED = os.getenv("OPS_ACCOUNT_MONITOR_ENABLED", "true").lower() == "true"
-ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "false").lower() == "true"
+ACCOUNT_RESET_CARDS_ENABLED = os.getenv("OPS_ACCOUNT_RESET_CARDS_ENABLED", "true").lower() == "true"
+reset_card_actions = account_monitor.ResetCardActions()
+ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "true").strip().lower() == "true"
 _schedule_locks = tuple(threading.Lock() for _ in range(32))
 AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
@@ -1367,18 +1369,25 @@ class RotationStore:
         excluded.update(quarantined)
         if not STOCK_ROTATION:
             excluded.update(model_failures)
-        required_models = stock_models(account) if STOCK_ROTATION else set()
-        if STOCK_ROTATION and model not in required_models:
-            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对账号模型映射"))
-            return
         group_status = f"分组 {production_total} 个账号，已静置 {len(quarantined)} 个"
         if all_abnormal or cap_reached:
             guard = "全账号异常" if all_abnormal else "80% 静置上限"
             self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
                                     reason=f"{guard}，{group_status}"))
             return
-        model_counts = dict.fromkeys(required_models if STOCK_ROTATION else [model], 0)
+        required_models = {model}
+        if STOCK_ROTATION:
+            try:
+                required_models = stock_models(client, account)
+            except APIError:
+                self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法读取目标账号模型目录"))
+                return
+            if not model or model not in required_models:
+                self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对目标账号的错误模型"))
+                return
+        model_counts = dict.fromkeys(required_models, 0)
         unreadable = 0
+        unreadable_models = 0
         if model:
             for member_id, member in accounts.items():
                 if member_id == account_id or member_id in excluded or group_number not in group_ids_for(member):
@@ -1396,10 +1405,19 @@ class RotationStore:
                 if str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower():
                     continue
                 if STOCK_ROTATION:
-                    for name in stock_models(member) & required_models:
+                    # Avoid a model-catalog read for a candidate already unavailable for every needed model.
+                    eligible = {name for name in required_models if model_counts[name] < MIN_GROUP_MODEL_CAPACITY
+                                and candidate_available(member, name, current)}
+                    if not eligible:
+                        continue
+                    try:
+                        shared_models = stock_models(client, member) & eligible
+                    except APIError:
+                        unreadable_models += 1
+                        continue
+                    for name in shared_models:
                         model_scope = json.dumps([*scope, name])
-                        if (member_id not in self.recent_failures.get(model_scope, {})
-                                and candidate_available(member, name, current)):
+                        if member_id not in self.recent_failures.get(model_scope, {}):
                             model_counts[name] += 1
                 elif candidate_available(member, model, current):
                     model_counts[model] += 1
@@ -1416,6 +1434,8 @@ class RotationStore:
                 reason = "错误记录缺少模型，无法核对备用账号"
             if unreadable:
                 reason += f"，另有 {unreadable} 个账号详情读取失败"
+            if unreadable_models:
+                reason += f"，另有 {unreadable_models} 个备用账号模型目录无法核对"
             self.events.append(dict(decision, at=now(), action="guard_blocked", guard=guard,
                                     reason=f"{reason}（{group_status}）"))
             return
@@ -1779,15 +1799,30 @@ def group_ids_for(account: dict[str, Any]) -> list[int]:
     return result
 
 
-def stock_models(account: dict[str, Any]) -> set[str]:
+def stock_models(client: Client, account: dict[str, Any]) -> set[str]:
     credentials = account.get("credentials")
     mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
-    if not isinstance(mapping, dict) or any(
-        not isinstance(label, str) or not label.strip() or "*" in label
-        for pair in mapping.items() for label in pair
-    ):
-        return set()
-    return set(mapping)
+    if isinstance(mapping, dict) and mapping:
+        if any(not isinstance(label, str) or not label.strip() or "*" in label
+               for pair in mapping.items() for label in pair):
+            raise APIError("账号模型映射不是完整的明确模型列表")
+        return set(mapping)
+    if mapping not in (None, {}) or account.get("platform") != "openai" or account.get("type") != "oauth":
+        raise APIError("无法核对账号模型映射")
+    # Ordinary OpenAI OAuth accounts inherit the account catalog when they have no explicit mapping.
+    # Validate the entire catalog: dropping one malformed target entry could strand that model.
+    result = client.get(f"/api/v1/admin/accounts/{account['id']}/models")
+    catalog = unwrap(result)
+    if (isinstance(result, dict) and result.get("code") not in (None, 0, 200)
+            or not isinstance(catalog, list) or not catalog):
+        raise APIError("账号模型目录不可用")
+    models = set()
+    for item in catalog:
+        name = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name.strip() or name.strip() != name or "*" in name:
+            raise APIError("账号模型目录包含无效模型")
+        models.add(name)
+    return models
 
 
 def update_memberships(memberships: dict[str, list[str]], account_id: str, account: dict[str, Any]) -> None:
@@ -2289,6 +2324,11 @@ def set_account_schedule(account_id: int, expected: bool, desired: bool, actor: 
         audit("requested")
         try:
             client.post(path + "/schedulable", {"schedulable": desired})
+        except RejectedWrite as exc:
+            if exc.status in (401, 403):
+                audit("permission_denied")
+                return 403, {"error": "上游拒绝更改调度，请检查该账号的 accounts.status 权限"}
+            # Verify an explicit rejection against the latest upstream state as well.
         except (APIError, HTTPException, OSError):
             # A transport failure can occur after the upstream commits. Resolve by reading, never by replaying.
             pass
@@ -2375,7 +2415,8 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = account_monitor.snapshot(force=force)
         except account_monitor.SnapshotUnavailable as exc:
             return self.send_json(503, {"error": str(exc)})
-        self.send_json(200, {**snapshot, "scheduling_enabled": ACCOUNT_SCHEDULING_ENABLED})
+        self.send_json(200, {**snapshot, "scheduling_enabled": ACCOUNT_SCHEDULING_ENABLED,
+                             "reset_cards_enabled": ACCOUNT_RESET_CARDS_ENABLED})
 
     def do_GET(self) -> None:
         if not self.allowed_host():
@@ -2404,7 +2445,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_accounts()
         cards = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and cards:
-            status, result = account_monitor.query_reset_cards(int(cards[1]))
+            if query.get("prepare") == ["1"] and ACCOUNT_RESET_CARDS_ENABLED:
+                if not self.allowed_write():
+                    return self.send_json(403, {"error": "请求来源验证失败"})
+                status, result = reset_card_actions.prepare(int(cards[1]), self.operator())
+            else:
+                status, result = account_monitor.query_reset_cards(int(cards[1]))
             return self.send_json(status, result)
         if parsed.path == "/health":
             health = store.health()
@@ -2454,6 +2500,21 @@ class Handler(BaseHTTPRequestHandler):
         if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts/refresh":
             self.read_write_payload()
             return self.send_accounts(force=True)
+        use_card = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards/use", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and use_card:
+            if not ACCOUNT_RESET_CARDS_ENABLED:
+                return self.send_json(403, {"outcome": "rejected", "error": "当前部署已关闭重置卡使用"})
+            account_id = int(use_card[1])
+            payload = self.read_write_payload()
+            token = payload.get("use_token")
+            if (account_id >= 2**63 or set(payload) != {"use_token"} or not isinstance(token, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token)):
+                return self.send_json(400, {"outcome": "rejected", "error": "无效的账号或用卡确认凭证"})
+            audit = {"action": "reset_card_use", "operator": redact_text(actor), "account_id": account_id}
+            print(json.dumps({**audit, "at": now(), "outcome": "received"}, ensure_ascii=False), flush=True)
+            status, result = reset_card_actions.use(account_id, actor, token)
+            print(json.dumps({**audit, "at": now(), "outcome": result["outcome"]}, ensure_ascii=False), flush=True)
+            return self.send_json(status, result)
         schedule = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/schedulable", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and schedule:
             if not ACCOUNT_SCHEDULING_ENABLED:

@@ -1,7 +1,7 @@
 'use strict';
 
 let accounts=[], updated="", warning="", cacheSampled="";
-let schedulingEnabled = false;
+let schedulingEnabled = false, resetCardsEnabled = false;
 const schedulePending = new Set();
 const scheduleUncertain = new Map();
 const cardLookups = new Map();
@@ -45,56 +45,129 @@ function quotaCell(account) {
 
 function resetCardControl(account) {
   if (!account.reset_cards_supported || !Number.isSafeInteger(account.id) || account.id <= 0) return '';
-  const lookup = cardLookups.get(account.id);
-  return '<div class="reset-cards"><button type="button" data-reset-cards="'+account.id+
-    '" aria-label="'+esc(account.name)+' 的重置卡查询" aria-disabled="'+Boolean(lookup?.pending)+
-    '">重置卡查询</button><output>'+esc(lookup?.message || '')+'</output></div>';
+  const state = cardLookups.get(account.id);
+  return '<div class="reset-cards"><button type="button" data-card-action="use" data-account="'+account.id+
+    '" aria-label="为'+esc(account.name)+'使用重置卡"'+
+    (!resetCardsEnabled ? ' disabled title="当前部署已关闭使用重置卡"' : '')+
+    ' aria-disabled="'+Boolean(!resetCardsEnabled || state?.pending || state?.needsCheck)+'">使用重置卡</button>'+
+    '<button type="button" data-card-action="query" data-account="'+account.id+'" aria-label="'+esc(account.name)+
+    ' 的重置卡查询" aria-disabled="'+Boolean(state?.pending)+'">重置卡查询</button>'+
+    '<button type="button" data-card-action="acknowledge" data-account="'+account.id+'"'+
+    (state?.needsCheck && !state.pending ? '' : ' hidden')+'>已核对主站用卡记录</button>'+
+    '<output>'+esc(state?.message || '')+'</output></div>';
 }
 
-function showCardLookup(id, lookup) {
-  const button = el('rows').querySelector('[data-reset-cards="'+id+'"]');
-  if (button) {
-    button.setAttribute('aria-disabled', String(lookup.pending));
-    button.nextElementSibling.textContent = lookup.message;
+function showCardState(id, state) {
+  if (cardLookups.get(id) !== state) return;
+  const button = el('rows').querySelector('[data-card-action="use"][data-account="'+id+'"]');
+  if (!button) return;
+  button.setAttribute('aria-disabled', String(!resetCardsEnabled || state.pending || state.needsCheck));
+  const group = button.closest('.reset-cards');
+  group.querySelector('[data-card-action="query"]').setAttribute('aria-disabled', String(state.pending));
+  group.querySelector('[data-card-action="acknowledge"]').hidden = !state.needsCheck || state.pending;
+  group.querySelector('output').textContent = state.message;
+}
+
+function cardCount(result) {
+  const count = result.available_count;
+  if (count !== null && (!Number.isSafeInteger(count) || count < 0)) throw Error('上游返回的卡数无效');
+  return count;
+}
+
+function cardSummary(result) {
+  const count = cardCount(result);
+  const cached = result.source === 'cached';
+  const sampled = Date.parse(result.sampled_at);
+  const checked = Date.parse(result.checked_at);
+  let summary = count === null ? (cached ? '暂无缓存卡数' : '当前卡数未知') :
+    (cached ? '缓存记录 ' : '可用 ')+count+' 张';
+  if (Number.isFinite(sampled)) summary += ' · 采样于 '+sampleFormatter.format(sampled);
+  else if (cached && count !== null) summary += ' · 采样时间未知';
+  else if (!cached && Number.isFinite(checked)) summary += ' · 查询于 '+sampleFormatter.format(checked);
+  return summary;
+}
+
+async function readResetCards(id, prepare) {
+  const response = await fetch('/api/accounts/'+id+'/reset-cards'+(prepare ? '?prepare=1' : ''), {
+    cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(60000),
+    headers:prepare ? {'X-Ops-Token':writeToken} : {}
+  });
+  if (response.type === 'opaqueredirect' || response.status === 401) {
+    discardSnapshot('访问已失效，请重新登录后刷新');
+    throw Error('访问已失效');
   }
+  if (response.status === 403) await refreshAccounts();
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || '重置卡查询失败');
+  return result;
+}
+
+async function useResetCard(account, prepared, state) {
+  if (!prepared.use_token) {
+    state.message = prepared.source === 'live' && cardCount(prepared) === 0
+      ? '当前可用 0 张，无法使用重置卡' : '暂时无法使用重置卡，请检查写入权限';
+    return;
+  }
+  if (!confirm('确定要为账号「'+account.name+'」使用 1 张重置卡？确认后将立即提交消费。')) return;
+  state.message = '正在使用重置卡…';
+  showCardState(account.id, state);
+  // From transmission until an explicit outcome, a second consumption would be unsafe.
+  state.needsCheck = true;
+  const response = await fetch('/api/accounts/'+account.id+'/reset-cards/use', {
+    method:'POST', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(90000),
+    headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken},
+    body:JSON.stringify({use_token:prepared.use_token})
+  });
+  if (response.type === 'opaqueredirect' || response.status === 401) {
+    discardSnapshot('登录已失效。请重新登录并核对主站用卡记录');
+    return;
+  }
+  if (response.status === 403) await refreshAccounts();
+  const result = await response.json();
+  if (response.ok && result.outcome === 'confirmed') {
+    state.needsCheck = false;
+    state.message = '已使用 1 张重置卡'+(Number.isSafeInteger(result.available_count) ? '，剩余 '+result.available_count+' 张' : '')+
+      (result.warning ? '。'+result.warning : '。额度用量以上方采样时间为准。');
+  } else if (result.outcome === 'rejected') {
+    state.needsCheck = false;
+    state.message = result.error || '此次用卡已被拒绝';
+  } else state.message = '用卡结果待确认，请先核对主站用卡记录';
 }
 
 el('rows').addEventListener('click', async event => {
-  const button = event.target.closest('button[data-reset-cards]');
-  if (!button) return;
-  const id = Number(button.dataset.resetCards);
-  if (cardLookups.get(id)?.pending) return;
-  const lookup = {pending:true, message:'查询中…'};
-  cardLookups.set(id, lookup);
-  showCardLookup(id, lookup);
-  try {
-    const response = await fetch('/api/accounts/'+id+'/reset-cards', {
-      cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(30000)
-    });
-    if (response.type === 'opaqueredirect' || response.status === 401) {
-      discardSnapshot('访问已失效，请重新登录后刷新');
-      return;
+  const button = event.target.closest('button[data-card-action]');
+  if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
+  const id = Number(button.dataset.account);
+  const use = button.dataset.cardAction === 'use';
+  const account = accounts.find(row => row.id === id);
+  const previous = cardLookups.get(id);
+  if (!account?.reset_cards_supported || previous?.pending || (use && (!resetCardsEnabled || previous?.needsCheck))) return;
+  if (button.dataset.cardAction === 'acknowledge') {
+    if (previous?.needsCheck) {
+      previous.needsCheck = false;
+      previous.message = '已标记人工核对，再次使用将提交一笔新的用卡请求';
+      showCardState(id, previous);
+      button.closest('.reset-cards').querySelector('[data-card-action="use"]').focus();
     }
-    // A 403 can mean either the operator session expired or this account denied quota access.
-    if (response.status === 403) await refreshAccounts();
-    const result = await response.json();
-    if (!response.ok) throw Error(result.error || '重置卡查询失败');
-    const count = result.available_count;
-    if (count !== null && (!Number.isSafeInteger(count) || count < 0)) throw Error('上游返回的卡数无效');
-    const cached = result.source === 'cached';
-    const sampled = Date.parse(result.sampled_at);
-    const checked = Date.parse(result.checked_at);
-    lookup.message = count === null ? (cached ? '暂无缓存卡数' : '上游未提供卡数') :
-      (cached ? '缓存记录 ' : '可用 ')+count+' 张';
-    if (Number.isFinite(sampled)) lookup.message += ' · 采样于 '+sampleFormatter.format(sampled);
-    else if (cached && count !== null) lookup.message += ' · 采样时间未知';
-    else if (!cached && Number.isFinite(checked)) lookup.message += ' · 查询于 '+sampleFormatter.format(checked);
+    return;
+  }
+  const state = {pending:true, needsCheck:Boolean(previous?.needsCheck),
+    message:use ? '正在核对账号…' : '查询中…'};
+  cardLookups.set(id, state);
+  showCardState(id, state);
+  try {
+    const result = await readResetCards(id, use);
+    if (cardLookups.get(id) !== state) return;
+    state.message = cardSummary(result);
+    if (state.needsCheck) state.message += ' · 上次用卡结果待人工核对';
+    if (use && resetCardsEnabled) await useResetCard(account, result, state);
   } catch (error) {
-    lookup.message = error.name === 'TimeoutError' ? '查询超时，请重试' :
+    if (!state.needsCheck) state.message = error.name === 'TimeoutError' ? '查询超时，请重试' :
       error instanceof TypeError || error instanceof SyntaxError ? '查询失败，请刷新页面后重试' : error.message;
+    else state.message = '用卡结果待确认，请先核对主站用卡记录';
   } finally {
-    lookup.pending = false;
-    if (cardLookups.get(id) === lookup) showCardLookup(id, lookup);
+    state.pending = false;
+    showCardState(id, state);
   }
 });
 
@@ -222,7 +295,7 @@ el('rows').addEventListener('click', async event => {
   button.textContent = '更新中…';
   try {
     const response = await fetch('/api/accounts/'+id+'/schedulable', {
-      method:'POST', cache:'no-store', signal:AbortSignal.timeout(45000),
+      method:'POST', cache:'no-store', redirect:'error', signal:AbortSignal.timeout(45000),
       headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken},
       body:JSON.stringify({schedulable:desired, expected:previous})
     });
@@ -389,6 +462,7 @@ function applySnapshot(snapshot, serverDate) {
   clearTimeout(expiryTimer);
   expiryTimer = setTimeout(expireSnapshot, expiresAt - now);
   schedulingEnabled = snapshot.scheduling_enabled === true;
+  resetCardsEnabled = snapshot.reset_cards_enabled === true;
   // A follow-up GET can still serve the snapshot that preceded a timed-out write.
   // Only a newer collection may make an uncertain switch actionable again.
   if (!snapshot.stale) {
@@ -425,6 +499,7 @@ function discardSnapshot(message) {
   overloadPending = false;
   overloadEnabled = false;
   schedulingEnabled = false;
+  resetCardsEnabled = false;
   scheduleUncertain.clear();
   cardLookups.clear();
   el('schedule-notice').hidden = true;
