@@ -115,6 +115,40 @@ class AccountMonitorTests(unittest.TestCase):
             self.assertNotIn('use_token', result)
             self.assertEqual([call.args[-1] for call in read.call_args_list], ['/api/v1/admin/accounts/7'])
 
+    def test_use_rechecks_account_access_and_eligibility_after_confirmation(self):
+        actions = account_monitor.ResetCardActions(self.card_db)
+        detail_path = '/api/v1/admin/accounts/7'
+        quota_path = '/api/v1/admin/openai/accounts/7/quota'
+        cases = [
+            (HTTPError('local', 403, 'denied', {}, None), 403),
+            (HTTPError('local', 404, 'hidden', {}, None), 404),
+            (HTTPError('local', 503, 'unavailable', {}, None), 502),
+            ({**self.account, 'id': 8}, 502),
+            ({**self.account, 'type': 'apikey'}, 400),
+            ({**self.account, 'parent_account_id': 12}, 409),
+        ]
+        with patch('account_monitor._config', return_value=('https://example.invalid', 'adm_sc_synthetic')), \
+             patch('account_monitor._opener'), patch('account_monitor._get') as read, \
+             patch('account_monitor._consume_reset_card', return_value=(200, {'outcome': 'confirmed'})) as consume:
+            for changed, expected_status in cases:
+                with self.subTest(changed=changed):
+                    read.reset_mock()
+                    read.side_effect = [self.account, HTTPError('local', 403, 'no quota read', {}, None), changed]
+                    prepared = actions.prepare(7, 'Alice')[1]
+                    status, reply = actions.use(7, 'Alice', prepared['use_token'])
+                    self.assertEqual((status, reply['outcome']), (expected_status, 'rejected'))
+                    self.assertNotIn('operation', reply)
+                    self.assertEqual(actions.latest_for([7]), {})
+                    self.assertEqual(actions.use(7, 'Alice', prepared['use_token'])[0], 409)
+                    self.assertEqual([call.args[-1] for call in read.call_args_list], [detail_path, quota_path, detail_path])
+                    consume.assert_not_called()
+            read.reset_mock()
+            read.side_effect = [self.account, HTTPError('local', 403, 'no quota read', {}, None), self.account]
+            prepared = actions.prepare(7, 'Alice')[1]
+            self.assertEqual(actions.use(7, 'Alice', prepared['use_token'])[0], 200)
+            self.assertEqual([call.args[-1] for call in read.call_args_list], [detail_path, quota_path, detail_path])
+            consume.assert_called_once_with(7)
+
     def test_use_ticket_bound_to_query_actor_account_and_deadline(self):
         actions = account_monitor.ResetCardActions(self.card_db)
         with patch('account_monitor.query_reset_cards', return_value=(200, {'source': 'cached', 'available_count': None})), \
@@ -374,6 +408,61 @@ a.use(7, 'Alice', receipt['use_token'])
                 self.assertEqual(_get(opener, 'https://example.test', 'unused', '/usage'), {'items': []})
                 request = opener.open.call_args.args[0]
                 self.assertEqual(request.get_header('Accept-encoding'), 'gzip')
+
+
+class ScheduleJournalTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = account_monitor.ResetCardActions(Path(self.temp.name) / 'ledger.sqlite3', site='https://test.invalid')
+        self.journal = account_monitor.ScheduleJournal(self.store)
+
+    def test_legacy_migration_pending_and_old_directory_is_overlaid(self):
+        with self.store._db() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 0)
+        self.assertIsNone(self.journal.pending(17))
+        self.journal.begin(17, 'a'*32, False)
+        stale = {'accounts': [{'id': 17, 'schedulable': True, 'used_7d_percent': 30}], 'directory_started_at': 1.0}
+        self.assertIsNone(self.journal.changes(stale)[17]['schedulable'])
+        self.assertEqual(self.journal.changes(stale)[17]['schedule_operation_id'], 'a'*32)
+        state = {'id': 17, 'schedulable': False, 'status': '调度停止', 'status_category': 'stopped', 'healthy': False}
+        with patch.object(account_monitor.time, 'time', return_value=2.0):
+            self.journal.finish(17, 'a'*32, state)
+        self.assertEqual(self.journal.changes(stale), {17: state})
+        self.assertTrue(stale['accounts'][0]['schedulable'])
+        self.assertEqual(self.journal.changes({**stale, 'directory_started_at': 3.0}), {})
+
+    def test_isolated_reader_consumes_external_observation_over_previous_receipt(self):
+        reader = account_monitor.ScheduleJournal(account_monitor.ResetCardActions(
+            self.store.database, site='https://test.invalid'))
+        old = {'id': 17, 'schedulable': False, 'status': '调度停止', 'status_category': 'stopped', 'healthy': False}
+        new = {'id': 17, 'schedulable': True, 'status': '正常', 'status_category': 'normal', 'healthy': True}
+        snapshot = {'accounts': [new.copy()], 'directory_started_at': 1.0}
+        self.journal.begin(17, 'a'*32, False)
+        self.journal.finish(17, 'a'*32, old)
+        self.assertEqual(reader.changes(snapshot), {17: old})
+        reader.observe(17, new)
+        self.assertEqual(self.journal.changes(snapshot), {17: new})
+
+    def test_receipt_visibility_checks_only_budgeted_candidates_once(self):
+        def access(account_id, **options):
+            self.assertTrue(options['identity_only'])
+            return {1:200, 2:403, 3:404, 4:503}[account_id], {}
+        with patch.object(account_monitor, 'query_reset_cards', side_effect=access) as check:
+            self.assertEqual(account_monitor.receipt_access([]), {})
+            self.assertEqual(account_monitor.receipt_access([1,1,2,3,4,5,6]), {
+                1:'visible', 2:'denied', 3:'denied', 4:'unavailable', 5:'deferred', 6:'deferred'})
+        self.assertEqual(check.call_count, 4)
+
+    def test_truncated_or_missing_schedule_schema_fails_closed(self):
+        self.journal.begin(17, 'a'*32, False)
+        with self.store._db() as db:
+            db.execute('DROP TABLE schedule_operations')
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.journal.begin(17, 'b'*32, True)
+        self.store.database.write_bytes(b'')
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.journal.pending(17)
 
 
 class OverloadRateTests(unittest.TestCase):

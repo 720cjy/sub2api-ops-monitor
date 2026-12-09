@@ -18,14 +18,9 @@ class Accounts:
                    "auto_pause_on_expired": True, "expires_at": int(time.time()) + 86400,
                    "schedulable": True, "group_ids": [19]},
         }
-        self.model_reads = []
         self.writes = []
 
     def get(self, path, *, deadline=None):
-        if path.endswith("/models"):
-            assert path in {"/api/v1/admin/accounts/10/models", "/api/v1/admin/accounts/11/models"}
-            self.model_reads.append(path)
-            return {"code": 0, "data": [{"id": "gpt-5.2"}, {"id": "gpt-5.6-sol"}]}
         return {"data": copy.deepcopy(self.rows[path.rsplit("/", 1)[-1]])}
 
     def put(self, path, body):
@@ -46,13 +41,8 @@ def check_rotation():
     clock = int(time.time()) + 1
     event = {"id": "fixture", "request_id": "fixture", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock)),
              "account_id": "10", "group_id": "19", "platform": "openai",
-             "model": "gpt-5.2", "status_code": 503, "message": "overloaded"}
-    groups = [{"id": 19, "model_allowlist": {"enabled": True, "models": ["gpt-5.2", "gpt-5.6-sol"]}}]
-    usage = [app.normalize_usage({"account_id": 11, "group_id": 19, "model": name, "created_at": event["created_at"]})
-             for name in groups[0]["model_allowlist"]["models"]]
-    store.run(fixture, [event], copy.deepcopy(fixture.rows), clock,
-              group_models=app.stock_group_models(groups), successes=app.stock_successes(usage, clock))
-    assert not fixture.model_reads
+             "status_code": 503, "message": "overloaded"}
+    store.run(fixture, [event], copy.deepcopy(fixture.rows), clock)
     assert fixture.writes == [("10", [20])]
     restarted = app.RotationStore()
     restarted.recover(fixture, {}, clock + 59)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -211,7 +211,7 @@ def _reset_card_count(cards, *, live, checked_at):
     return min(count, available) or None
 
 
-def query_reset_cards(account_id, *, for_use=False, identity_only=False):
+def query_reset_cards(account_id, *, for_use=False, identity_only=False, timeout=25):
     """Read one account's reset-credit count without activating Sub2API's automatic reset worker."""
     if type(account_id) is not int or not 0 < account_id < 2**63:
         return 400, {'error': '无效账号 ID'}
@@ -230,15 +230,15 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False):
         opener = _opener()
         if for_use or identity_only or source == 'cached':
             note_admin_request()
-            account = _get(opener, base, key, detail_path)
+            account = _get(opener, base, key, detail_path, timeout=timeout)
             if not isinstance(account, dict) or type(account.get('id')) is not int or account['id'] != account_id:
                 return 502, {'error': '上游未返回所查询的账号'}
-            if identity_only:
-                return 200, {}
-            if not _supports_reset_cards(account):
+            if (for_use or not identity_only) and not _supports_reset_cards(account):
                 return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
             if for_use and account.get('parent_account_id') is not None:
                 return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
+            if identity_only:
+                return 200, {}
         if source == 'live':
             permission = 'openai.quota.read 权限'
             note_admin_request()
@@ -336,6 +336,121 @@ def _consume_reset_card(account_id):
     return 200, {'outcome': 'confirmed', 'available_count': count, 'warning': warning}
 
 
+# Receipt reads are optional when serving a cached directory. Keep both
+# concurrent upstream requests and the time spent waiting bounded across clients.
+RECEIPT_ACCESS_LIMIT = 4
+RECEIPT_ACCESS_SECONDS = 2
+_receipt_access_pool = ThreadPoolExecutor(max_workers=RECEIPT_ACCESS_LIMIT, thread_name_prefix='receipt-access')
+_receipt_access_slots = threading.BoundedSemaphore(RECEIPT_ACCESS_LIMIT)
+
+
+def receipt_access(account_ids):
+    """Verify only accounts with a local receipt, using fresh account-detail authorization."""
+    ids = list(dict.fromkeys(account_ids))
+    futures = {}
+    result = {}
+    def check(account_id):
+        try:
+            status, _ = query_reset_cards(account_id, identity_only=True, timeout=RECEIPT_ACCESS_SECONDS)
+            return 'visible' if status == 200 else 'denied' if status in (403, 404) else 'unavailable'
+        finally:
+            _receipt_access_slots.release()
+    for account_id in ids[:RECEIPT_ACCESS_LIMIT]:
+        if not _receipt_access_slots.acquire(blocking=False):
+            break
+        futures[_receipt_access_pool.submit(check, account_id)] = account_id
+    if futures:
+        done, _ = wait(futures, timeout=RECEIPT_ACCESS_SECONDS)
+        for task, account_id in futures.items():
+            result[account_id] = task.result() if task in done else 'unavailable'
+    return {account_id: result.get(account_id, 'deferred') for account_id in ids}
+
+
+class ScheduleJournal:
+    """Share the volume and site identity with the card ledger, with independent records."""
+
+    def __init__(self, store):
+        self.store = store
+
+    def lock(self, account_id):
+        return self.store._account_lock(f'schedule-{account_id}', wait=True)
+
+    @contextmanager
+    def _db(self):
+        with self.store._db() as db:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version == 0:
+                db.execute('BEGIN IMMEDIATE')
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+                if version == 0:
+                    db.execute("""CREATE TABLE schedule_operations (
+                        seq INTEGER PRIMARY KEY, site TEXT NOT NULL, account_id INTEGER NOT NULL,
+                        id TEXT NOT NULL, desired INTEGER, pending INTEGER NOT NULL, state TEXT,
+                        verified_at REAL, UNIQUE(site, account_id, id))""")
+                    db.execute("CREATE INDEX schedule_by_account ON schedule_operations(site,account_id,seq)")
+                    db.execute('PRAGMA user_version=1')
+                    version = 1
+            if version != 1:
+                raise sqlite3.DatabaseError('unsupported schedule ledger version')
+            db.execute("SELECT seq FROM schedule_operations LIMIT 0")
+            yield db
+
+    def begin(self, account_id, operation_id, desired):
+        # Called under the account's process-shared lock. NULL desired is a
+        # cancellation for a browser request which never reached the Monitor.
+        with self._db() as db:
+            row = db.execute("""INSERT OR IGNORE INTO schedule_operations
+                (site,account_id,id,desired,pending) VALUES(?,?,?,?,?)""",
+                             (self.store.site, account_id, operation_id, desired, int(desired is not None)))
+            return row.rowcount == 1
+
+    def pending(self, account_id):
+        with self._db() as db:
+            row = db.execute("""SELECT id, desired FROM schedule_operations
+                WHERE site=? AND account_id=? AND pending=1""", (self.store.site, account_id)).fetchone()
+            return dict(row) if row else None
+
+    def finish(self, account_id, operation_id, state):
+        with self._db() as db:
+            cursor = db.execute("""UPDATE schedule_operations SET pending=0,state=?,verified_at=?
+                WHERE site=? AND account_id=? AND id=? AND pending=1""",
+                                (json.dumps(state), time.time(), self.store.site, account_id, operation_id))
+            if cursor.rowcount != 1:
+                raise sqlite3.DatabaseError('missing schedule intent')
+
+    def observe(self, account_id, state):
+        # Record an authoritative detail read even when the upstream changed
+        # outside this Monitor. The account lock excludes an unfinished intent.
+        with self._db() as db:
+            values = (json.dumps(state), time.time(), self.store.site, account_id)
+            cursor = db.execute("""UPDATE schedule_operations SET state=?,verified_at=? WHERE seq=(
+                SELECT MAX(seq) FROM schedule_operations WHERE site=? AND account_id=? AND desired IS NOT NULL
+                AND pending=0)""", values)
+            if not cursor.rowcount:
+                db.execute("""INSERT INTO schedule_operations(state,verified_at,site,account_id,id,desired,pending)
+                    VALUES(?,?,?,?,'observation',?,0)""", (*values, state['schedulable']))
+
+    def changes(self, snapshot):
+        # Only overlay a settled receipt on a directory read begun before it.
+        started = snapshot.get('directory_started_at', 0)
+        ids = [row['id'] for row in snapshot['accounts']]
+        changes = {}
+        with self._db() as db:
+            for offset in range(0, len(ids), 400):
+                batch = ids[offset:offset + 400]
+                marks = ','.join('?' for _ in batch)
+                records = db.execute(f"""SELECT * FROM schedule_operations WHERE seq IN (
+                    SELECT MAX(seq) FROM schedule_operations WHERE site=? AND account_id IN ({marks})
+                    AND desired IS NOT NULL GROUP BY account_id)""", (self.store.site, *batch))
+                for receipt in records:
+                    account_id = receipt['account_id']
+                    if receipt['pending']:
+                        changes[account_id] = {**unknown_schedule(account_id), 'schedule_operation_id': receipt['id']}
+                    elif receipt['verified_at'] >= started:
+                        changes[account_id] = json.loads(receipt['state'])
+        return changes
+
+
 class ResetCardActions:
     """Persist the intent before dispatch. Never redispatch a previously recorded operation."""
 
@@ -382,8 +497,8 @@ class ResetCardActions:
                             ('pending','unknown','confirmed','rejected','acknowledged')), message TEXT,
                             updated_at TEXT NOT NULL, operator TEXT NOT NULL, reviewed_by TEXT)""")
                         db.execute("CREATE INDEX account_operations ON operations(site, account_id, seq)")
+                db.execute("SELECT id FROM operations LIMIT 0")
                 if not marked:
-                    db.execute("SELECT id FROM operations LIMIT 0")
                     initialized.write(b'1')
                     initialized.flush()
                     os.fsync(initialized.fileno())
@@ -395,14 +510,14 @@ class ResetCardActions:
                 yield db
 
     @contextmanager
-    def _account_lock(self, account_id):
+    def _account_lock(self, account_id, *, wait=False):
         # The OS releases this lock on process exit. It separates a live POST
         # from an orphaned intent even when workers on the same volume overlap.
         directory = self.database.with_name(self.database.name + '.locks')
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = directory / f'{self.site}-{account_id}.lock'
         with path.open('ab') as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
 
     def _latest(self, db, account_id):
@@ -494,6 +609,11 @@ class ResetCardActions:
         _, operation_id, previous, _ = ticket
         try:
             with self._account_lock(account_id):
+                # Permission or the parent account may have changed since confirmation.
+                # Only read the target's detail here, before recording any spend intent.
+                status, detail = query_reset_cards(account_id, for_use=True, identity_only=True)
+                if status != 200:
+                    return status, {'outcome': 'rejected', 'error': detail['error']}
                 with self._db() as db:
                     db.execute("BEGIN IMMEDIATE")
                     last = self._latest(db, account_id)
@@ -1009,6 +1129,7 @@ def _collect():
 
     # Get the required directory before optional lookups spend the shared time budget.
     # Only retain the normalized row, status and proxy reference from each raw account.
+    directory_started = time.time()
     directory = [(normalize(a), _label(a.get('status')), _label(a.get('proxy_id')),
                   bool(not a.get('groups') and a.get('group_ids')))
                  for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
@@ -1017,7 +1138,7 @@ def _collect():
     overload_enabled = os.getenv('OPS_ACCOUNT_OVERLOAD_ENABLED', 'false').strip().lower() == 'true'
     if not directory:
         return {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': [], 'total': 0,
-                'overload_503_enabled': overload_enabled, 'overload_503_pending': False}
+                'directory_started_at': directory_started, 'overload_503_enabled': overload_enabled, 'overload_503_pending': False}
     states = _sample_result(availability, '账号可用性', '可用性', warnings) or {}
     names = (_sample_result(group_directory, '分组名称', '分组目录', warnings) or {}
              if any(needs_names for _, _, _, needs_names in directory) else {})
@@ -1035,7 +1156,7 @@ def _collect():
             row.update(proxy_name=proxy['name'], proxy_expires_at=proxy['expires_at'], proxy_state='visible')
         rows.append(row)
     result = {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': rows, 'total': len(rows),
-              'overload_503_enabled': overload_enabled, 'overload_503_pending': overload_enabled}
+              'directory_started_at': directory_started, 'overload_503_enabled': overload_enabled, 'overload_503_pending': overload_enabled}
     samples = _sample_result(lambda: _cache_stats(opener, base, key, sampled), '缓存命中率', '用量日志', warnings)
     if warnings:
         result['warning'] = '；'.join(warnings)
@@ -1125,7 +1246,7 @@ def _merge_changes(snapshot, changes):
                                       for row in snapshot['accounts']]}
 
 
-def update_account(raw_account, availability=None):
+def update_account(raw_account, availability=None, *, publish=True):
     """Patch only verified state. Samples fetched before a mutation cannot revert it."""
     account_id = raw_account.get('id')
     if type(account_id) is not int or account_id <= 0 or type(raw_account.get('schedulable')) is not bool:
@@ -1139,7 +1260,12 @@ def update_account(raw_account, availability=None):
                     and change['status'] == '状态待确认'):
                 for field in ('status', 'status_category', 'healthy'):
                     change[field] = previous[field]
-        return _record_change(change)
+        return _record_change(change) if publish else change
+
+
+def unknown_schedule(account_id):
+    return {'id': account_id, 'schedulable': None, 'status': '状态待确认',
+            'status_category': 'error', 'healthy': False}
 
 
 def mark_schedule_unknown(account_id):
@@ -1147,8 +1273,7 @@ def mark_schedule_unknown(account_id):
     if type(account_id) is not int or account_id <= 0:
         raise ValueError('账号 ID 无效')
     with _condition:
-        return _record_change({'id': account_id, 'schedulable': None, 'status': '状态待确认',
-                               'status_category': 'error', 'healthy': False})
+        return _record_change(unknown_schedule(account_id))
 
 
 def _record_change(change):

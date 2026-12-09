@@ -1,0 +1,166 @@
+const assert = require('node:assert/strict');
+const {webcrypto} = require('node:crypto');
+const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const script = readFileSync(join(__dirname, 'accounts.js'), 'utf8');
+const path = '/api/accounts/21/schedulable';
+const status = schedulable => ({id:21, schedulable, healthy:schedulable === true,
+  status:schedulable ? '正常' : '调度停止', status_category:schedulable ? 'normal' : 'stopped'});
+const delay = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {resolve, promise}; };
+
+async function page(onRequest, storage = new Map()) {
+  const elements = new Map(), listeners = [], requests = [];
+  const row = () => ({...status(true), name:'测试账号', groups:[]});
+  const snapshot = () => ({accounts:[row()], updated_at:new Date().toISOString(), scheduling_enabled:true});
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, {value:'', options:[], dataset:{}, replaceChildren() {}, querySelector:() => null,
+      addEventListener(type, fn) { if (id === 'rows' && type === 'click') listeners.push(fn); }});
+    return elements.get(id);
+  }
+  const context = vm.createContext({
+    document:{getElementById:element, querySelectorAll:() => [], querySelector:() => ({content:'page-token'}),
+      addEventListener() {}, hidden:true}, window:{addEventListener() {}}, location:{href:'https://test.invalid/accounts'},
+    crypto:webcrypto, sessionStorage:{getItem:k => storage.get(k), setItem:(k,v) => storage.set(k,v)},
+    Option:class {}, URL, AbortSignal, setTimeout() {}, clearTimeout() {}, confirm:() => true,
+    async fetch(url, options) {
+      const method = options.method || 'GET';
+      requests.push({url, method, options});
+      const custom = await onRequest(url, options);
+      if (custom) return custom;
+      assert.equal(url, '/api/accounts');
+      return Response.json(snapshot());
+    }
+  });
+  vm.runInContext(script, context);
+  await vm.runInContext('refreshAccounts()', context);
+  async function click(check) {
+    const event = {target:{closest:s => s === 'button[data-schedule]' ? {dataset:{schedule:'21', check}} : null}};
+    for (const listener of listeners) await listener(event);
+  }
+  const html = () => element('rows').innerHTML;
+  return {click, html, requests, refresh:() => vm.runInContext('refreshAccounts()', context)};
+}
+
+test('lost POST survives page reload, stale list and failed check; an account read alone verifies the late commit', async () => {
+  let requestId, readAttempts = 0;
+  const storage = new Map();
+  const onRequest = (url, options) => {
+    if (url === path && options.method === 'POST') {
+      requestId = JSON.parse(options.body).operation_id;
+      assert.match(requestId, /^[0-9a-f]{32}$/);
+      throw new TypeError('connection lost');
+    }
+    if (url.startsWith(path+'?')) {
+      assert.equal(url, path+'?operation_id='+requestId);
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers['X-Ops-Token'], 'page-token');
+      readAttempts++;
+      if (readAttempts === 1) return Response.json({outcome:'unavailable'}, {status:502});
+      if (readAttempts === 2) return Response.json({id:21, outcome:'pending', operation_id:requestId, observed_schedulable:true});
+      return Response.json({...status(false), outcome:'verified'});
+    }
+  };
+  const first = await page(onRequest, storage);
+  await first.click();
+  await first.refresh();
+  assert.match(first.html(), /核对调度/);
+  const next = await page(onRequest, storage);
+  assert.match(next.html(), /核对调度/);
+  await next.click('read');
+  assert.match(next.html(), /核对调度/);
+  assert.doesNotMatch(next.html(), /确认核对并解锁/);
+  await next.click('read');
+  assert.match(next.html(), /确认核对并解锁/);
+  await next.click('read');
+  assert.match(next.html(), /aria-checked="false"/);
+  assert.equal([...first.requests, ...next.requests].filter(r => r.method === 'POST').length, 1);
+});
+
+test('a directory GET started earlier cannot overwrite a confirmed switch', async () => {
+  const data = delay();
+  let blockList = false;
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts' && blockList) return data.promise;
+    if (url === path && options.method === 'POST') return Response.json({...status(false), outcome:'confirmed'});
+  });
+  blockList = true;
+  const fetching = ui.refresh();
+  await ui.click();
+  data.resolve(Response.json({accounts:[{...status(true), name:'测试账号', groups:[]}],
+    updated_at:new Date().toISOString(), scheduling_enabled:true}));
+  await fetching;
+  assert.match(ui.html(), /aria-checked="false"/);
+  assert.doesNotMatch(ui.html(), /核对调度/);
+});
+
+test('explicit rejection restores the switch; a pending operation only unlocks after confirmed review', async () => {
+  let change = 0, op;
+  const ui = await page((url, options) => {
+    if (!url.startsWith(path)) return;
+    const body = options.body && JSON.parse(options.body);
+    if (body?.acknowledge_operation_id) {
+      assert.deepEqual(body, {acknowledge_operation_id:op});
+      return Response.json({...status(true), outcome:'verified'});
+    }
+    if (body) {
+      op = body.operation_id;
+      if (++change === 1) return Response.json({...status(true), outcome:'rejected', error:'上游拒绝'}, {status:403});
+    }
+    return Response.json({id:21, outcome:'pending', operation_id:op, observed_schedulable:true});
+  });
+  await ui.click();
+  assert.match(ui.html(), /aria-checked="true"/);
+  await ui.click();
+  assert.doesNotMatch(ui.html(), /确认核对并解锁/);
+  await ui.click('read');
+  assert.match(ui.html(), /确认核对并解锁/);
+  await ui.click('ack');
+  assert.match(ui.html(), /aria-checked="true"/);
+  assert.equal(change, 2);
+});
+
+test('losing account visibility removes the review action and clears the tab request ID', async () => {
+  const storage = new Map();
+  let op, view;
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts' && view)
+      return Response.json({updated_at:new Date().toISOString(), scheduling_enabled:true, ...view});
+    if (!url.startsWith(path)) return;
+    if (options.body) op = JSON.parse(options.body).operation_id;
+    return Response.json({id:21, outcome:'pending', operation_id:op, observed_schedulable:true});
+  }, storage);
+  await ui.click();
+  await ui.click('read');
+  assert.match(ui.html(), /确认核对并解锁/);
+  const row = {...status(true), name:'测试账号', groups:[]};
+  view = {accounts:[row], private_access_partial:true, verified_private_accounts:[]};
+  await ui.refresh();
+  assert.match(ui.html(), /核对调度/);
+  assert.doesNotMatch(ui.html(), /确认核对并解锁/);
+  view = {accounts:[]};
+  await ui.refresh();
+  assert.equal(storage.get('ops-schedule-pending-v1'), '[]');
+  view = {accounts:[row]};
+  await ui.refresh();
+  assert.match(ui.html(), /aria-checked="true"/);
+});
+
+test('a partial list only offers a read; one authoritative detail unlocks an ordinary account', async () => {
+  const row = {...status(true), name:'测试账号', groups:[]};
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[row], updated_at:new Date().toISOString(),
+      scheduling_enabled:true, private_access_partial:true, verified_private_accounts:[]});
+    assert.equal(url, path);
+    assert.equal(options.method, 'GET');
+    return Response.json({...status(true), outcome:'verified'});
+  });
+  assert.match(ui.html(), /核对调度/);
+  assert.doesNotMatch(ui.html(), /role="switch"/);
+  await ui.click();
+  assert.equal(ui.requests.length, 1);
+  await ui.click('read');
+  assert.match(ui.html(), /aria-checked="true"/);
+});

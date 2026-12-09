@@ -27,19 +27,11 @@ class FakeClient:
         self.unreadable_account_ids = set()
         self.before_change_group = None
         self.detail_overrides = {}
-        self.model_catalogs = {}
-        self.model_reads = []
         self.probes = []
         self.receipts = {}
         self.versions = {}
 
     def get(self, path, query=None, *, deadline=None):
-        if path.endswith("/models"):
-            account_id = int(path.split("/")[-2])
-            self.model_reads.append(account_id)
-            if account_id not in self.model_catalogs:
-                raise app.APIError("模型目录读取失败")
-            return self.model_catalogs[account_id]
         if path.endswith("/accounts"):
             if self.failed_source == "accounts":
                 raise app.APIError("账号分页不可用")
@@ -725,94 +717,75 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertIn("模型 gpt-6-sol 可确认的备用账号 0 个，至少需要 1 个", self.rotation.events[-1]["reason"])
 
     def test_stock_rotation_accepts_actual_account_expiry_format(self):
-        model = self.error["model"]
         for account_id in range(1, 52):
             self.accounts[str(account_id)] = dict(self.accounts["2"], id=account_id)
             self.client.groups[account_id] = {10}
             self.client.detail_overrides[account_id] = {
-                "credentials": {"model_mapping": {model: model}},
                 "auto_pause_on_expired": True, "expires_at": 1_900_000_000,
             }
         with patch.object(app, "STOCK_ROTATION", True):
-            self.rotation.handle_error(self.client, self.error, self.accounts, 1_800_000_000,
-                                       successes={("10", "2"): {model: 1_800_000_000}})
+            self.rotation.handle_error(self.client, self.error, self.accounts, 1_800_000_000)
         self.assertEqual(self.client.writes, [(1, set())])
-        self.assertEqual(self.client.model_reads, [])
 
-    def test_default_models_require_complete_group_scope_and_real_success(self):
-        model = self.error["model"]
-        bound = {"10": {model, "other"}}
-        evidence = {("10", "2"): {model: 99, "other": 99}}
-        # The picker can return this same 200 after an upstream auth failure.
-        self.client.model_catalogs = {n: {"data": [{"id": model}, {"id": "other"}]} for n in (1, 2)}
-        with patch.object(app, "STOCK_ROTATION", True):
-            for index, (bounds, successes) in enumerate([
-                    ({}, evidence), (bound, {}), (bound, {("20", "2"): {model: 99, "other": 99}}),
-                    (bound, {("10", "2"): {model: 99}}), (bound, {("10", "2"): {model: -601, "other": 99}}),
-                    (bound, {**evidence, ("10", "1"): {"undeclared": 98}})]):
-                self.rotation.handle_error(self.client, dict(self.error, id=index+1), self.accounts, 100,
-                                           group_models=bounds, successes=successes)
-                self.assertFalse(self.client.writes)
-            self.client.detail_overrides[2] = {"schedulable": False}
-            self.rotation.handle_error(self.client, dict(self.error, id=20), self.accounts, 100,
-                                       group_models=bound, successes=evidence)
-            self.assertFalse(self.client.writes)
-            self.client.detail_overrides[2] = {"schedulable": True}
-            self.rotation.handle_error(self.client, dict(self.error, id=21), self.accounts, 100,
-                                       group_models=bound, successes=evidence)
-        self.assertEqual(self.client.writes, [(1, {20, 30})])
-        self.assertEqual(self.client.model_reads, [])
-
-    def test_group_model_bounds_only_accept_enabled_explicit_lists(self):
-        group = {"id": 10, "model_allowlist": {"enabled": True, "models": ["a", "b"]}}
-        with patch.dict(os.environ, {"STOCK_ROTATION_GROUP_MODELS": '{"19":["c"]}'}):
-            self.assertEqual(app.stock_group_models([group]), {"10": {"a", "b"}, "19": {"c"}})
-            for policy in ({}, {"enabled": False, "models": ["a"]}, {"enabled": True, "models": ["a", "gpt*"]}):
-                self.assertNotIn("10", app.stock_group_models([dict(group, model_allowlist=policy)]))
-        with patch.dict(os.environ, {"STOCK_ROTATION_GROUP_MODELS": '{"10":["a"]}'}):
-            self.assertNotIn("10", app.stock_group_models([dict(group, model_allowlist={"enabled": True, "models": ["*"]})]))
-
-    def test_only_attributed_success_counts_towards_a_default_backup(self):
-        row = {"id": 45, "account_id": 2, "group_id": 10, "model": "old", "requested_model":"alias",
-               "created_at": "1970-01-01T00:01:30Z"}
-        usage = app.normalize_usage(row)
-        rows = [usage, app.normalize_log(dict(row, group_id=8, status_code=200)),
-                app.normalize_log(dict(row, account_id=6, success=True, status_code=503)),
-                app.normalize_log(dict(row, account_id=7, success=False))]
-        self.assertEqual(app.stock_successes(rows, 100), {("10","2"): {"alias": 90}})
-        self.assertFalse(app.stock_successes([usage], 1000))
-
-    def test_poll_uses_upstream_group_and_usage_proofs_for_default_accounts(self):
-        model = self.error["model"]
+    def test_stock_poll_removes_only_failing_group_without_model_or_usage(self):
         store = app.Store()
         store.rotation.enabled, store.rotation.started_at = True, 0
         get = self.client.get
         def response(path, *args, **kwargs):
-            if path.endswith("/groups"):
-                return {"items": [{"id": 10, "model_allowlist": {"enabled": True, "models": [model]}}]}
             if path.endswith("/accounts"):
                 return {"items": list(self.accounts.values())}
             return get(path, *args, **kwargs)
 
+        event = dict(self.error, created_at=app.now(), model="")
         with (patch.object(app, "Client", return_value=self.client), patch.object(app, "STOCK_ROTATION", True),
               patch.object(self.client, "get", side_effect=response),
-              patch.object(self.client, "head", side_effect=lambda path: [
-                  dict(self.error, created_at=app.now())] if path == app.ENDPOINTS["upstream"] else []),
+              patch.object(self.client, "head", side_effect=lambda path:
+                           [event] if path in (app.ENDPOINTS["upstream"], app.ENDPOINTS["request"]) else []),
               patch.object(store, "_ensure_history"), patch.object(store, "_ensure_usage_history")):
             store.poll()
+            store.poll()
+            self.assertTrue(store.value["connected"], store.value["last_error"])
+            self.assertEqual(self.client.writes, [(1, {20, 30})])
+            store.rotation.restore_due(self.client, self.accounts, time.time() + 62)
+            self.assertEqual(self.client.writes[-1], (1, {10, 20, 30}))
+
+    def test_stock_group_name_api_optional_only_for_denial_with_visible_membership(self):
+        for stock, status, visible, rotates in ((True, 403, True, True), (True, 404, True, True),
+                (True, 503, True, False), (True, 403, False, False), (False, 403, True, False)):
+            with (self.subTest(stock=stock, status=status, visible=visible), tempfile.TemporaryDirectory() as directory,
+                  patch.object(app, "AUTO_ROTATION_STATE_FILE", Path(directory) / "state.json"),
+                  patch.object(app, "STOCK_ROTATION", stock)):
+                store, client = app.Store(), FakeClient()
+                store.rotation.strategies = self.rotation.strategies
+                store.rotation.enabled, store.rotation.started_at, store.rotation.probe_enabled = True, 0, False
+                get = client.get
+                def read(path, *args, **kwargs):
+                    if path.endswith("/groups"):
+                        raise app.APIError(f"HTTP {status} /api/v1/admin/groups: unavailable")
+                    if path.endswith("/accounts"):
+                        return {"items": [dict(row, group_ids=row["group_ids"] if visible else [])
+                                          for row in self.accounts.values()]}
+                    return get(path, *args, **kwargs)
+                with (patch.object(app, "Client", return_value=client), patch.object(client, "get", side_effect=read),
+                      patch.object(client, "head", side_effect=lambda path:
+                          [dict(self.error, created_at=app.now())] if path == app.ENDPOINTS["upstream"] else []),
+                      patch.object(store, "_ensure_history"), patch.object(store, "_ensure_usage_history")):
+                    store.poll()
+                self.assertEqual(bool(client.writes), rotates)
+                self.assertEqual(store.value["connected"], rotates)
+                self.assertEqual(store.rotation.resume_after_network, not rotates)
+                self.assertEqual(store.value["sources"]["groups"]["state"], "unavailable" if stock and status in (403, 404) else "error")
+
+    def test_stock_template_and_saved_status_codes(self):
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.assertEqual(app.default_strategies()[0]["status_codes"], [503])
+            self.rotation.strategies[0]["status_codes"] = [502]
+            self.rotation.save()
+            reloaded = app.RotationStore()
+            reloaded.handle_error(self.client, self.error, self.accounts, 100)
             self.assertFalse(self.client.writes)
-            self.assertTrue(store.rotation.stock_retry_errors)
-            reason = store.rotation.events[-1]["reason"]
-            self.assertIn(f"模型 {model} 可确认的备用账号 0 个，至少需要 1 个", reason)
-            self.assertIn("近 10 分钟的成功记录", reason)
-            # The usage worker finishes after this error's original poll.
-            store.value["usage_logs"] = [app.normalize_usage({"group_id": 10, "account_id": 2,
-                "requested_model": model, "created_at": app.now()})]
-            with patch.object(self.client, "head", return_value=[]):
-                store.poll()
-        self.assertTrue(store.value["connected"], store.value["last_error"])
-        self.assertEqual(self.client.writes, [(1, {20, 30})])
-        self.assertEqual(self.client.model_reads, [])
+            reloaded.handle_error(self.client, dict(self.error, status_code=502), self.accounts, 101)
+            self.assertEqual(self.client.writes, [(1, {20, 30})])
 
     def test_capacity_expiry_handles_no_deadline_and_rejects_unverifiable_dates(self):
         member = dict(self.accounts["2"], auto_pause_on_expired=True)
@@ -829,93 +802,162 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertTrue(app.candidate_available(restricted, "model", 100))
         self.assertTrue(app.candidate_available(dict(restricted, auto_pause_on_expired=False, expires_at=99), "model", 100))
 
-    def test_stock_capacity_checks_each_mapped_model_independently(self):
-        model = self.error["model"]
-        alternative = "backup-model"
-        mapping = {model: "upstream-a", alternative: "upstream-b"}
-        self.client.detail_overrides[1] = {"credentials": {"model_mapping": mapping}}
-        self.client.detail_overrides[2] = {"credentials": {"model_mapping": {model: "upstream-a"}}}
-        self.accounts["3"] = dict(self.accounts["2"], id=3)
-        self.client.groups[3] = {10}
-        self.client.detail_overrides[3] = {
-            "credentials": {"model_mapping": mapping},
-            "extra": {"model_rate_limits": {"upstream-a": {"rate_limit_reset_at": "2099-01-01T00:00:00Z"}}},
-        }
+    def test_stock_eighty_percent_limit_applies_even_with_a_healthy_spare(self):
+        # With six original members, going from 3/6 to 4/6 is allowed;
+        # 5/6 would exceed 80% even though account 6 could still serve.
+        self.accounts.clear()
+        for aid in range(1, 7):
+            self.client.groups[aid] = set() if aid <= 3 else {10}
+            self.accounts[str(aid)] = {"id": aid, "platform": "openai", "group_ids": sorted(self.client.groups[aid])}
+            if aid <= 3:
+                self.rotation.entries[f"{aid}:10"] = {"account_id": aid, "group_id": 10,
+                    "status": "quarantined", "stock_removed": True, "restore_at": 999, "errors": []}
         with patch.object(app, "STOCK_ROTATION", True):
-            self.client.unreadable_account_ids.add(2)
-            self.remove(successes={("10","2"): {model: 99}, ("10","3"): {alternative: 99}})
-            self.assertFalse(self.client.writes)
-            self.assertIn("模型 gpt-6-sol 可确认的备用账号 0 个", self.rotation.events[-1]["reason"])
-            self.assertIn("1 个账号详情读取失败", self.rotation.events[-1]["reason"])
-            self.client.unreadable_account_ids.clear()
-            self.rotation.handle_error(self.client, dict(self.error, id=2), self.accounts, 101,
-                                       successes={("10","2"): {model: 99}, ("10","3"): {alternative: 99}})
-        self.assertEqual(self.client.writes, [(1, {20, 30})])
+            self.rotation.handle_error(self.client, dict(self.error, id=4, account_id=4), self.accounts, 100)
+            self.assertEqual(self.client.writes, [(4, set())])
+            self.rotation.handle_error(self.client, dict(self.error, id=5, account_id=5), self.accounts, 100)
+            self.assertEqual(self.client.writes, [(4, set())])
+            self.assertEqual(self.rotation.events[-1]["guard"], "80% 静置上限")
+            # With five original members, three rests may become exactly four.
+            self.accounts.pop("3")
+            self.rotation.entries.pop("3:10")
+            self.rotation.handle_error(self.client, dict(self.error, id=6, account_id=5), self.accounts, 100)
+            self.assertEqual(self.client.writes, [(4, set()), (5, set())])
 
-    def test_stock_recent_failures_exclude_only_the_affected_models(self):
-        model = self.error["model"]
-        mappings = {1: {model: model, "other": "other"}, 2: {model: model}, 3: {"other": "other", model: model}}
-        self.accounts["3"] = dict(self.accounts["2"], id=3)
-        self.client.groups[3] = {10}
-        for account_id, mapping in mappings.items():
-            self.client.detail_overrides[account_id] = {"credentials": {"model_mapping": mapping}}
-        self.rotation.enabled = True
-        self.rotation.started_at = 0
+    def test_stock_template_requires_503_keyword_and_keeps_last_schedulable_account(self):
+        with patch.object(app, "STOCK_ROTATION", True):
+            rule = app.default_strategies()[0]
+            rule["group_ids"] = [10]
+            self.rotation.strategies = [rule]
+            for event in (dict(self.error, id=1, message=""), dict(self.error, id=2, message="unrelated"),
+                          dict(self.error, id=3, status_code=502)):
+                self.rotation.handle_error(self.client, event, self.accounts, 100)
+            self.assertFalse(self.client.writes)
+            self.assertFalse(self.rotation.entries)
+            self.client.detail_overrides[2] = {"schedulable": False}
+            self.rotation.handle_error(self.client, dict(self.error, id=4), self.accounts, 101)
+            self.assertFalse(self.client.writes)
+            self.assertIn("健康备用账号 0 个，至少需要 1 个", self.rotation.events[-1]["reason"])
+            self.accounts.pop("2")
+            self.rotation.handle_error(self.client, dict(self.error, id=5), self.accounts, 102)
+            self.assertEqual(self.rotation.events[-1]["guard"], "保留分组最后一个账号")
+            self.assertFalse(self.client.writes)
+
+    def test_stock_reports_an_impossible_read_budget(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        with (patch.object(app, "STOCK_ROTATION", True), patch.object(app, "MIN_GROUP_CAPACITY", 2),
+              patch.object(app, "STOCK_SCAN_MAX_READS", 2)):
+            self.rotation.run(self.client, [dict(self.error, created_at="1970-01-01T00:01:39Z")], self.accounts, 100)
+            self.assertFalse(self.client.writes)
+            self.assertFalse(self.rotation.stock_retry_errors)
+            self.assertIn("至少需读取 3 次", self.rotation.events[-1]["reason"])
+
+    def test_stock_group_capacity_uses_live_account_wide_health(self):
+        event = dict(self.error, model="")
+        self.client.detail_overrides[2] = {"credentials": {"model_mapping": {"only-other": "other"}},
+            "extra": {"model_rate_limits": {"only-other": {"rate_limit_reset_at": "2099-01-01T00:00:00Z"}}}}
+        with patch.object(app, "STOCK_ROTATION", True), patch.object(app, "MIN_GROUP_CAPACITY", 2):
+            for i, override in enumerate(({"schedulable": False}, {"status": "error"},
+                        {"rate_limit_reset_at": "2099-01-01T00:00:00Z"}, {"overload_until": "2099-01-01T00:00:00Z"},
+                        {"temp_unschedulable_until": "2099-01-01T00:00:00Z"}, {"expires_at": 50},
+                        {"platform": "other"}, {"group_ids": [20]})):
+                self.accounts["3"] = dict(self.accounts["2"], id=3)
+                self.client.groups[3] = {10}
+                self.client.detail_overrides[3] = override
+                self.rotation.handle_error(self.client, dict(event, id=i+1), self.accounts, 100)
+                self.assertFalse(self.client.writes, override)
+                self.assertIn("健康备用账号 1 个，至少需要 2 个", self.rotation.events[-1]["reason"])
+            self.accounts["3"] = dict(self.accounts["2"], id=3)
+            self.client.detail_overrides[3] = {}
+            self.rotation.handle_error(self.client, dict(event, id=20), self.accounts, 100)
+            self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_stock_failures_are_scoped_to_group_and_triggering_conditions(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        self.rotation.strategies[0]["group_ids"] = [10, 20]
+        target = dict(self.error, id=5, created_at="1970-01-01T00:01:39Z")
+        standby = dict(target, id=1, account_id=2, model="other", created_at="1970-01-01T00:01:37Z")
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.rotation.run(self.client, [dict(standby, group_id=20), dict(standby, id=2, message="unrelated"),
+                              dict(standby, id=3, status_code=429), target], self.accounts, 100)
+            self.assertEqual(self.client.writes, [(1, {20, 30})])
+            self.assertEqual([e["account_id"] for e in self.rotation.events if e["action"] == "removed"], ["1"])
+            # Restoration clears the earlier group failure even during feed overlap.
+            self.rotation.restore_due(self.client, self.accounts, 162)
+            self.rotation.run(self.client, [target, dict(standby, id=6, created_at="1970-01-01T00:02:43Z")],
+                              self.accounts, 164)
+            self.assertEqual(self.client.writes[-1], (2, set()))
+
+    def test_stock_overloaded_accounts_cannot_be_one_anothers_backups(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
         target = dict(self.error, created_at="1970-01-01T00:01:39Z")
-        backup = dict(target, id=3, account_id=3, model="")
-        self.rotation.seen_error_ids[app.error_dedup_id(backup)] = 99
+        other = dict(target, id=2, account_id=2, model="different")
         with patch.object(app, "STOCK_ROTATION", True):
-            self.rotation.run(self.client, [backup, target], self.accounts, 100,
-                              successes={("10","2"): {model: 99}, ("10","3"): {"other": 99}})
+            self.rotation.run(self.client, [target, other], self.accounts, 100)
             self.assertFalse(self.client.writes)
-            self.assertIn("模型 other", self.rotation.events[-1]["reason"])
-            # After the unknown-model failure expires, a failure confined to the
-            # triggering model still leaves this backup eligible for "other".
-            later = 100 + app.ERROR_LOOKBACK_SECONDS + 1
-            created = app.datetime.fromtimestamp(later, app.timezone.utc).isoformat()
-            backup = dict(backup, model=model, created_at=created, id=4)
-            self.rotation.seen_error_ids[app.error_dedup_id(backup)] = later
-            self.rotation.run(self.client, [backup, dict(target, id=5, created_at=created)], self.accounts, later,
-                              successes={("10","2"): {model: later}, ("10","3"): {"other": later}})
-        self.assertEqual(self.client.writes, [(1, {20, 30})])
+            self.assertEqual(self.rotation.events[-1]["guard"], "全账号异常")
+            self.accounts.pop("2")
+            self.rotation.run(self.client, [dict(target, id=3)], self.accounts, 101)
+            self.assertFalse(self.client.writes)
 
-    def test_stock_recent_failure_excludes_aliases_with_same_upstream(self):
-        model = self.error["model"]
-        for account_id, mapping in {1: {model: "x", "alias": "x"}, 2: {model: "x"},
-                                    3: {model: "x", "alias": "x"}}.items():
-            self.client.detail_overrides[account_id] = {"credentials": {"model_mapping": mapping}}
-        self.client.groups[3] = {10}
-        self.accounts["3"] = dict(self.accounts["2"], id=3)
-        self.rotation.recent_failures[json.dumps(["openai", "10", model])] = {"3": 98}
+    def test_stock_legacy_model_scoped_failures_protect_the_group(self):
+        self.rotation.recent_failures = {json.dumps(["openai", "10", "unrelated"]): {"2": 99}}
+        self.rotation.save()
         with patch.object(app, "STOCK_ROTATION", True):
-            self.remove(successes={("10", "2"): {model: 99}, ("10", "3"): {"alias": 99}})
-        self.assertFalse(self.client.writes)
-        self.assertIn("模型 alias", self.rotation.events[-1]["reason"])
+            reloaded = app.RotationStore()
+            reloaded.enabled, reloaded.started_at = True, 0
+            reloaded.run(self.client, [dict(self.error, created_at="1970-01-01T00:01:39Z")], self.accounts, 100)
+            self.assertFalse(self.client.writes)
+
+    def test_stock_two_rests_for_same_account_restore_independently_after_restart(self):
+        self.rotation.enabled, self.rotation.started_at = True, 0
+        self.rotation.strategies[0]["group_ids"] = [10, 20]
+        self.client.groups[2].add(20)
+        self.accounts["2"]["group_ids"] = [10, 20]
+        event = dict(self.error, created_at="1970-01-01T00:01:39Z")
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.rotation.run(self.client, [event], self.accounts, 100)
+            self.rotation.run(self.client, [dict(event, group_id=20, id=2, created_at="1970-01-01T00:01:49Z")],
+                              self.accounts, 110)
+            reloaded = app.RotationStore()
+            reloaded.restore_due(self.client, {}, 161)
+            self.assertEqual(self.client.groups[1], {10, 30})
+            reloaded.restore_due(self.client, {}, 171)
+            self.assertEqual(self.client.writes, [(1, {20, 30}), (1, {30}), (1, {10, 30}), (1, {10, 20, 30})])
+
+    def test_stock_other_owned_rest_does_not_adopt_external_group_changes(self):
+        self.rotation.strategies[0]["group_ids"] = [10, 20]
+        self.client.groups[2].add(20)
+        self.accounts["2"]["group_ids"] = [10, 20]
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.remove()
+            self.client.groups[1].add(40)
+            self.rotation.handle_error(self.client, dict(self.error, id=2, group_id=20), self.accounts, 110)
+            self.rotation.restore_due(self.client, self.accounts, 161)
+            self.assertIn("其他分组发生变化", self.rotation.entries["1:10"]["review_reason"])
+            self.assertEqual(self.client.groups[1], {30, 40})
 
     def test_capacity_budget_retries_next_poll_and_skips_already_read_bad_backups(self):
-        model = self.error["model"]
         self.rotation.enabled, self.rotation.started_at = True, 0
         self.client.detail_overrides[2] = {"schedulable": False}
         self.client.groups[3] = {10}
         self.accounts["3"] = dict(self.accounts["2"], id=3)
-        options = {"group_models": {"10": {model}}, "successes": {("10", "2"): {model: 99}, ("10", "3"): {model: 99}}}
         event = dict(self.error, created_at="1970-01-01T00:01:39Z")
         with patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_MAX_READS", 2):
-            self.rotation.run(self.client, [event], self.accounts, 100, **options)
+            self.rotation.run(self.client, [event], self.accounts, 100)
             self.assertFalse(self.client.writes)
             self.assertIn("下轮重新核对", self.rotation.events[-1]["reason"])
             self.assertNotIn(app.error_dedup_id(event), self.rotation.seen_error_ids)
-            self.rotation.run(self.client, [], self.accounts, 101, **options)
+            self.rotation.run(self.client, [], self.accounts, 101)
         self.assertEqual(self.client.writes, [(1, {20, 30})])
 
-    def test_pending_capacity_survives_unavailable_sources_and_requires_new_proof_after_resume(self):
-        model = self.error["model"]
+    def test_pending_capacity_survives_unavailable_sources_and_rechecks_account_health_after_resume(self):
         self.rotation.enabled, self.rotation.started_at = True, 0
         event = dict(self.error, created_at="1970-01-01T00:01:39Z")
-        bounds = {"10": {model}}
+        self.client.detail_overrides[2] = {"schedulable": False}
         pending = app.error_dedup_id(event)
         with patch.object(app, "STOCK_ROTATION", True):
-            self.rotation.run(self.client, [event], self.accounts, 100, group_models=bounds)
+            self.rotation.run(self.client, [event], self.accounts, 100)
             self.assertIn(pending, self.rotation.stock_retry_errors)
             self.rotation.pause_for_network("未同步")
             self.rotation.run(self.client, [], self.accounts, 101, allow_new_rotations=False)
@@ -924,30 +966,30 @@ class OpsRegressionTests(unittest.TestCase):
             with patch.object(self.rotation, "check_support", side_effect=app.APIError("上游不可用")):
                 self.rotation.run(self.client, [], self.accounts, 103)
             self.assertIn(pending, self.rotation.stock_retry_errors)
-            self.rotation.run(self.client, [], self.accounts, 104, group_models=bounds,
-                              successes={("10", "2"): {model: 99}})
+            self.rotation.run(self.client, [], self.accounts, 104)
             self.assertFalse(self.client.writes)
             self.assertIn(pending, self.rotation.stock_retry_errors)
-            self.rotation.run(self.client, [], self.accounts, 105, group_models=bounds,
-                              successes={("10", "2"): {model: 104}})
+            self.client.detail_overrides[2] = {}
+            self.rotation.run(self.client, [], self.accounts, 105)
         self.assertEqual(self.client.writes, [(1, {20, 30})])
 
     def test_old_accounts_cannot_starve_a_new_group_of_capacity_reads(self):
-        model = self.error["model"]
         self.rotation.enabled, self.rotation.started_at = True, 0
         self.rotation.strategies[0]["group_ids"] = [10, 20]
         errors = []
+        self.client.detail_overrides[5] = {"schedulable": False}
         for i in range(1, 8):
             group = 10 if i <= 5 else 20
             self.client.groups[i] = {group}
             self.accounts[str(i)] = dict(self.accounts["2"], id=i, group_ids=[group])
             if i <= 4 or i == 6:
                 errors.append(dict(self.error, id=i, account_id=i, group_id=group, created_at=f"1970-01-01T00:01:{30+i}Z"))
-        options = {"group_models": {"10": {model}, "20": {model}}, "successes": {("20", "7"): {model: 98}}}
         with patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_MAX_READS", 2):
-            self.rotation.run(self.client, errors[:-1], self.accounts, 100, **options)
-            self.rotation.run(self.client, [errors[-1]], self.accounts, 101, **options)
-            self.rotation.run(self.client, [], self.accounts, 102, **options)
+            self.rotation.run(self.client, errors[:-1], self.accounts, 100)
+            self.rotation.run(self.client, [errors[-1]], self.accounts, 101)
+            # A 2-read budget verifies one target and its spare per poll.
+            for current in range(102, 105):
+                self.rotation.run(self.client, [], self.accounts, current)
         self.assertEqual(self.client.writes, [(6, set())])
 
     def test_capacity_round_robin_preserves_order_within_each_account_group(self):
@@ -957,7 +999,6 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertEqual([e["id"] for e in result], [2, 3, 0, 4, 1])
 
     def test_state_changes_while_waiting_for_capacity_cancel_the_decision(self):
-        model = self.error["model"]
         self.rotation.enabled, self.rotation.started_at = True, 0
         waiting, resumed = threading.Event(), threading.Event()
         get = self.client.get
@@ -970,8 +1011,7 @@ class OpsRegressionTests(unittest.TestCase):
 
         event = dict(self.error, created_at="1970-01-01T00:01:39Z")
         with patch.object(app, "STOCK_ROTATION", True), patch.object(self.client, "get", side_effect=delayed):
-            worker = threading.Thread(target=self.rotation.run, args=(self.client, [event], self.accounts, 100),
-                                      kwargs={"group_models": {"10": {model}}, "successes": {("10", "2"): {model: 99}}})
+            worker = threading.Thread(target=self.rotation.run, args=(self.client, [event], self.accounts, 100))
             worker.start()
             try:
                 self.assertTrue(waiting.wait(1))
@@ -990,7 +1030,6 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertIn("轮换状态有变", self.rotation.events[-1]["reason"])
 
     def test_capacity_wait_expires_while_upstream_request_is_still_running(self):
-        model = self.error["model"]
         self.rotation.enabled, self.rotation.started_at = True, 0
         release, finished = threading.Event(), threading.Event()
         get = self.client.get
@@ -999,15 +1038,14 @@ class OpsRegressionTests(unittest.TestCase):
             finished.set()
             return get(path, *args, **kwargs)
 
-        options = {"group_models": {"10": {model}}, "successes": {("10", "2"): {model: 98}}}
         event = dict(self.error, created_at="1970-01-01T00:01:39Z")
         with (patch.object(app, "STOCK_ROTATION", True), patch.object(app, "STOCK_SCAN_SECONDS", 0.1),
               patch.object(self.client, "get", side_effect=slow_read) as read):
             try:
                 start = time.monotonic()
-                self.rotation.run(self.client, [event], self.accounts, 100, **options)
+                self.rotation.run(self.client, [event], self.accounts, 100)
                 self.assertLess(time.monotonic() - start, 1.0)
-                self.rotation.run(self.client, [], self.accounts, 101, **options)
+                self.rotation.run(self.client, [], self.accounts, 101)
                 self.assertFalse(finished.is_set())
                 self.assertEqual(read.call_count, 1)
                 self.assertFalse(self.client.writes)
@@ -1016,7 +1054,6 @@ class OpsRegressionTests(unittest.TestCase):
                 self.assertTrue(finished.wait(1))
 
     def test_due_account_restores_during_another_capacity_read(self):
-        model = self.error["model"]
         self.rotation.enabled, self.rotation.started_at = True, 0
         self.client.groups[3] = set()
         self.rotation.entries["3:20"] = {"account_id": 3, "group_id": 20, "errors": [],
@@ -1032,8 +1069,7 @@ class OpsRegressionTests(unittest.TestCase):
         event = dict(self.error, created_at="1970-01-01T00:01:39Z")
         with (patch.object(app, "STOCK_ROTATION", True), patch.object(self.client, "get", side_effect=slow_candidate)):
             worker = threading.Thread(target=self.rotation.run, args=(self.client, [event], self.accounts, 100),
-                                      kwargs={"recover": False, "group_models": {"10": {model}},
-                                              "successes": {("10", "2"): {model: 98}}})
+                                      kwargs={"recover": False})
             worker.start()
             try:
                 self.assertTrue(waiting.wait(1))
