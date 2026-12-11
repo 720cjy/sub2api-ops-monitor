@@ -270,6 +270,10 @@ class APIError(RuntimeError):
     pass
 
 
+class HistoryPageLimit(APIError):
+    """A populated time window exceeded the configured background sampling budget."""
+
+
 class CapacityDeferred(RuntimeError):
     """No writes were made; retry this decision with a fresh view next poll."""
 
@@ -657,6 +661,8 @@ class Client:
                 return
             if not batch:
                 break
+            if number == MAX_API_PAGES:
+                raise HistoryPageLimit(f"{path} 达到后台历史采样页数上限")
         raise APIError(f"{path} 历史分页未读取完整")
 
     def usage_window(self, start: datetime, end: datetime, on_page: Any) -> None:
@@ -1883,6 +1889,7 @@ class Store:
             midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
             logs_unavailable = False
+            limited_sources = set()
             for offset in range(HISTORY_DAYS + 1):
                 day = midnight - timedelta(days=offset)
                 end = datetime.now().astimezone() if offset == 0 else day + timedelta(days=1)
@@ -1901,6 +1908,8 @@ class Store:
                             pages[name] += 1
                             self._set_history(f"{label} · 共 {sum(pages.values())} 页")
                         client.window(ENDPOINTS[name], start, end, on_page)
+                    except HistoryPageLimit:
+                        limited_sources.add(name)
                     except APIError as exc:
                         failures[name] = str(exc)
 
@@ -1918,8 +1927,12 @@ class Store:
                 if failures:
                     raise APIError("；".join(failures.values()))
             self.history_done = True
-            self._set_history("请求日志接口不可用，已回填错误日志" if logs_unavailable else "",
-                              "partial" if logs_unavailable else "ok")
+            notes = []
+            if logs_unavailable:
+                notes.append("请求日志接口不可用，已回填错误日志")
+            if limited_sources:
+                notes.append("部分历史数据达到后台采样上限")
+            self._set_history(" · ".join(notes), "partial" if notes else "ok")
         except Exception as exc:  # noqa: BLE001 - keep the service alive; retried on a later poll
             self._set_history(f"历史数据加载失败，稍后自动重试：{friendly_error(exc)}", "error")
 
