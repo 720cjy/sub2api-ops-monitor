@@ -273,3 +273,11 @@ test('an authorized operator can close a removed account trial without a visible
   assert.equal(ui.element('tuning-review').hidden, true);
   assert.equal(ui.requests.filter(r => r.method === 'POST').length, 1);
 });
+
+test('an unhealthy account with scheduling off counts as stopped and has an icon-only switch', async () => {
+  const ui = await page(() => Response.json({updated_at:new Date().toISOString(), scheduling_enabled:true,
+    accounts:[{...status(false), name:'fixture', status_category:'error', status:'异常'}]}));
+  assert.equal(ui.element('stopped').textContent, 1);
+  assert.match(ui.html(), /role="switch"[^>]*aria-checked="false"[^>]*><\/button>/);
+  assert.doesNotMatch(ui.html(), /调度已关/);
+});

@@ -3093,6 +3093,11 @@ class Handler(BaseHTTPRequestHandler):
         can_schedule = can_schedule_accounts(actor)
         schedule_error = ""
         schedule_changes = {}
+        readonly_reason = ""
+        if not ACCOUNT_SCHEDULING_ENABLED:
+            readonly_reason = "服务端未开启账号调度写入"
+        elif not can_schedule:
+            readonly_reason = "当前登录身份未获调度授权"
         if can_schedule:
             try:
                 schedule_changes = schedule_journal.changes(snapshot)
@@ -3149,7 +3154,8 @@ class Handler(BaseHTTPRequestHandler):
             except (*account_monitor.CARD_STORE_ERRORS, ValueError):
                 notes.append("自动调参状态暂不可读取")
         self.send_json(200, {**snapshot, "tuning_review": review, "tuning_health": tuning_status if TUNING_ENABLED else None, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
-                             "schedule_store_error": schedule_error, "reset_cards_enabled": can_use,
+                             "schedule_store_error": schedule_error, "scheduling_readonly_reason": readonly_reason or schedule_error,
+                             "reset_cards_enabled": can_use,
                              "reset_card_operations": {k: v for k, v in card_operations.items() if int(k) in verified},
                              "private_access_partial": bool(statuses & {"deferred", "unavailable"}),
                              "verified_private_accounts": sorted(verified) if notes else [], "private_access_note": " · ".join(notes),

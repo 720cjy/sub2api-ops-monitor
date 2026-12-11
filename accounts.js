@@ -1,6 +1,7 @@
 'use strict';
 
 let accounts=[], updated="", warning="", cacheSampled="";
+let scheduleReadonlyReason = "";
 let schedulingEnabled = false, resetCardsEnabled = false, tuningReview = null;
 const schedulePending = new Set();
 const scheduleUncertain = new Map();
@@ -23,6 +24,7 @@ function saveScheduleRequests() {
 }
 const cardLookups = new Map();
 const visibleCards = new Set();
+const queuedCardReads = new Set();
 const cardCountTtl = 5 * 60 * 1000;
 let runningCardReads = 0, cardCountTimer;
 const cardObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
@@ -137,7 +139,7 @@ function spendableCount(state) {
 function cardCountLabel(state) {
   const count = currentCardCount(state);
   if (count !== null) return '重置卡：'+count+' 张'+(state.countSource === 'cached' ? '（缓存，仅供查看）' : '');
-  return '重置卡：'+(state?.countLoading ? '查询中…' : state?.countError ? '暂不可查' : '待查询');
+  return '重置卡：'+(state?.countLoading ? '查询中…' : state?.countError ? (state.countHint || '暂不可查') : '待查询');
 }
 
 function setCardCount(state, result) {
@@ -145,23 +147,25 @@ function setCardCount(state, result) {
   state.countAt = Date.now();
   state.countSource = result.source;
   state.countError = state.count === null;
+  state.countHint = '';
 }
 
 function updateVisibleCardCounts() {
   clearTimeout(cardCountTimer);
-  if (!cardObserver || document.hidden) return;
+  if (document.hidden) return;
   const at = Date.now();
-  for (const id of visibleCards) {
+  for (const id of new Set([...visibleCards, ...queuedCardReads])) {
     if (runningCardReads >= 2) break;
     const state = cardLookups.get(id) || {};
-    if (state.pending || state.countLoading || state.countAt >= at - cardCountTtl) continue;
+    if (state.pending || state.countLoading) continue;
+    if (!queuedCardReads.delete(id) && state.countAt >= at - cardCountTtl) continue;
     cardLookups.set(id, state);
     state.countLoading = true;
     runningCardReads++;
     showCardState(id, state);
     readVisibleCardCount(id, state);
   }
-  if (visibleCards.size) cardCountTimer = setTimeout(updateVisibleCardCounts, 60000);
+  if (visibleCards.size || queuedCardReads.size) cardCountTimer = setTimeout(updateVisibleCardCounts, 60000);
 }
 
 async function readVisibleCardCount(id, state) {
@@ -169,14 +173,16 @@ async function readVisibleCardCount(id, state) {
   try {
     const {response, result} = await cardRequest(id, '', {}, true);
     if (cardLookups.get(id) !== state || state.countRevision !== revision) return;
-    if (!response.ok) throw Error('卡数查询失败');
+    if (!response.ok) throw Error(response.status === 403 ? '卡数查询未获授权' :
+      response.status === 429 ? '查询限流，稍后重试' : '暂不可查');
     setCardCount(state, result);
     await refreshUsedQuota(id, state);
-  } catch {
+  } catch (error) {
     if (cardLookups.get(id) === state && state.countRevision === revision) {
       state.count = null;
       state.countAt = Date.now();
       state.countError = true;
+      state.countHint = ['卡数查询未获授权', '查询限流，稍后重试'].includes(error.message) ? error.message : '';
     }
   } finally {
     state.countLoading = false;
@@ -299,12 +305,14 @@ async function queryCard(id, state) {
       setCardCount(state, result);
       notes.push(cardSummary(result));
     } else {
+      state.countHint = '';
       state.count = null;
       state.countAt = Date.now();
       state.countError = true;
       notes.push('卡数查询失败（'+(result.error || '上游暂不可用')+'）');
     }
   } catch {
+    state.countHint = '';
     state.count = null;
     state.countAt = Date.now();
     state.countError = true;
@@ -435,6 +443,7 @@ function byPriority(a, b) {
 function matchesStatus(account, status) {
   if (!status) return true;
   if (status === 'problem') return priority(account) < 4;
+  if (status === 'stopped') return account.schedulable === false;
   if (status === 'expiring') return expiring(account);
   if (status === 'quota-high') return quotaAlmostUsed(account);
   if (status === 'proxy-expiring') return proxyExpiring(account);
@@ -513,12 +522,11 @@ function scheduleControl(account) {
       '" data-check="'+action+'"'+disabled+'>'+label+'</button>';
     return button('read', '核对调度') + (uncertain?.canAcknowledge ? button('ack', '确认核对并解锁') : '');
   }
-  const label = account.schedulable ? '调度已开' : '调度已关';
   const pending = schedulePending.has(account.id);
   return '<button type="button" role="switch" class="schedule-control" data-schedule="'+account.id+
     '" aria-checked="'+account.schedulable+'" aria-label="'+esc(account.name)+' 的账号调度"'+
-    (pending ? ' disabled aria-busy="true"' : !schedulingEnabled ? ' disabled title="当前操作员的调度权限为只读"' : '')+
-    '>'+(pending ? '更新中…' : label)+'</button>';
+    (pending ? ' disabled aria-busy="true"' : !schedulingEnabled ? ' disabled title="'+esc(scheduleReadonlyReason || '当前操作员的调度权限为只读')+'"' : '')+
+    '>'+(pending ? '更新中…' : '')+'</button>';
 }
 
 function scheduleNotice(id, text, error = false) {
@@ -597,6 +605,10 @@ el('rows').addEventListener('click', async event => {
       for (const key of ['schedulable', 'status', 'status_category', 'healthy']) row[key] = result[key];
       verifiedScheduleAccounts.add(id);
       scheduleUncertain.delete(id);
+      if (row.reset_cards_supported) {
+        queuedCardReads.add(id);
+        updateVisibleCardCounts();
+      }
       scheduleNotice(id, (result.error || ('已确认账号「'+row.name+'」的调度'+(row.schedulable?'开启':'暂停')+'。'))+holdNote, !response.ok);
     } else if (!check && result.outcome === 'not_sent') {
       scheduleUncertain.delete(id);
@@ -748,7 +760,7 @@ function render() {
   }
   el('meta').dataset.warning = String(Boolean(warning));
   el('meta').textContent = '显示 '+shown.length+' / '+accounts.length+' · 更新于 '+
-    sampleFormatter.format(Date.parse(updated))+' · 每小时自动刷新'+(schedulingEnabled?'':' · 调度只读')+(warning?' · '+warning:'');
+    sampleFormatter.format(Date.parse(updated))+' · 每小时自动刷新'+(schedulingEnabled?'':' · 调度只读'+(scheduleReadonlyReason?'（'+scheduleReadonlyReason+'）':''))+(warning?' · '+warning:'');
 }
 
 function syncStatus() {
@@ -817,7 +829,7 @@ function refreshAccounts(force = false, polling = false) {
   return inFlightRead;
 }
 
-function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision) {
+function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, forceCardRead = false) {
   const sampled = Date.parse(snapshot.updated_at);
   if (!Array.isArray(snapshot.accounts) || !Number.isFinite(sampled)) throw Error('账号快照格式异常');
   const now = Date.now();
@@ -831,6 +843,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision) {
   clearTimeout(expiryTimer);
   expiryTimer = setTimeout(expireSnapshot, expiresAt - now);
   schedulingEnabled = snapshot.scheduling_enabled === true;
+  scheduleReadonlyReason = snapshot.scheduling_readonly_reason || snapshot.schedule_store_error || '';
   showTuningControls(snapshot.tuning_health, snapshot.tuning_review);
   const previouslyAuthorized = resetCardsEnabled;
   resetCardsEnabled = snapshot.reset_cards_enabled === true;
@@ -906,9 +919,15 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision) {
       else cardLookups.delete(id);
     }
   }
+  for (const id of queuedCardReads) {
+    if (!cardAccounts.has(id)) queuedCardReads.delete(id);
+  }
+  if (forceCardRead || updated !== snapshot.updated_at) {
+    for (const id of cardAccounts) queuedCardReads.add(id);
+  }
   updated = snapshot.updated_at;
   warning = [snapshot.warning || (snapshot.stale ? '采集失败，正在显示上次快照' : ''),
-    snapshot.reset_card_store_error, snapshot.schedule_store_error, snapshot.private_access_note].filter(Boolean).join(' · ');
+    snapshot.reset_card_store_error, snapshot.private_access_note].filter(Boolean).join(' · ');
   cacheSampled = snapshot.cache_sampled_at || '';
   overloadPending = snapshot.overload_503_pending === true;
   overloadEnabled = snapshot.overload_503_enabled === true;
@@ -916,6 +935,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision) {
   nextRefresh = now + (snapshot.stale || age >= monitorRefreshInterval ? retryInterval : monitorRefreshInterval - age);
   pollDelay = pollInterval;
   render();
+  updateVisibleCardCounts();
 }
 
 function discardSnapshot(message, forgetAccess = false) {
@@ -939,6 +959,7 @@ function discardSnapshot(message, forgetAccess = false) {
   schedulingEnabled = false;
   resetCardsEnabled = false;
   cardLookups.clear();
+  queuedCardReads.clear();
   visibleCards.clear();
   cardObserver?.disconnect();
   clearTimeout(cardCountTimer);
@@ -992,7 +1013,7 @@ async function readAccounts(force, polling) {
     const snapshot = await response.json();
     if (loginRequired) return;
     if (!response.ok) throw Error(snapshot.error || '账号同步失败');
-    applySnapshot(snapshot, response.headers.get('Date'), readRevision);
+    applySnapshot(snapshot, response.headers.get('Date'), readRevision, force);
   } catch (error) {
     if (loginRequired) return;
     const message = error.name === 'TimeoutError' ? '同步超时' : error.message || '同步失败';
