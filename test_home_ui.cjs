@@ -43,19 +43,19 @@ test('the home page opens today’s request logs and still switches tabs and dat
   const urls = [];
   let finishToday;
   const todayResponse = new Promise(resolve => { finishToday = resolve; });
-  const logs = model => ({request_logs:[{status:'success', model, created_at:new Date(now-1000).toISOString()}]});
+  const logs = model => ({total:5000000,source:'logs',rows:[{status:'success', model, created_at:new Date(now-1000).toISOString()}]});
   const context = vm.createContext({Date:Clock, setTimeout() {},
     document:{getElementById:get, querySelector:() => null,
       querySelectorAll:selector => selector === '.tab' ? tabs : selector === '.panel' ? [...panels.values()] : []},
     fetch:async url => {
       urls.push(url);
-      const snapshot = urls.length === 1 ? todayResponse : logs('six-hour-result');
+      const snapshot = !url.startsWith('/api/request-logs') ? {} : urls.length === 1 ? todayResponse : logs('six-hour-result');
       return {ok:true, json:async () => snapshot};
     }
   });
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
   await new Promise(setImmediate);
-  assert.deepEqual(urls, ['/api/status?start='+Date.parse('2026-12-09T00:00:00+08:00')+'&end='+now]);
+  assert.equal(urls[0], '/api/request-logs?start='+Date.parse('2026-12-09T00:00:00+08:00')+'&end='+now+'&page=1');
   assertTab('logs');
 
   tabs.find(b => b.dataset.tab === 'rotation-board').onclick();
@@ -68,7 +68,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   const onChange = select.match(/onchange="([^"]+)"/)[1];
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
   await new Promise(setImmediate);
-  assert.equal(urls[1], '/api/status?start='+(now-6*3600000)+'&end='+now);
+  assert.ok(urls.includes('/api/status?logs=paged&start='+(now-6*3600000)+'&end='+now));
   assert.match(get('logs-body').innerHTML, /six-hour-result/);
   finishToday(logs('late-today-result'));
   await new Promise(setImmediate);
@@ -76,4 +76,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assertTab('rotation-board');
   assert.match(get('logs-body').innerHTML, /six-hour-result/);
   assert.doesNotMatch(get('logs-body').innerHTML, /late-today-result/);
+  await vm.runInContext('readLogPage(250000)', context);
+  assert.match(urls.at(-1), /&page=250000$/);
+  assert.match(get('logs-page-info').textContent, /250000 \/ 250000/);
 });

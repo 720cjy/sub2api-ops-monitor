@@ -47,6 +47,7 @@ ACCOUNT_RESET_CARDS_ENABLED = os.getenv("OPS_ACCOUNT_RESET_CARDS_ENABLED", "fals
 reset_card_actions = account_monitor.ResetCardActions()
 ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "false").strip().lower() == "true"
 RESET_CARD_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_RESET_CARDS_OPERATORS", "").split(",") if name.strip()}
+SCHEDULING_API_KEY = os.getenv("OPS_ACCOUNT_SCHEDULING_API_KEY", "").strip()
 SCHEDULING_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_SCHEDULING_OPERATORS", "").split(",") if name.strip()}
 schedule_journal = account_monitor.ScheduleJournal(reset_card_actions)
 account_tuner = account_tuning.Tuning(reset_card_actions)
@@ -112,7 +113,8 @@ def can_reset_cards(actor: str) -> bool:
 
 
 def can_schedule_accounts(actor: str) -> bool:
-    return ACCOUNT_SCHEDULING_ENABLED and account_operator_allowed(actor, SCHEDULING_OPERATORS)
+    return (ACCOUNT_SCHEDULING_ENABLED and (not SCHEDULING_API_KEY or SCHEDULING_API_KEY.startswith("adm_sc_"))
+            and account_operator_allowed(actor, SCHEDULING_OPERATORS))
 
 
 def atomic_group_path_ready() -> bool:
@@ -1605,11 +1607,13 @@ class Store:
     def _tag(self, start: float | None, end: float | None) -> str:
         return f'W"{self.revision}|{start}|{end}"'
 
-    def snapshot(self, start: float | None, end: float | None) -> tuple[str, dict[str, Any]]:
+    def snapshot(self, start: float | None, end: float | None, *, include_logs: bool = True) -> tuple[str, dict[str, Any]]:
         """Rows of the requested time range only; the browser gets the newest MAX_WINDOW_ROWS per list."""
         with self.lock:
             out = {key: self.value[key] for key in META_FIELDS}
             for field in LIST_FIELDS.values():
+                if field == "request_logs" and not include_logs:
+                    continue
                 items = self.value[field]
                 selected = [item for item in items if in_window(item, start, end)]
                 out[field] = selected[:MAX_WINDOW_ROWS]
@@ -1808,7 +1812,9 @@ class Store:
             self.rotation.enrich(self.account_names, self.group_names)
             rotation = self.rotation.snapshot()
             quarantined = {str(item["account_id"]) for item in rotation["active"]} & account_map.keys()
-            account_stats = {"production": len(account_map) - len(quarantined), "total": len(account_map), "quarantined": len(quarantined)}
+            known = [row["schedulable"] for row in account_map.values() if type(row.get("schedulable")) is bool]
+            account_stats = {"scheduling_on": sum(known), "scheduling_unknown": len(account_map) - len(known),
+                             "production": len(account_map) - len(quarantined), "total": len(account_map), "quarantined": len(quarantined)}
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
             with self.lock:
                 for name, source in sources.items():
@@ -2445,7 +2451,10 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
             audit("requested")
             operation = {"id": operation_id, "desired": desired, "seq": intent_seq}
             try:
-                client.post(path + "/schedulable", {"schedulable": desired})
+                writer = Client(BASE_URL, SCHEDULING_API_KEY) if SCHEDULING_API_KEY else client
+                result = writer.post(path + "/schedulable", {"schedulable": desired})
+                if isinstance(result, dict) and result.get("code") not in (None, 0, 200):
+                    raise APIError("主站未确认调度写入")
             except RejectedWrite as exc:
                 state = account_monitor.update_account(row, publish=False)
                 schedule_journal.finish(account_id, operation_id, state)
@@ -2486,6 +2495,43 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
         return 503, {"outcome": "unavailable", "error": "调度记录暂不可用，请稍后核对"}
 
 
+
+
+LOG_PAGE_SIZE = 20
+LOG_BROWSE_LIMIT = 5_000_000
+log_page_slots = threading.BoundedSemaphore(3)
+
+
+def request_log_page(client, start, end, number):
+    query = {"start_time": utc_iso(datetime.fromtimestamp(start, timezone.utc)),
+             "end_time": utc_iso(datetime.fromtimestamp(end, timezone.utc)),
+             "page_size": str(LOG_PAGE_SIZE), "page": str(number)}
+    source = "logs"
+    try:
+        raw = client.get(ENDPOINTS[source], query)
+    except APIError as exc:
+        if not str(exc).startswith(f"HTTP 404 {ENDPOINTS[source]}:"):
+            raise
+        source = "request"
+        raw = client.get(ENDPOINTS[source], query)
+    meta = page_meta(raw)
+    total = meta.get("total")
+    batch = rows(raw)
+    if (total is None or total < 0 or meta.get("page", number) != number
+            or meta.get("page_size", LOG_PAGE_SIZE) != LOG_PAGE_SIZE or len(batch) > LOG_PAGE_SIZE):
+        raise APIError("主站返回了不完整的分页数据")
+    fields = ("created_at", "status", "status_code", "account_id", "account_name", "group_id",
+              "group_name", "platform", "model", "duration_ms", "first_token_ms", "completion_tokens", "stream")
+    result = []
+    for item in batch:
+        row = normalize_log(item)
+        for key, names in (("account", store.account_names), ("group", store.group_names)):
+            row[key + "_name"] = names.get(str(row[key + "_id"]), row[key + "_name"])
+        if source == "request":
+            row["status"] = "error"
+        result.append({k: v for k in fields if isinstance(v := row.get(k), (str, int, float, bool))})
+    return {"rows": sanitize(result), "total": min(total, LOG_BROWSE_LIMIT), "truncated": total > LOG_BROWSE_LIMIT,
+            "page": number, "source": source}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2537,7 +2583,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_status(self, query: dict[str, list[str]]) -> None:
         start, end = query_number(query, "start"), query_number(query, "end")
-        tag, payload = store.snapshot(start, end)
+        include_logs = query.get("logs") != ["paged"]
+        tag, payload = store.snapshot(start, end, include_logs=include_logs)
+        if not include_logs:
+            tag = tag[:-1] + '|paged"'
         if self.headers.get("If-None-Match") == tag:
             return self.send_bytes(304, b"", "application/json; charset=utf-8", {"ETag": tag})
         self.send_json(200, payload, {"ETag": tag})
@@ -2553,6 +2602,8 @@ class Handler(BaseHTTPRequestHandler):
         readonly_reason = ""
         if not ACCOUNT_SCHEDULING_ENABLED:
             readonly_reason = "服务端未开启账号调度写入"
+        elif SCHEDULING_API_KEY and not SCHEDULING_API_KEY.startswith("adm_sc_"):
+            readonly_reason = "调度写入密钥需要使用主站受限管理密钥"
         elif not can_schedule:
             readonly_reason = "当前登录身份未获调度授权"
         if can_schedule:
@@ -2696,6 +2747,22 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/health":
             health = store.health()
             return self.send_json(200 if health["ok"] else 503, health)
+        if parsed.path == "/api/request-logs":
+            start, end = query_number(query, "start"), query_number(query, "end")
+            page = query.get("page", ["1"])[0]
+            if (start is None or end is None or not 0 <= start < end <= time.time() + 120
+                    or end - start > (DATA_RETENTION_HOURS + 1) * 3600
+                    or not re.fullmatch(r"[1-9][0-9]{0,5}", page)
+                    or int(page) > LOG_BROWSE_LIMIT // LOG_PAGE_SIZE):
+                return self.send_json(400, {"error": "请选择有效的时间范围和页码"})
+            if not log_page_slots.acquire(blocking=False):
+                return self.send_json(429, {"error": "日志查询繁忙，请稍后刷新"})
+            try:
+                return self.send_json(200, request_log_page(Client(BASE_URL, API_KEY), start, end, int(page)))
+            except (APIError, OSError, HTTPException):
+                return self.send_json(502, {"error": "主站请求日志暂不可查，请稍后刷新"})
+            finally:
+                log_page_slots.release()
         if parsed.path == "/api/status":
             return self.send_status(query)
         if parsed.path == "/api/quality":
@@ -2824,6 +2891,7 @@ class Handler(BaseHTTPRequestHandler):
             store.poll()
             return self.send_status(query)
         if parsed.path in ("/api/rotation/toggle", "/api/rotation/settings"):
+            self.close_connection = True  # Retired endpoint ignores the request body.
             self.send_json(410, {"error": "静置调度已停用，请在运维监控查看并发与优先级策略"})
             return
         if parsed.path == "/api/rotation/review":

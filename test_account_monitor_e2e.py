@@ -157,6 +157,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
                          "account_id": 21, "upstream_status_code": 503,
                          "upstream_error_message": "server_is_overloaded",
                          "upstream_request_body": PRIVATE_FIELD}
+        if path == "ops/requests" and getattr(server, "large_logs", False) and q.get("page_size") == ["20"]:
+            number = int(q["page"][0])
+            return 200, {"page": number, "page_size": 20, "total": 5_000_005, "items": [
+                {"kind": "success", "model": str((number-1)*20+n+1), "request_id": PRIVATE_FIELD,
+                 "credentials": {"access_token": PRIVATE_FIELD}} for n in range(20)]}
         if path in {"ops/upstream-errors", "ops/request-errors", "ops/requests"}:
             return 200, page([])
         return 404, {}
@@ -164,7 +169,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.headers.get("x-api-key") != self.server.key:
+        expected_key = (getattr(self.server, "schedule_key", self.server.key)
+                        if path.endswith("/schedulable") else self.server.key)
+        if self.headers.get("x-api-key") != expected_key:
             return self.respond({}, 401)
         with self.server.lock:
             self.server.write_log.append((path, body))
@@ -199,7 +206,7 @@ def running_upstream(key=TEST_KEY):
 @contextmanager
 def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduling_operators=None,
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
-                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None):
+                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -215,6 +222,9 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
             "AUTO_ROTATION_STATE_FILE": str(Path(temp) / "rotation.json"), "AUTO_ROTATION_ENABLED": "false",
             "POLL_INTERVAL_SECONDS": "5",
         }
+        if schedule_key:
+            upstream.schedule_key = schedule_key
+            config["OPS_ACCOUNT_SCHEDULING_API_KEY"] = schedule_key
         if tuning_accounts is not None:
             config.update(OPS_ACCOUNT_TUNING_ENABLED="true", OPS_ACCOUNT_TUNING_ACCOUNT_IDS=tuning_accounts,
                           OPS_ACCOUNT_TUNING_GROUP_IDS="19", OPS_ACCOUNT_TUNING_API_KEY="adm_sc_fixture")
@@ -822,8 +832,23 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertEqual(fetch(url, headers=headers, data={**value, "operation_id": "d"*32})[0], 200)
             self.assertEqual(len(upstream.write_log), 2)
 
+    def test_log_browser_last_page_caps_at_five_million_and_redacts(self):
+        with running_monitor(overload=False) as (base, upstream):
+            upstream.large_logs = True
+            end = int(time.time() * 1000)
+            url = f"{base}/api/request-logs?start={end-60000}&end={end}&page="
+            status, _, raw = fetch(url+"250000", headers=IDENTITY)
+            self.assertEqual(status, 200, raw)
+            result = json.loads(raw)
+            self.assertEqual((result["total"], result["truncated"]), (5_000_000, True))
+            self.assertEqual(len(result["rows"]), 20)
+            self.assertEqual(result["rows"][-1]["model"], "5000000")
+            self.assertNotIn(PRIVATE_FIELD, raw)
+            self.assertEqual(fetch(url+"250001", headers=IDENTITY)[0], 400)
+            self.assertEqual(fetch(url+"1")[0], 403)
+
     def test_authorized_schedule_switch_round_trip_from_account_page(self):
-        with running_monitor(overload=False, scheduling=True,
+        with running_monitor(overload=False, scheduling=True, schedule_key="adm_sc_synthetic_writer",
                              scheduling_operators=IDENTITY["X-Ops-Operator"]) as (base, upstream):
             headers = account_write_headers(base)
             initial = json.loads(fetch(base + "/api/accounts", headers=IDENTITY)[2])
