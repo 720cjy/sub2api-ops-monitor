@@ -312,6 +312,8 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                     auth = {**headers, "X-Ops-Operator": name}
                     account_view = json.loads(fetch(base + "/api/accounts", headers=auth)[2])
                     self.assertEqual(account_view["scheduling_enabled"], name == "team-schedule")
+                    self.assertEqual(account_view["scheduling_readonly_reason"], "" if name == "team-schedule"
+                                     else "当前登录身份未获调度授权")
                     self.assertEqual(account_view["reset_cards_enabled"], name == "team-card")
                     self.assertEqual(fetch(cards, headers=auth)[0], 200)
                     if name != "team-card":
