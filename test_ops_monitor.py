@@ -1047,6 +1047,19 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertEqual(len(degraded["request_logs"]), 1)
         self.assertTrue(self.client.since_calls)
 
+    def test_full_history_budget_preserves_partial_sample_without_restarting_backfill(self):
+        store = app.Store()
+        def capped(path, start, end, on_page):
+            if path == app.ENDPOINTS["logs"]:
+                on_page([{"id": 1, "created_at": app.now(), "kind": "success"}])
+                raise app.HistoryPageLimit("sampling budget")
+        with patch.object(app, "Client", return_value=self.client), patch.object(self.client, "window", capped):
+            store._load_history()
+        self.assertTrue(store.history_done)
+        self.assertEqual(store.value["history"]["state"], "partial")
+        self.assertTrue(store.value["request_logs"])
+        self.assertFalse(store.quality_snapshot()["stability_complete"])
+
     def test_missing_log_endpoint_reports_partial_history(self):
         store = app.Store()
         self.client.failed_source = "logs_missing"

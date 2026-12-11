@@ -525,6 +525,7 @@ function scheduleControl(account) {
   const pending = schedulePending.has(account.id);
   return '<button type="button" role="switch" class="schedule-control" data-schedule="'+account.id+
     '" aria-checked="'+account.schedulable+'" aria-label="'+esc(account.name)+' 的账号调度"'+
+    (schedulingEnabled && !pending ? ' title="'+(account.schedulable?'暂停':'开启')+'主站账号调度"' : '')+
     (pending ? ' disabled aria-busy="true"' : !schedulingEnabled ? ' disabled title="'+esc(scheduleReadonlyReason || '当前操作员的调度权限为只读')+'"' : '')+
     '>'+(pending ? '更新中…' : '')+'</button>';
 }
