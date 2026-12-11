@@ -35,24 +35,18 @@ def check_rotation():
     fixture = Accounts()
     store = app.RotationStore()
     assert not store.enabled and not store.storage_error
-    assert store.set_enabled(True, "local-test")
-    store.strategies = [{"id": "test", "name": "synthetic", "status_codes": [503],
-                         "keywords": ["overloaded"], "platforms": ["openai"],
-                         "group_ids": [19], "cooldowns": [60]}]
-    event = {"id": "fixture", "request_id": "fixture", "created_at": app.now(),
-             "account_id": "10", "group_id": "19", "platform": "openai",
-             "model": "gpt-5.2", "status_code": 503, "message": "overloaded"}
-    store.handle_error(fixture, event, copy.deepcopy(fixture.rows), clock)
-    assert fixture.writes == [("10", [20])]
-    restarted = app.RotationStore()
-    restarted.recover(fixture, {}, clock + 59)
-    assert len(fixture.writes) == 1
-    restarted.recover(fixture, {}, clock + 61)
-    assert fixture.writes == [("10", [20]), ("10", [20, 19])]
+    event = {"created_at": app.now(), "account_id": "10", "group_id": "19",
+             "platform": "openai", "status_code": 503, "message": "overloaded"}
+    store.observe_overloads([event], clock)
+    assert store.recent_failures[json.dumps(["openai", "19", ""])]["10"]
+    assert not store.entries and not fixture.writes
+    current = {"concurrency": 6, "priority": 2}
+    busy = {"success": 1440, "failed": 180, "overloaded": 180}
+    assert app.account_tuning.proposal(busy, busy, current) == {"concurrency": 2, "priority": 2}
 
     fixture.rows["11"]["group_ids"] = []
     deadline = clock - 1
-    legacy = {"enabled": False, "probe_enabled": False,
+    legacy = {"enabled": True, "probe_enabled": False,
               "entries": {"11:19": {"account_id": 11, "group_id": 19, "status": "quarantined",
                                     "restore_at": deadline, "errors": []}},
               "events": [{"action": "removed", "account_id": "11", "group_id": "19",
@@ -61,8 +55,8 @@ def check_rotation():
     recovered = app.RotationStore()
     assert not recovered.enabled and not recovered.storage_error
     recovered.recover(fixture, {}, clock)
-    assert fixture.writes[-1] == ("11", [19])
-    print("PASS: stock removal, timed restoration and legacy handoff")
+    assert fixture.writes == [("11", [19])]
+    print("PASS: parameter-only policy and timed restoration of a legacy record")
 
 
 def check_http():
@@ -107,20 +101,19 @@ def check_http():
                 with urllib.request.urlopen(request, timeout=3) as response:
                     return json.load(response)["rotation"]
 
-            saved = post("/api/rotation/settings", {
-                "settings_revision": rotation["settings_revision"], "probe_enabled": False,
-                "cooldowns_hours": [0.5],
-                "strategies": [dict(legacy, cooldowns_hours=[0.5])],
-            })
-            assert saved["strategies"][0]["cooldowns"] == [1800]
-            assert saved["strategies"][0]["group_ids"] == []
-            assert app.RotationStore().strategies == saved["strategies"]
-            assert post("/api/rotation/toggle", {"enabled": True})["enabled"]
-            assert not post("/api/rotation/toggle", {"enabled": False})["enabled"]
+            for path, payload in (("/api/rotation/settings", {"strategies": [legacy]}),
+                                  ("/api/rotation/toggle", {"enabled": True})):
+                try:
+                    post(path, payload)
+                except urllib.error.HTTPError as error:
+                    assert error.code == 410
+                    error.close()
+                else:
+                    raise AssertionError("Expected retired operation to be rejected")
         finally:
             server.shutdown()
             thread.join(3)
-    print("PASS: authentication, homepage, quality, legacy settings save and manual rotation toggle")
+    print("PASS: authentication, homepage, quality, retired controls rejected")
 
 
 check_rotation()
