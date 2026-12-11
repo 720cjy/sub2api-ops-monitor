@@ -199,8 +199,13 @@ class TuningTests(unittest.TestCase):
             self.assertTrue(backend.safe_change(21, target, desired, self.groups))
             target["group_ids"] = [19, 20]
             self.assertFalse(backend.safe_change(21, target, desired, self.groups))
+        for extra in ({"group_ids": []}, {"schedulable": False}):
+            with self.subTest(extra=extra), self.assertRaises(app.APIError):
+                backend.write(21, {**desired, **extra})
         backend.write(21, desired)
         client.put.assert_called_once_with("/api/v1/admin/accounts/21", desired)
+        backend.write(21, {"priority": 3})
+        client.put.assert_called_with("/api/v1/admin/accounts/21", {"priority": 3})
 
 
 class TuningHttpTests(unittest.TestCase):

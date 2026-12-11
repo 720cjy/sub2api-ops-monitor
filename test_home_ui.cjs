@@ -60,6 +60,10 @@ test('the home page opens today’s request logs and still switches tabs and dat
 
   tabs.find(b => b.dataset.tab === 'rotation-board').onclick();
   assertTab('rotation-board');
+  assert.doesNotMatch(html, /api\/rotation\/(settings|toggle)/);
+  assert.match(html, /并发与优先级/);
+  vm.runInContext("renderTuningStatus({enabled:true, waiting:'等待完整采样'})", context);
+  assert.equal(get('rotation').textContent, '自动调参已启用 · 等待完整采样');
   get('timeline-select').value = '6';
   const onChange = select.match(/onchange="([^"]+)"/)[1];
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
