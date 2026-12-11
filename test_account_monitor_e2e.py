@@ -199,7 +199,7 @@ def running_upstream(key=TEST_KEY):
 @contextmanager
 def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduling_operators=None,
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
-                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"]):
+                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -215,6 +215,9 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
             "AUTO_ROTATION_STATE_FILE": str(Path(temp) / "rotation.json"), "AUTO_ROTATION_ENABLED": "false",
             "POLL_INTERVAL_SECONDS": "5",
         }
+        if tuning_accounts is not None:
+            config.update(OPS_ACCOUNT_TUNING_ENABLED="true", OPS_ACCOUNT_TUNING_ACCOUNT_IDS=tuning_accounts,
+                          OPS_ACCOUNT_TUNING_GROUP_IDS="19", OPS_ACCOUNT_TUNING_API_KEY="adm_sc_fixture")
         if scheduling is not None:
             config["OPS_ACCOUNT_SCHEDULING_ENABLED"] = str(scheduling)
         if reset_cards is not None:
@@ -249,6 +252,37 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
 
 
 class IntegratedAccountMonitorTests(unittest.TestCase):
+    def test_removed_trial_can_be_closed_by_an_authorized_operator_without_writing_upstream(self):
+        from account_monitor import ResetCardActions
+        from account_tuning import Tuning
+
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            ledger = ResetCardActions(Path(directory) / "rotation.json.reset-cards.sqlite3",
+                                      f"http://127.0.0.1:{upstream.server_port}")
+            tuner = Tuning(ledger)
+            state = tuner.read()
+            # Existing receipts without operation IDs must also remain recoverable.
+            state["trial"] = {"id": 99, "phase": "unknown", "before": {"concurrency": 4, "priority": 2},
+                              "after": {"concurrency": 2, "priority": 2}}
+            tuner.save(state)
+            with running_monitor(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                                 scheduling_operators=IDENTITY["X-Ops-Operator"], tuning_accounts="21") as (base, _):
+                operator = account_write_headers(base)
+                viewer = {**operator, "X-Ops-Operator": "viewer"}
+                listing = base + "/api/accounts"
+                close = base + "/api/tuning/close-review"
+                page = json.loads(fetch(listing, headers=operator)[2])
+                self.assertNotIn(99, [row["id"] for row in page["accounts"]])
+                self.assertIsNone(json.loads(fetch(listing, headers=viewer)[2])["tuning_review"])
+                ticket = page["tuning_review"]
+                body = {"account_id": 99, "operation_id": ticket["operation_id"]}
+                self.assertEqual(fetch(close, headers=viewer, data=body)[0], 403)
+                self.assertEqual(fetch(close, headers=operator, data=body)[0], 200)
+                self.assertEqual(fetch(close, headers=operator, data=body)[0], 409)
+                self.assertIsNone(json.loads(fetch(listing, headers=operator)[2])["tuning_review"])
+            self.assertIn(99, tuner.read()["holds"])
+            self.assertFalse(upstream.write_log)
+
     def test_legacy_deployments_require_both_a_write_switch_and_named_operators(self):
         actor = IDENTITY["X-Ops-Operator"]
         for config in ({}, {"scheduling_operators": actor, "reset_card_operators": actor},
@@ -290,7 +324,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertFalse(upstream.write_log)
 
     def test_local_only_permission_requires_explicit_local_operator(self):
-        with running_monitor(overload=False, scheduling=True, reset_cards=True, proxy_secret="",
+        with running_monitor(overload=False, scheduling=True, reset_cards=True, proxy_secret="", key="adm_sc_synthetic",
                              scheduling_operators=IDENTITY["X-Ops-Operator"], reset_card_operators="@local") as (base, upstream):
             auth = account_write_headers(base)
             view = json.loads(fetch(base + "/api/accounts", headers=auth)[2])
@@ -298,6 +332,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertTrue(view["reset_cards_enabled"])
             self.assertEqual(fetch(base + "/api/accounts/21/schedulable", headers=auth,
                                    data={"schedulable": False, "expected": True})[0], 403)
+            upstream.reset_card_count = 1
             prepared = fetch(base + "/api/accounts/21/reset-cards?prepare=1", headers=auth)
             self.assertEqual(prepared[0], 200, prepared[2])
             self.assertIn("use_token", json.loads(prepared[2]))
@@ -453,15 +488,13 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             other = json.loads(raw)
             self.assertEqual(other["source"], "unavailable")
             self.assertIsNone(other["available_count"])
-            code, _, raw = fetch(other_path + "/use", headers=headers, data={"use_token": other["use_token"]})
-            self.assertEqual(code, 403)
-            self.assertEqual(json.loads(raw)["outcome"], "rejected")
-            self.assertIn("openai.quota.reset", raw)
-            self.assertNotIn(PRIVATE_FIELD, raw)
+            self.assertNotIn("use_token", other)
+            self.assertEqual(len(upstream.write_log), 1)
 
     def test_delayed_card_post_requires_observing_receipt_before_another_spend(self):
         route = "/api/accounts/21/reset-cards"
-        with running_upstream() as upstream, tempfile.TemporaryDirectory() as storage:
+        with running_upstream("adm_sc_synthetic") as upstream, tempfile.TemporaryDirectory() as storage:
+            upstream.reset_card_count = 2
             config = dict(overload=False, reset_cards=True, reset_card_operators="fixture-operator,other",
                           upstream=upstream, state_dir=storage)
             with running_monitor(**config) as (base, _):
@@ -505,10 +538,11 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertEqual(upstream.write_log, [("/api/v1/admin/openai/accounts/21/reset-quota", {})])
 
     def test_reset_card_partial_success_and_unknown_outcomes_are_not_replayed(self):
-        with running_monitor(overload=False, reset_cards=True,
+        with running_monitor(overload=False, reset_cards=True, key="adm_sc_synthetic",
                              reset_card_operators=IDENTITY["X-Ops-Operator"]) as (base, upstream):
             headers = account_write_headers(base)
             path = base + "/api/accounts/21/reset-cards"
+            upstream.reset_card_count = 2
             cases = [
                 ((200, {"code": "success", "warning_code": "reset_credit_cache_refresh_failed",
                         "cache_refreshed": False, "account_state_recovered": True}), "confirmed"),
@@ -659,8 +693,9 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
 
     def test_action_receipts_use_current_detail_permissions_even_with_a_warm_visible_directory(self):
         actor = IDENTITY["X-Ops-Operator"]
-        with running_monitor(overload=False, scheduling=True, scheduling_operators=actor,
+        with running_monitor(overload=False, scheduling=True, key="adm_sc_synthetic", scheduling_operators=actor,
                              reset_cards=True, reset_card_operators=actor) as (base, upstream):
+            upstream.reset_card_count = 2
             headers = account_write_headers(base)
             listing = base + "/api/accounts"
             schedule = base + "/api/accounts/21/schedulable"

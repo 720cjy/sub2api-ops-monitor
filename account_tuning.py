@@ -1,0 +1,287 @@
+"""Account-level tuning policy and durable, single-trial dispatch."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+
+WINDOW = 3 * 60 * 60
+MIN_ATTEMPTS = 300
+PRIORITY_RPM = 6
+BACKUP_RPM = 8
+MIN_GROUP_REQUESTS = 100
+LAG = 120
+TRIAL_TIMEOUT = 2 * WINDOW
+ACCOUNT_PATH = "/api/v1/admin/accounts/"
+
+
+def ids(name, limit):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return frozenset()
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) > limit or any(not re.fullmatch(r"[1-9][0-9]{0,17}", part) for part in parts):
+        raise ValueError(f"{name} 必须是最多 {limit} 个正整数 ID")
+    return frozenset(map(int, parts))
+
+
+def configured():
+    return os.getenv("OPS_ACCOUNT_TUNING_ENABLED", "").strip().lower() == "true"
+
+
+def band(sample):
+    total = sample["success"] + sample["failed"]
+    if total < MIN_ATTEMPTS:
+        return "insufficient"
+    errors, overloads = sample["failed"] / total, sample["overloaded"] / total
+    if errors < .01 and overloads < .01:
+        return "stable"
+    # Do not lower accounts whose error rate is driven principally by unrelated failures.
+    if sample["overloaded"] < 3 or overloads < .01 or overloads < errors / 2:
+        return "observe"
+    if errors >= .10:
+        return "severe"
+    return "reduce"
+
+
+def proposal(first, second, current):
+    category = band(second)
+    if category != band(first):
+        return None
+    concurrency, priority = current["concurrency"], current["priority"]
+    rates = [(sample["success"] + sample["failed"]) / 180 for sample in (first, second)]
+    if category == "stable":
+        if min(rates) * 1.5 < max(rates):
+            return None
+        concurrency = max(concurrency, min(6, concurrency + 2))
+    elif category in ("reduce", "severe"):
+        concurrency = min(concurrency, 2 if category == "severe" else 4)
+    else:
+        return None
+
+    if category == "stable" and min(rates) >= PRIORITY_RPM:
+        priority = min(priority, 2)
+    elif category == "severe" and max(rates) <= BACKUP_RPM:
+        priority = max(priority, 3)
+    desired = {"concurrency": concurrency, "priority": priority}
+    return desired if desired != current else None
+
+
+def group_regression(before, after):
+    if min(before["requests"], after["requests"]) < MIN_GROUP_REQUESTS:
+        return None
+    if min(before["requests"], after["requests"]) * 1.5 < max(before["requests"], after["requests"]):
+        return None
+    failures = after["failures"] / after["requests"] - before["failures"] / before["requests"]
+    if failures >= .02:
+        return True
+    for metric in ("p95", "queue_p95"):
+        baseline, observed = before[metric], after[metric]
+        if baseline is not None and observed is not None and observed >= max(baseline * 1.25, baseline + 100):
+            return True
+    return False if before["p95"] is not None and after["p95"] is not None else None
+
+
+def parameters(row):
+    concurrency, priority = row.get("concurrency"), row.get("priority")
+    if type(concurrency) is int and concurrency > 0 and type(priority) is int and priority >= 0:
+        return {"concurrency": concurrency, "priority": priority}
+    return None
+
+
+class Tuning:
+    def __init__(self, ledger):
+        self.ledger = ledger
+
+    def read(self):
+        with self.ledger._db() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS account_tuning_state (
+                site TEXT PRIMARY KEY, state TEXT NOT NULL)""")
+            result = db.execute("SELECT state FROM account_tuning_state WHERE site=?", (self.ledger.site,)).fetchone()
+        if result is None:
+            return {"trial": None, "window": None, "accounts": {}, "holds": []}
+        return json.loads(result[0])
+
+    def _save(self, db, state):
+        db.execute("""INSERT INTO account_tuning_state(site,state) VALUES(?,?)
+            ON CONFLICT(site) DO UPDATE SET state=excluded.state""", (self.ledger.site, json.dumps(state)))
+
+    def save(self, state):
+        with self.ledger._db() as db:
+            self._save(db, state)
+
+    @staticmethod
+    def review_ticket(state):
+        trial = state["trial"]
+        if not trial or trial["phase"] not in ("unknown", "review"):
+            return None
+        # Existing ledgers predate operation IDs. Bind their review to the saved trial and window.
+        summary = state["accounts"].get(str(trial["id"]), {})
+        operation_id = trial.get("operation_id")
+        if not operation_id:
+            legacy = json.dumps([state["window"], trial], sort_keys=True).encode()
+            operation_id = hashlib.sha256(legacy).hexdigest()[:32]
+        return {"account_id": trial["id"], "operation_id": operation_id,
+                "before": summary.get("previous", trial["before"]), "after": summary.get("target", trial["after"]),
+                "phase": trial["phase"]}
+
+    def close_review(self, account_id, operation_id, actor):
+        state = self.read()
+        ticket = self.review_ticket(state)
+        if not ticket or (ticket["account_id"], ticket["operation_id"]) != (account_id, operation_id):
+            return False
+        state["trial"] = None
+        state["holds"] = sorted(set(state["holds"]) | {account_id})
+        summary = state["accounts"].setdefault(str(account_id), {})
+        summary.update(pending=False, reason="人工已核对并结案，账号自动调参暂挂")
+        with self.ledger._db() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS tuning_reviews (
+                site TEXT, operation_id TEXT, account_id INTEGER, actor TEXT, reviewed_at REAL,
+                record TEXT, PRIMARY KEY(site,operation_id))""")
+            db.execute("INSERT INTO tuning_reviews VALUES(?,?,?,?,?,?)",
+                       (self.ledger.site, operation_id, account_id, actor, time.time(), json.dumps(ticket)))
+            self._save(db, state)
+        return True
+
+    def hold(self, account_id):
+        state = self.read()
+        if account_id not in state["holds"]:
+            state["holds"].append(account_id)
+            self.save(state)
+
+    def resume(self, account_id, live):
+        state = self.read()
+        trial = state["trial"]
+        if trial and trial["id"] == account_id:
+            return False
+        if account_id in state["holds"]:
+            state["holds"].remove(account_id)
+        state["accounts"].setdefault(str(account_id), {}).update(
+            reason="人工解除自动调参暂挂", current=live, verified_at=time.time(), pending=False)
+        self.save(state)
+        return True
+
+    def expire_unobserved_trial(self, stamp):
+        state = self.read()
+        trial = state["trial"]
+        if trial and trial["phase"] == "observing" and stamp >= trial["applied_at"] + TRIAL_TIMEOUT + LAG:
+            trial["phase"] = "review"
+            state["accounts"][str(trial["id"])].update(reason="试点回读采样无法完成，待人工核对", pending=True)
+            self.save(state)
+
+    def dispatch(self, backend, state, trial, desired, final_phase):
+        account_id = trial["id"]
+        trial["phase"] = "unknown"
+        trial["operation_id"] = secrets.token_hex(16)
+        state["trial"] = trial
+        summary = state["accounts"][str(account_id)]
+        action = "恢复调参前参数" if final_phase == "restored" else "应用自动调参"
+        summary.update(reason=f"{action}结果待核对", pending=True,
+                       target=desired, previous=trial["after"] if final_phase == "restored" else trial["before"])
+        self.save(state)
+        # A timeout may have applied the change. Only an authoritative read
+        # that shows the desired values may clear this pending state.
+        changed = {key: value for key, value in desired.items() if value != summary["previous"][key]}
+        backend.write(account_id, changed)
+        if parameters(backend.detail(account_id)) != desired:
+            return
+        verified_at = backend.now()
+        summary.update(current=desired, verified_at=verified_at, reason=action, pending=False, changed_at=verified_at)
+        if final_phase == "restored":
+            state["holds"] = sorted(set(state["holds"]) | {account_id})
+            state["trial"] = None
+        else:
+            trial.update(phase=final_phase, applied_at=backend.now())
+        self.save(state)
+
+    def step(self, backend, end, windows, pilot, groups):
+        """Called with Monitor mutation serialization after reading closed-window samples."""
+        state = self.read()
+        trial = state["trial"]
+        if trial:
+            if trial["phase"] != "observing":
+                return
+            account_id = trial["id"]
+            # Evaluate the first complete, aligned window after the write.
+            if end - WINDOW < trial["applied_at"]:
+                return
+            summary = state["accounts"][str(account_id)]
+            live = backend.detail(account_id)
+            if (account_id in state["holds"] or account_id not in pilot or parameters(live) != trial["after"]
+                    or not backend.in_scope(live, groups) or set(backend.groups(live)) != set(map(int, trial["baseline"]))):
+                summary.update(reason="账号已暂停、移出试点或被人工修改，已停止自动调参", pending=False)
+                state["holds"] = sorted(set(state["holds"]) | {account_id})
+                state["trial"] = None
+                self.save(state)
+                return
+            observed = backend.group_metrics(end, tuple(map(int, trial["baseline"])))
+            verdicts = [group_regression(before, observed[group]) for group, before in trial["baseline"].items()]
+            if True in verdicts:
+                if not backend.safe_change(account_id, live, trial["before"], groups, restoring=True):
+                    summary.update(reason="试点指标恶化，恢复前无法核实当前容量或状态", pending=True)
+                    trial["phase"] = "review"
+                    self.save(state)
+                    return
+                self.dispatch(backend, state, trial, trial["before"], "restored")
+            elif None not in verdicts:
+                summary.update(reason="自动调参已通过试点窗口观察", pending=False)
+                state["trial"] = None
+                state["window"] = end
+                self.save(state)
+            elif end >= trial["applied_at"] + TRIAL_TIMEOUT:
+                summary.update(reason="试点样本不足以确认效果，待人工核对", pending=True)
+                trial["phase"] = "review"
+                self.save(state)
+            return
+        if state["window"] == end:
+            return
+        older, recent = windows
+        state["accounts"] = {key: value for key, value in state["accounts"].items() if int(key) in pilot}
+        state["window"] = end
+        candidates = []
+        for account_id in sorted(pilot):
+            sample = recent[account_id]
+            current = state["accounts"].setdefault(str(account_id), {})
+            current.update(sample=sample, window=end)
+            if account_id in state["holds"]:
+                current["reason"] = "自动调参已暂挂，等待人工恢复"
+            elif band(sample) in ("severe", "reduce", "stable"):
+                candidates.append(({"severe": 0, "reduce": 1, "stable": 2}[band(sample)], account_id))
+                current["reason"] = "等待两个窗口达到调参条件"
+            else:
+                current["reason"] = "样本不足或尚未达到调参条件"
+        for _, account_id in sorted(candidates):
+            summary = state["accounts"][str(account_id)]
+            live = backend.detail(account_id)
+            current = parameters(live)
+            summary.update(current=current, verified_at=backend.now())
+            if not current or not backend.in_scope(live, groups):
+                summary["reason"] = "账号已暂停或不在完整试点范围"
+                continue
+            desired = proposal(older[account_id], recent[account_id], current)
+            if desired is None:
+                continue
+            baseline = backend.group_metrics(end, sorted(backend.groups(live)))
+            if any(item["requests"] < MIN_GROUP_REQUESTS or item["p95"] is None for item in baseline.values()):
+                summary["reason"] = "试点分组的请求结果或延迟样本不足"
+                continue
+            if not backend.safe_change(account_id, live, desired, groups):
+                summary["reason"] = "未通过完整分组、当前参数或逐模型备用容量核对"
+                continue
+            summary["decision"] = band(recent[account_id])
+            trial = {"id": account_id, "before": current, "after": desired, "baseline": baseline}
+            self.dispatch(backend, state, trial, desired, "observing")
+            return
+        self.save(state)
+
+
+def closed_window(stamp):
+    return int(stamp - LAG) // WINDOW * WINDOW
+
+
+def utc(stamp):
+    return datetime.fromtimestamp(stamp, timezone.utc)

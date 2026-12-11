@@ -43,7 +43,8 @@ class FakeClient:
         account_id = int(path.rsplit("/", 1)[1])
         if account_id in self.unreadable_account_ids:
             raise app.APIError("账号详情读取失败")
-        account = {"id": account_id, "platform": "openai", "type": "oauth", "status": "active", "schedulable": True}
+        account = {"id": account_id, "platform": "openai", "type": "oauth", "status": "active", "schedulable": True,
+                   "credentials": {"model_mapping": {"gpt-6-sol": "gpt-6-sol"}}}
         account.update(self.detail_overrides.get(account_id, {}))
         if self.groups[account_id]:
             account["groups"] = [{"id": g} for g in self.groups[account_id]]
@@ -162,6 +163,38 @@ class OpsRegressionTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
         return dict(self.error, created_at="1970-01-01T00:01:39Z")
+
+    def test_pilot_only_handles_overload_for_enrolled_account_and_group(self):
+        error = self.setup_stock_scheduling()
+        self.client.groups[3] = {10}
+        self.accounts["3"] = {**self.accounts["2"], "id":3}
+        with patch.multiple(app, TUNING_ACCOUNTS={2}, TUNING_ACCOUNT_IDS={"2"}, TUNING_GROUP_IDS={"10"}, TUNING_GROUPS={10}):
+            self.rotation.run(self.client, [dict(error, account_id=2, id=22)], self.accounts, 100)
+            self.assertEqual(self.client.writes, [])
+            self.rotation.run(self.client, [error], self.accounts, 101)
+            self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_pilot_pause_preserves_existing_hold_only_on_definite_rejection(self):
+        self.setup_stock_scheduling()
+        tuner = app.account_tuning.Tuning(app.schedule_journal.store)
+        with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=False, TUNING_ACCOUNTS={2}, account_tuner=tuner):
+            with patch.object(app, "begin_schedule_change", side_effect=app.RotationConflict("capacity")):
+                status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+                self.assertEqual((status, result["tuning_hold"]), (409, False))
+            with patch.object(self.client, "post", side_effect=app.RejectedWrite("denied", 403), create=True):
+                for prior in (False, True):
+                    if prior:
+                        tuner.hold(2)
+                    status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+                    self.assertEqual((status, result["tuning_hold"]), (403, prior))
+
+    def test_pilot_uncertain_pause_keeps_tuning_on_hold(self):
+        self.setup_stock_scheduling()
+        tuner = app.account_tuning.Tuning(app.schedule_journal.store)
+        with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=False, TUNING_ACCOUNTS={2}, account_tuner=tuner), patch.object(self.client, "post", side_effect=TimeoutError, create=True):
+            status, result = app.account_schedule(2, "operator", expected=True, desired=False)
+            self.assertEqual((status, result["tuning_hold"]), (502, True))
+            self.assertIsNotNone(app.schedule_journal.pending(2))
 
     def test_stock_skips_pending_pause_even_after_restart(self):
         error = self.setup_stock_scheduling()
@@ -1026,10 +1059,8 @@ class OpsRegressionTests(unittest.TestCase):
             self.assertFalse(self.rotation.stock_retry_errors)
             self.assertIn("至少需读取 3 次", self.rotation.events[-1]["reason"])
 
-    def test_stock_group_capacity_uses_live_account_wide_health(self):
+    def test_stock_group_capacity_requires_live_health_and_model_coverage(self):
         event = dict(self.error, model="")
-        self.client.detail_overrides[2] = {"credentials": {"model_mapping": {"only-other": "other"}},
-            "extra": {"model_rate_limits": {"only-other": {"rate_limit_reset_at": "2099-01-01T00:00:00Z"}}}}
         with patch.object(app, "STOCK_ROTATION", True), patch.object(app, "MIN_GROUP_CAPACITY", 2):
             for i, override in enumerate(({"schedulable": False}, {"status": "error"},
                         {"rate_limit_reset_at": "2099-01-01T00:00:00Z"}, {"overload_until": "2099-01-01T00:00:00Z"},
@@ -1045,6 +1076,13 @@ class OpsRegressionTests(unittest.TestCase):
             self.client.detail_overrides[3] = {}
             self.rotation.handle_error(self.client, dict(event, id=20), self.accounts, 100)
             self.assertEqual(self.client.writes, [(1, {20, 30})])
+
+    def test_stock_keeps_last_account_that_covers_the_model(self):
+        self.client.detail_overrides[2] = {"credentials": {"model_mapping": {"only-other": "other"}}}
+        with patch.object(app, "STOCK_ROTATION", True):
+            self.remove()
+        self.assertFalse(self.client.writes)
+        self.assertEqual(self.rotation.events[-1]["action"], "guard_blocked")
 
     def test_stock_failures_are_scoped_to_group_and_triggering_conditions(self):
         self.rotation.enabled, self.rotation.started_at = True, 0

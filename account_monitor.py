@@ -211,7 +211,7 @@ def _reset_card_count(cards, *, live, checked_at):
     return min(count, available) or None
 
 
-def query_reset_cards(account_id, *, for_use=False, identity_only=False, timeout=25):
+def query_reset_cards(account_id, *, for_use=False, identity_only=False, quota_sample_only=False, timeout=25):
     """Read one account's reset-credit count without activating Sub2API's automatic reset worker."""
     if type(account_id) is not int or not 0 < account_id < 2**63:
         return 400, {'error': '无效账号 ID'}
@@ -228,7 +228,7 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, timeout
     permission = '账号读取权限'
     try:
         opener = _opener()
-        if for_use or identity_only or source == 'cached':
+        if for_use or identity_only or quota_sample_only or source == 'cached':
             note_admin_request()
             account = _get(opener, base, key, detail_path, timeout=timeout)
             if not isinstance(account, dict) or type(account.get('id')) is not int or account['id'] != account_id:
@@ -237,6 +237,9 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, timeout
                 return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
             if for_use and _reset_card_shadow(account, scoped=source == 'live') is True:
                 return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
+            if quota_sample_only:
+                normalized = normalize(account, scoped=source == 'live')
+                return 200, {k: normalized[k] for k in ('used_7d_percent', 'quota_7d_sampled_at', 'quota_7d_resets_at')}
             if identity_only:
                 # Preserve just the public schedule fields from this authorized
                 # detail read. Credentials in the upstream row stay on the server.
@@ -289,6 +292,11 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, timeout
     if for_use:
         result['shadow_unknown'] = _reset_card_shadow(account, scoped=key.startswith('adm_sc_')) is None
     return 200, result
+
+
+def spendable_cards(result):
+    count = result.get('available_count')
+    return result.get('source') == 'live' and type(count) is int and count > 0
 
 
 def _supports_reset_cards(account):
@@ -535,9 +543,11 @@ class ResetCardActions:
                             seq INTEGER PRIMARY KEY, site TEXT NOT NULL, account_id INTEGER NOT NULL,
                             id TEXT NOT NULL UNIQUE, outcome TEXT NOT NULL CHECK(outcome IN
                             ('pending','unknown','confirmed','rejected','acknowledged')), message TEXT,
-                            updated_at TEXT NOT NULL, operator TEXT NOT NULL, reviewed_by TEXT)""")
+                            updated_at TEXT NOT NULL, operator TEXT NOT NULL, reviewed_by TEXT, submitted_at TEXT)""")
                         db.execute("CREATE INDEX account_operations ON operations(site, account_id, seq)")
-                db.execute("SELECT id FROM operations LIMIT 0")
+                columns = db.execute("SELECT * FROM operations LIMIT 0").description
+                if "submitted_at" not in {column[0] for column in columns}:
+                    db.execute("ALTER TABLE operations ADD COLUMN submitted_at TEXT")
                 # Tickets are short-lived. Use requires a matching reservation,
                 # so even loss of this table cannot authorize a delayed spend.
                 db.execute("""CREATE TABLE IF NOT EXISTS card_confirmations (
@@ -577,6 +587,8 @@ class ResetCardActions:
         # changes to the upstream key's permission to read quota balances.
         result = {'id': row['id'], 'seq': row['seq'], 'outcome': outcome or row['outcome'],
                   'updated_at': row['updated_at']}
+        if row['submitted_at']:
+            result['submitted_at'] = row['submitted_at']
         if row['message']:
             result['warning' if result['outcome'] == 'confirmed' else 'error'] = row['message']
         return result
@@ -653,7 +665,7 @@ class ResetCardActions:
             return 409, {'error': '上一次用卡尚未确认，请核对主站记录', 'operation': last}
         if seen is not None and seen != (last['id'] if last else 'none'):
             return 409, {'error': '此账号的用卡记录已变化，请先查看最新回执，再决定是否另用一张', 'operation': last}
-        if result['source'] == 'live' and result['available_count'] == 0:
+        if not spendable_cards(result):
             return status, result
         token, operation_id = secrets.token_urlsafe(32), secrets.token_hex(16)
         with self.lock:
@@ -685,10 +697,12 @@ class ResetCardActions:
         try:
             with self._account_lock(account_id):
                 # Permission or the parent account may have changed since confirmation.
-                # Only read the target's detail here, before recording any spend intent.
-                status, detail = query_reset_cards(account_id, for_use=True, identity_only=True)
+                # Recheck the live balance before committing a spend intent.
+                status, detail = query_reset_cards(account_id, for_use=True)
                 if status != 200:
                     return status, {'outcome': 'rejected', 'error': detail['error']}
+                if not spendable_cards(detail):
+                    return 409, {'outcome': 'rejected', 'error': '未确认实时可用重置卡，请重新查询'}
                 with self._db() as db:
                     db.execute("BEGIN IMMEDIATE")
                     last = self._latest(db, account_id)
@@ -700,10 +714,10 @@ class ResetCardActions:
                                          (self.site, account_id, actor, operation_id, time.time())).rowcount
                     if claimed != 1:
                         return invalid
-                    seq = db.execute("""INSERT INTO operations(site, account_id, id, outcome, updated_at, operator)
-                                        VALUES(?, ?, ?, 'pending', ?, ?)""",
-                                     (self.site, account_id, operation_id, datetime.now(timezone.utc).isoformat(),
-                                      actor)).lastrowid
+                    submitted_at = datetime.now(timezone.utc).isoformat()
+                    seq = db.execute("""INSERT INTO operations(site, account_id, id, outcome, updated_at, operator, submitted_at)
+                                        VALUES(?, ?, ?, 'pending', ?, ?, ?)""",
+                                     (self.site, account_id, operation_id, submitted_at, actor, submitted_at)).lastrowid
                 try:
                     status, result = _consume_reset_card(account_id)
                 except Exception:
@@ -722,7 +736,8 @@ class ResetCardActions:
                 except (sqlite3.Error, OSError):
                     return 502, {'outcome': 'unknown', 'error': '用卡结果未能保存，请核对主站记录',
                                  'operation': {'id': operation_id, 'seq': seq, 'outcome': 'unknown', 'updated_at': stamp}}
-                operation = {'id': operation_id, 'seq': seq, 'outcome': result['outcome'], 'updated_at': stamp}
+                operation = {'id': operation_id, 'seq': seq, 'outcome': result['outcome'],
+                             'submitted_at': submitted_at, 'updated_at': stamp}
                 for field in ('warning', 'error'):
                     if result.get(field):
                         operation[field] = result[field]
@@ -802,6 +817,8 @@ def normalize(account, availability=None, proxy_record=None, *, scoped=False):
         'used_7d_percent': used,
         'quota_7d_sampled_at': quota_sampled_at,
         'quota_7d_resets_at': quota_resets_at,
+        'concurrency': account.get('concurrency') if type(account.get('concurrency')) is int else None,
+        'priority': account.get('priority') if type(account.get('priority')) is int else None,
         'reset_cards_supported': _supports_reset_cards(account),
         'reset_card_shadow': _reset_card_shadow(account, scoped=scoped),
         'expires_at': expiry,
@@ -875,11 +892,11 @@ class _DailyOverloadReader:
                 retries += 1
 
 
-def _overload_successes(opener, base, key, end, account_ids, *, read=None):
+def _overload_successes(opener, base, key, end, account_ids, *, read=None, hours=24):
     """Count usage log rows in the same rolling window as failed upstream attempts."""
     if read is None:
         read = _DailyOverloadReader(opener, base, key).get
-    params = {'start_time': (end - timedelta(hours=24)).isoformat(), 'end_time': end.isoformat(),
+    params = {'start_time': (end - timedelta(hours=hours)).isoformat(), 'end_time': end.isoformat(),
               'kind': 'success', 'page_size': 1, 'page': 1}
 
     def count(account_id):
@@ -1026,11 +1043,11 @@ class _AttemptDetailCache:
 _attempt_detail_cache = _AttemptDetailCache()
 
 
-def _overload_failures(opener, base, key, end, *, read=None):
+def _overload_failures(opener, base, key, end, *, read=None, hours=24):
     if read is None:
         read = _DailyOverloadReader(opener, base, key).get
     path = '/api/v1/admin/ops/upstream-errors'
-    start = end - timedelta(hours=24)
+    start = end - timedelta(hours=hours)
     params = {'start_time': start.isoformat(), 'end_time': end.isoformat(), 'view': 'all', 'page_size': 500}
     start_ts, end_ts = start.timestamp(), end.timestamp()
     site = hashlib.sha256((base + '\0' + key).encode()).digest()
@@ -1116,6 +1133,19 @@ def _daily_overload(opener, base, key, end, account_ids):
         attempts = successes[str(account_id)] + counts['failed']
         by_account[account_id] = {'requests': attempts, 'overloaded': counts['overloaded']}
     return end.isoformat(), by_account
+
+
+def tuning_attempts(end, account_ids):
+    """Use the 503 monitor's attribution and API budget for a closed three-hour window."""
+    base, key = _config()
+    opener = _opener()
+    read = _DailyOverloadReader(opener, base, key).get
+    successes = _overload_successes(opener, base, key, end, account_ids, read=read, hours=3)
+    failures = _overload_failures(opener, base, key, end, read=read, hours=3)
+    return {
+        int(account_id): dict(failures.get(account_id, {'failed': 0, 'overloaded': 0}), success=count)
+        for account_id, count in successes.items()
+    }
 
 
 def _start_daily_overload(opener, base, key, end, rows):
