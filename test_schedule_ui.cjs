@@ -48,7 +48,7 @@ async function page(onRequest, storage = new Map()) {
     vm.runInContext('render()', context);
   }
   const html = () => element('rows').innerHTML;
-  return {click, cardQuery, html, requests, prompts, meta:() => element('meta').textContent,
+  return {click, cardQuery, html, requests, prompts, element, meta:() => element('meta').textContent,
     nextDelay:() => vm.runInContext('nextRefresh - Date.now()', context),
     refresh:() => vm.runInContext('refreshAccounts()', context)};
 }
@@ -255,4 +255,21 @@ test('verifying a schedule in a partial list does not skip looking up that accou
   await ui.cardQuery();
   assert.equal(ui.requests.filter(r => r.url.endsWith('/operations/latest')).length, 1);
   assert.match(ui.html(), /历史卡回执/);
+});
+
+test('an authorized operator can close a removed account trial without a visible account row', async () => {
+  let review = {account_id:99, operation_id:'b'.repeat(32), before:{concurrency:4, priority:2}, after:{concurrency:2, priority:3}};
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[], updated_at:new Date().toISOString(),
+      scheduling_enabled:true, tuning_review:review, tuning_health:{error:'采样暂时失败'}});
+    assert.equal(url, '/api/tuning/close-review');
+    assert.deepEqual(JSON.parse(options.body), {account_id:99, operation_id:'b'.repeat(32)});
+    review = null;
+    return Response.json({closed:true});
+  });
+  assert.equal(ui.element('tuning-review').hidden, false);
+  assert.match(ui.element('tuning-health').textContent, /采样暂时失败/);
+  await ui.element('tuning-review').onclick();
+  assert.equal(ui.element('tuning-review').hidden, true);
+  assert.equal(ui.requests.filter(r => r.method === 'POST').length, 1);
 });

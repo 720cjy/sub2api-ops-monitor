@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import account_monitor
+import account_tuning
 import quality
 
 ROOT = Path(__file__).resolve().parent
@@ -49,9 +50,23 @@ ACCOUNT_SCHEDULING_ENABLED = os.getenv("OPS_ACCOUNT_SCHEDULING_ENABLED", "false"
 RESET_CARD_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_RESET_CARDS_OPERATORS", "").split(",") if name.strip()}
 SCHEDULING_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_SCHEDULING_OPERATORS", "").split(",") if name.strip()}
 schedule_journal = account_monitor.ScheduleJournal(reset_card_actions)
+account_tuner = account_tuning.Tuning(reset_card_actions)
+tuning_write_lock = threading.Lock()
+TUNING_ENABLED = ACCOUNT_MONITOR_ENABLED and account_tuning.configured()
+TUNING_ACCOUNTS = account_tuning.ids("OPS_ACCOUNT_TUNING_ACCOUNT_IDS", 16) if TUNING_ENABLED else frozenset()
+TUNING_GROUPS = account_tuning.ids("OPS_ACCOUNT_TUNING_GROUP_IDS", 8) if TUNING_ENABLED else frozenset()
+TUNING_API_KEY = os.getenv("OPS_ACCOUNT_TUNING_API_KEY", "").strip() if TUNING_ENABLED else ""
+tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样"}
+TUNING_MEMBERSHIP_KEY = os.getenv("OPS_ACCOUNT_TUNING_MEMBERSHIP_API_KEY", "").strip()
+
 AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
+membership_key = TUNING_MEMBERSHIP_KEY or API_KEY
+TUNING_READY = bool(TUNING_ACCOUNTS and TUNING_GROUPS and TUNING_API_KEY.startswith("adm_sc_")
+                    and membership_key and not membership_key.startswith("adm_sc_"))
+TUNING_GROUP_IDS = frozenset(map(str, TUNING_GROUPS)) if TUNING_READY else frozenset()
+TUNING_ACCOUNT_IDS = frozenset(map(str, TUNING_ACCOUNTS))
 POLL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "30")))
 PAGE_SIZE = max(10, min(500, int(os.getenv("OPS_PAGE_SIZE", "500"))))
 DATA_RETENTION_HOURS = max(24, int(os.getenv("OPS_DATA_RETENTION_HOURS", "168")))
@@ -738,7 +753,7 @@ def candidate_available(account: dict[str, Any], model: str | None, current: flo
         if expiry is None or expiry <= current:
             return False
     if model is None:
-        return True  # Stock rotation checks group membership and account-wide health.
+        return True
     extra = account.get("extra")
     if extra is not None and not isinstance(extra, dict):
         return False
@@ -1422,7 +1437,12 @@ class RotationStore:
         *, scan=None,
     ) -> None:
         strategy = self.match_strategy(error)
-        if not strategy or ROTATION_REMOVALS_BLOCKED:
+        # The pilot owns new OpenAI overload decisions in these groups;
+        # recovery of previously removed members is independent.
+        pilot_overload = (TUNING_GROUPS and str(error.get("group_id")) in TUNING_GROUP_IDS
+                          and str(error.get("account_id")) in TUNING_ACCOUNT_IDS
+                          and str(error.get("platform")).lower() == "openai" and is_pilot_overload(error))
+        if not strategy or ROTATION_REMOVALS_BLOCKED or pilot_overload:
             return
         error_id = str(error.get("id") or "")
         dedup_id = error_dedup_id(error)
@@ -1540,7 +1560,18 @@ class RotationStore:
                                     reason=f"核对目标和 {minimum} 个备用账号至少需读取 {minimum + 1} 次，"
                                            f"STOCK_SCAN_MAX_READS 当前为 {STOCK_SCAN_MAX_READS}"))
             return
-        capacity_model = None if STOCK_ROTATION else model
+        required_models = explicit_models(account) if STOCK_ROTATION else {model}
+        if STOCK_ROTATION and not required_models:
+            self.events.append(dict(decision, at=now(), action="guard_blocked", guard="无法核对账号模型映射"))
+            return
+
+        def remaining_capacity(check_at):
+            if not STOCK_ROTATION:
+                return sum(candidate_available(member, model, check_at) for member in backups)
+            return min(
+                sum(eligible_model_backup(member, name, check_at) for member in backups) for name in required_models
+            )
+
         backups = []
         unreadable = 0
         if STOCK_ROTATION or model:
@@ -1567,14 +1598,18 @@ class RotationStore:
                         or str(member.get("platform") or "").lower() != str(error.get("platform") or "").lower()):
                     continue
                 check_at = scan.checked_time() if scan else current
-                if candidate_available(member, capacity_model, check_at):
+                covers_model = (
+                    any(eligible_model_backup(member, name, check_at) for name in required_models)
+                    if STOCK_ROTATION else candidate_available(member, model, check_at)
+                )
+                if covers_model:
                     if scan:
                         self.preferred_backups.add(member_id)
                     backups.append(member)
-                    if len(backups) >= minimum:
+                    if remaining_capacity(check_at) >= minimum:
                         break
         check_at = scan.checked_time() if scan else current
-        remaining = sum(candidate_available(member, capacity_model, check_at) for member in backups)
+        remaining = remaining_capacity(check_at)
         if remaining < minimum:
             guard = "目标分组可用容量不足"
             if STOCK_ROTATION:
@@ -1971,6 +2006,21 @@ def group_ids_for(account: dict[str, Any]) -> list[int]:
     return result
 
 
+def explicit_models(account):
+    credentials = account.get("credentials")
+    mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
+    if not isinstance(mapping, dict) or any(
+        not isinstance(name, str) or not name.strip() or "*" in name
+        for pair in mapping.items() for name in pair
+    ):
+        return set()
+    return set(mapping)
+
+
+def eligible_model_backup(account, model, current):
+    return model in explicit_models(account) and candidate_available(account, model, current)
+
+
 def update_memberships(memberships: dict[str, list[str]], account_id: str, account: dict[str, Any]) -> None:
     for ids in memberships.values():
         if account_id in ids:
@@ -2209,7 +2259,9 @@ class Store:
             readiness = self.rotation_readiness
             if not error and readiness["required"]:
                 error = readiness["error"]
-            return {"rotation": readiness, "ok": not error, "error": error, "last_success_at": self.value["last_success_at"],
+            if TUNING_ENABLED and tuning_status["error"] and not error:
+                error = tuning_status["error"]
+            return {"tuning": dict(tuning_status) if TUNING_ENABLED else None, "rotation": readiness, "ok": not error, "error": error, "last_success_at": self.value["last_success_at"],
                     "last_persisted_at": self.rotation.last_persisted_at}
 
     def _normalize(self, upstream_raw: list[dict[str, Any]], request_raw: list[dict[str, Any]], logs_raw: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2481,6 +2533,246 @@ def poll_loop() -> None:
         time.sleep(delay)
 
 
+def is_pilot_overload(error):
+    return (str(error.get("status_code")) == "503" and
+            any(marker in str(error.get("message") or "").lower()
+                for marker in (*account_monitor.OVERLOAD_MARKERS, "overloaded")))
+
+
+class TuningBackend:
+    def __init__(self, client, metrics, membership_reader=None):
+        self.client = client
+        self.metrics = metrics
+        self.membership_reader = membership_reader
+
+    def full_groups_match(self, account_id, scoped):
+        reader = self.membership_reader
+        if reader is None:
+            key = TUNING_MEMBERSHIP_KEY or API_KEY
+            # The stock restricted DTO omits hidden memberships, even on repeated reads.
+            if not key or key.startswith("adm_sc_"):
+                return False
+            reader = Client(BASE_URL, key)
+        full = read_account(reader, str(account_id))
+        members = set(group_ids_for(full))
+        if not members or members != set(group_ids_for(scoped)):
+            return False
+        # Stock full-detail responses may carry several membership representations.
+        for field, id_field in (("group_ids", None), ("groups", "id"), ("account_groups", "group_id")):
+            if field not in full or full[field] is None:
+                continue
+            if not isinstance(full[field], list):
+                return False
+            ids = [item.get(id_field) if isinstance(item, dict) else item for item in full[field]]
+            if any(type(i) is not int or i <= 0 for i in ids) or set(ids) != members:
+                return False
+        return True
+
+    now = staticmethod(time.time)
+    groups = staticmethod(group_ids_for)
+
+    def detail(self, account_id):
+        return read_account(self.client, str(account_id))
+
+    def in_scope(self, row, groups):
+        memberships = set(group_ids_for(row))
+        return (row.get("platform") == "openai" and row.get("type") == "oauth"
+                and row.get("schedulable") is True and bool(memberships) and memberships <= groups)
+
+    def group_metrics(self, _end, groups):
+        return {str(group): self.metrics[str(group)] for group in groups}
+
+    def safe_change(self, account_id, previous, desired, groups, *, restoring=False):
+        if schedule_journal.pending(account_id):
+            return False
+        current = self.detail(account_id)
+        if (not self.in_scope(current, groups) or (not restoring and not candidate_available(current, None, time.time()))
+                or set(group_ids_for(current)) != set(group_ids_for(previous))
+                or account_tuning.parameters(current) != account_tuning.parameters(previous)
+                or explicit_models(current) != explicit_models(previous)):
+            return False
+        if any(entry["account_id"] == account_id and entry["status"] != "ready"
+               for entry in store.rotation.entries.values()):
+            return False
+        original = account_tuning.parameters(current)
+        if desired["concurrency"] >= original["concurrency"] and desired["priority"] <= original["priority"]:
+            return self.full_groups_match(account_id, current)
+        if not self.backups(account_id, current):
+            return False
+        fresh = self.detail(account_id)
+        return (self.in_scope(fresh, groups) and (restoring or candidate_available(fresh, None, time.time()))
+                and set(group_ids_for(current)) == set(group_ids_for(fresh))
+                and explicit_models(current) == explicit_models(fresh)
+                and account_tuning.parameters(fresh) == original and self.full_groups_match(account_id, fresh))
+
+    def backups(self, account_id, target):
+        required = explicit_models(target)
+        memberships = set(group_ids_for(target))
+        if not required or not memberships:
+            return False
+        excluded = schedule_journal.pending_pauses() | {str(account_id)}
+        checks = {(group, model): 0 for group in memberships for model in required}
+        resting = {(str(entry["account_id"]), entry["group_id"]) for entry in store.rotation.entries.values()
+                   if entry["status"] != "ready"}
+        path = "/api/v1/admin/accounts"
+        deadline = time.monotonic() + STOCK_SCAN_SECONDS
+        read_budget = STOCK_SCAN_MAX_READS
+        seen = set()
+        for page in range(1, MAX_API_PAGES + 1):
+            if read_budget <= 0:
+                return False
+            response = self.client.get(path, {"page": str(page)}, deadline=deadline)
+            read_budget -= 1
+            entries, meta = rows(response), page_meta(response)
+            for entry in entries:
+                key = str(entry.get("id"))
+                if (not key.isascii() or not key.isdecimal() or key in seen or key in excluded
+                        or not memberships.intersection(group_ids_for(entry)) or entry.get("platform") != target.get("platform")):
+                    continue
+                if read_budget <= 0:
+                    return False
+                read_budget -= 1
+                seen.add(key)
+                backup = read_account(self.client, key, deadline=deadline)
+                if backup.get("platform") != target.get("platform") or not account_tuning.parameters(backup):
+                    continue
+                for group in memberships.intersection(group_ids_for(backup)):
+                    if (key, group) in resting:
+                        continue
+                    recent = store.rotation.recent_failures
+                    group_scope = json.dumps([target["platform"], str(group), ""])
+                    for model in required:
+                        scope = json.dumps([target["platform"], str(group), model])
+                        stamp = time.time()
+                        if (any(recent.get(item, {}).get(key, 0) >= stamp - ERROR_LOOKBACK_SECONDS for item in (scope, group_scope))
+                                or not eligible_model_backup(backup, model, stamp)):
+                            continue
+                        checks[group, model] += 1
+                if min(checks.values()) >= MIN_GROUP_MODEL_CAPACITY:
+                    return True
+            if not entries or (meta.get("pages") is not None and page >= meta["pages"]):
+                break
+        return False
+
+    def write(self, account_id, desired):
+        response = self.client.put(account_tuning.ACCOUNT_PATH + str(account_id), desired)
+        if isinstance(response, dict) and response.get("code") not in (None, 0, 200):
+            raise APIError("主站拒绝账号调参")
+
+
+def tuning_group_samples(end, groups):
+    base, key = account_monitor._config()
+    read = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key).get
+    start = end - account_tuning.WINDOW
+    result = {}
+    for group in sorted(groups):
+        events = {}
+        identities = set()
+        total = None
+        for page in range(1, 41):
+            data = read(ENDPOINTS["logs"], {"page": page, "page_size": 500, "group_id": str(group),
+                                           "start_time": account_tuning.utc(start).isoformat(),
+                                           "end_time": account_tuning.utc(end).isoformat()})
+            if total is None:
+                total = data["total"]
+            if (not isinstance(data["items"], list) or type(total) is not int or not 0 <= total <= 20000
+                    or total != data["total"] or type(data["pages"]) is not int):
+                raise ValueError("试点分组请求日志分页不一致或超限")
+            for item in data["items"]:
+                row = normalize_log(item)
+                if str(row["group_id"]) != str(group) or not row["request_id"] or row["status"] not in ("error", "success"):
+                    raise ValueError("试点分组请求统计无法确认归属或最终结果")
+                stamp = row["ts"]
+                if stamp is None:
+                    raise ValueError("试点分组请求时间缺失")
+                identities.add((row["request_id"], stamp, row["status"], item.get("error_id")))
+                if start <= stamp < end:
+                    previous = events.get(row["request_id"])
+                    rank = (row["explicit_outcome"], stamp, row["status"] == "error")
+                    if previous is None or rank > previous[0]:
+                        events[row["request_id"]] = (rank, row, pick(item, "queue_duration_ms", "queue_wait_ms"))
+            if page >= data["pages"]:
+                break
+        else:
+            raise ValueError("试点分组请求日志分页未完成")
+        if len(identities) != total:
+            raise ValueError("试点分组请求日志分页不完整")
+
+        def tail(values):
+            numbers = [value for value in values if type(value) in (float, int) and math.isfinite(value) and value >= 0]
+            return quality.percentile(numbers, .95) if len(numbers) >= MIN_GROUP_SAMPLE else None
+
+        result[str(group)] = {"requests": len(events),
+                              "failures": sum(row["status"] == "error" for _, row, _ in events.values()),
+                              "p95": tail(row["duration_ms"] for _, row, _ in events.values()),
+                              "queue_p95": tail(queue for _, _, queue in events.values())}
+    return result
+
+
+MIN_GROUP_SAMPLE = account_tuning.MIN_GROUP_REQUESTS
+
+
+def tuning_cycle(stamp):
+    end = account_tuning.closed_window(stamp)
+    with tuning_write_lock:
+        state = account_tuner.read()
+    trial = state["trial"]
+    if trial:
+        if trial["phase"] != "observing":
+            return "待人工核对试调记录"
+        if end - account_tuning.WINDOW < trial["applied_at"]:
+            return "等待写入后的完整观察窗口"
+        samples = ()
+    else:
+        if state["window"] == end:
+            return "等待下一统计窗口"
+        samples = tuple(account_monitor.tuning_attempts(account_tuning.utc(window), TUNING_ACCOUNTS)
+                        for window in (end - account_tuning.WINDOW, end))
+    metrics = tuning_group_samples(end, TUNING_GROUPS)
+    backend = TuningBackend(Client(BASE_URL, TUNING_API_KEY), metrics)
+    with tuning_write_lock, store.rotation.lock:
+        # An operator may have taken over a trial while data was being collected.
+        if account_tuner.read()["trial"] == trial:
+            store.rotation.ensure_storage()
+            account_tuner.step(backend, end, samples, TUNING_ACCOUNTS, TUNING_GROUPS)
+            return ""
+        return "试调记录已变化，等待重新评估"
+
+
+def tuning_display(row, state, snapshot):
+    summary = dict(state["accounts"].get(str(row["id"]), {}))
+    sampled = snapshot.get("directory_started_at") or parse_time(snapshot.get("updated_at")) or 0
+    verified = summary.get("verified_at") or summary.get("changed_at") or 0
+    if not summary.get("current") or sampled > verified:
+        summary.update(current=account_tuning.parameters(row), verified_at=sampled, source="目录快照")
+    else:
+        summary.update(verified_at=verified, source="主站回读")
+    return {**summary, "hold": row["id"] in state["holds"]}
+
+
+def tuning_loop():
+    global tuning_status
+    if not TUNING_READY:
+        tuning_status = {**tuning_status, "error": "自动调参需要试点账号、分组、受限写入密钥及能读取完整成员关系的独立读取身份"}
+        return
+    while True:
+        try:
+            waiting = tuning_cycle(time.time())
+            tuning_status = {"waiting": waiting, "error": "",
+                             "last_evaluated_at": tuning_status["last_evaluated_at"] if waiting else now()}
+        except (RuntimeError, *account_monitor.CARD_STORE_ERRORS,
+                KeyError, ValueError, TypeError, AttributeError, EOFError, HTTPException) as exc:
+            # Report error categories only. Raw upstream exceptions may contain credentials.
+            reason = "上游采样返回业务错误" if type(exc) is RuntimeError else "采样、参数写入或回读失败"
+            tuning_status = {**tuning_status, "waiting": "", "error": f"{reason}（{type(exc).__name__}），下轮重试"}
+            try:
+                with tuning_write_lock:
+                    account_tuner.expire_unobserved_trial(time.time())
+            except (*account_monitor.CARD_STORE_ERRORS, ValueError, KeyError, TypeError):
+                pass
+        time.sleep(900)
+
+
 def recovery_loop() -> None:
     while True:
         started = time.monotonic()
@@ -2605,7 +2897,20 @@ def begin_schedule_change(client, account_id, row, operation_id, desired, member
         return reserve_pause()
 
 
-def account_schedule(account_id, actor, *, expected=None, desired=None, operation_id=None, acknowledge=None):
+def account_schedule(account_id, actor, **options):
+    if TUNING_ENABLED:
+        with tuning_write_lock, store.rotation.lock:
+            status, result = _account_schedule(account_id, actor, **options)
+            if account_id in TUNING_ACCOUNTS:
+                try:
+                    result["tuning_hold"] = account_id in account_tuner.read()["holds"]
+                except account_monitor.CARD_STORE_ERRORS:
+                    result["tuning_hold"] = None
+            return status, result
+    return _account_schedule(account_id, actor, **options)
+
+
+def _account_schedule(account_id, actor, *, expected=None, desired=None, operation_id=None, acknowledge=None):
     """Serialize local decisions across workers. Only the explicit change path can dispatch a POST."""
     path = f"/api/v1/admin/accounts/{account_id}"
     operation_id = operation_id or (secrets.token_hex(16) if desired is not None else None)
@@ -2645,6 +2950,8 @@ def account_schedule(account_id, actor, *, expected=None, desired=None, operatio
                 if row["schedulable"] != bool(pending["desired"]) and not acknowledge:
                     return 200, schedule_pending(account_id, pending, row["schedulable"])
                 state = account_monitor.update_account(row, publish=False)
+                if TUNING_ENABLED and account_id in TUNING_ACCOUNTS and pending["desired"] == 0:
+                    account_tuner.hold(account_id)
                 schedule_journal.finish(account_id, pending["id"], state)
                 audit("acknowledged" if acknowledge else "verified", pending["id"])
                 return 200, {**state, "outcome": "verified", "operation_id": pending["id"],
@@ -2659,6 +2966,15 @@ def account_schedule(account_id, actor, *, expected=None, desired=None, operatio
             if desired == expected:
                 return 200, {**observe(row), "outcome": "verified"}
             try:
+                if TUNING_ENABLED and desired is False:
+                    if TUNING_READY and (account_id in TUNING_ACCOUNTS or TUNING_GROUPS.intersection(group_ids_for(row))):
+                        with store.rotation.lock:
+                            store.rotation.ensure_storage()
+                            tuning_client = Client(BASE_URL, TUNING_API_KEY)
+                            authoritative = read_account(tuning_client, str(account_id))
+                            backend = TuningBackend(tuning_client, {})
+                            if not backend.full_groups_match(account_id, authoritative) or not backend.backups(account_id, authoritative):
+                                raise RotationConflict("无法确认该账号暂停后的逐模型备用容量")
                 intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired, membership_version)
             except RotationConflict as exc:
                 audit("capacity_blocked")
@@ -2683,6 +2999,8 @@ def account_schedule(account_id, actor, *, expected=None, desired=None, operatio
                     **state, "outcome": "rejected", "error": error, "schedule_revision": 2 * intent_seq + 1}
             except (APIError, HTTPException, OSError):
                 pass  # Only an authoritative account read may confirm this change.
+            if TUNING_ENABLED and account_id in TUNING_ACCOUNTS and desired is False:
+                account_tuner.hold(account_id)
             try:
                 row = read_schedule(client, path, account_id)
             except (APIError, HTTPException, OSError):
@@ -2820,7 +3138,17 @@ class Handler(BaseHTTPRequestHandler):
                         change = {**change, **observed}
                 row = {**row, **change}
             rows.append(row)
-        self.send_json(200, {**snapshot, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
+        review = None
+        if TUNING_ENABLED:
+            try:
+                tuning = account_tuner.read()
+                if can_schedule:
+                    review = account_tuner.review_ticket(tuning)
+                rows = [{**row, "tuning": tuning_display(row, tuning, snapshot)} if row["id"] in TUNING_ACCOUNTS
+                        else row for row in rows]
+            except (*account_monitor.CARD_STORE_ERRORS, ValueError):
+                notes.append("自动调参状态暂不可读取")
+        self.send_json(200, {**snapshot, "tuning_review": review, "tuning_health": tuning_status if TUNING_ENABLED else None, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
                              "schedule_store_error": schedule_error, "reset_cards_enabled": can_use,
                              "reset_card_operations": {k: v for k, v in card_operations.items() if int(k) in verified},
                              "private_access_partial": bool(statuses & {"deferred", "unavailable"}),
@@ -2900,7 +3228,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(400, {"error": "无效的前次用卡记录"})
                 status, result = reset_card_actions.prepare(int(cards[1]), actor, seen=seen)
             else:
-                status, result = account_monitor.query_reset_cards(int(cards[1]))
+                status, result = account_monitor.query_reset_cards(int(cards[1]), quota_sample_only=query.get("sample") == ["1"])
             return self.send_json(status, result)
         if parsed.path == "/health":
             health = store.health()
@@ -2977,6 +3305,35 @@ class Handler(BaseHTTPRequestHandler):
             print(json.dumps({**audit, "at": now(), "outcome": result["outcome"],
                               "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
+        if TUNING_ENABLED and parsed.path == "/api/tuning/close-review":
+            if not can_schedule_accounts(actor):
+                return self.send_json(403, {"error": "当前操作员未获授权核对调参"})
+            payload = self.read_write_payload()
+            if (set(payload) != {"account_id", "operation_id"} or type(payload["account_id"]) is not int
+                    or not isinstance(payload["operation_id"], str) or not re.fullmatch("[0-9a-f]{32}", payload["operation_id"])):
+                return self.send_json(400, {"error": "无效调参核对记录"})
+            try:
+                with tuning_write_lock:
+                    closed = account_tuner.close_review(payload["account_id"], payload["operation_id"], actor)
+            except account_monitor.CARD_STORE_ERRORS:
+                return self.send_json(503, {"error": "调参结案记录保存失败"})
+            return self.send_json(200 if closed else 409, {"closed": closed} if closed else {"error": "试调记录已变化，请刷新"})
+        resume_tuning = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,17})/tuning/resume", parsed.path)
+        if TUNING_ENABLED and resume_tuning:
+            account_id = int(resume_tuning[1])
+            if account_id not in TUNING_ACCOUNTS or not can_schedule_accounts(actor):
+                return self.send_json(403, {"error": "当前操作员未获授权恢复自动调参"})
+            if self.read_write_payload() != {}:
+                return self.send_json(400, {"error": "恢复自动调参不接受附加参数"})
+            try:
+                with tuning_write_lock:
+                    live = read_account(Client(BASE_URL, API_KEY), str(account_id))
+                    if (live.get("schedulable") is not True or schedule_journal.pending(account_id)
+                            or not account_tuner.resume(account_id, account_tuning.parameters(live))):
+                        return self.send_json(409, {"error": "请先核对主站参数并恢复账号调度"})
+            except (APIError, *account_monitor.CARD_STORE_ERRORS):
+                return self.send_json(503, {"error": "暂时无法核对账号调参状态"})
+            return self.send_json(200, {"resumed": True})
         schedule = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/schedulable", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and schedule:
             if not can_schedule_accounts(actor):
@@ -3128,5 +3485,7 @@ if __name__ == "__main__":
         with Server((BIND_HOST, PORT), Handler) as server:
             threading.Thread(target=recovery_loop, daemon=True, name="rotation-recovery").start()
             threading.Thread(target=poll_loop, daemon=True).start()
+            if TUNING_ENABLED:
+                threading.Thread(target=tuning_loop, daemon=True, name="account-tuning").start()
             print(f"Sub2API ops monitor listening on {BIND_HOST}:{PORT}", flush=True)
             server.serve_forever()

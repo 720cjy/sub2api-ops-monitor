@@ -133,6 +133,9 @@ tbody tr:hover { background: #edf3f9; }
 .reset-cards button { color: var(--hub-accent); background: transparent; border: 0; padding: 3px 0; text-decoration: underline; text-underline-offset: 2px; }
 .reset-cards [data-card-action="use"] { padding: 2px 6px; border: 1px solid var(--hub-line); border-radius: 4px; background: var(--hub-accent-bg); text-decoration: none; }
 .reset-cards button[aria-disabled="true"] { opacity: .65; cursor: default; }
+.reset-card-count { color: var(--hub-muted); }
+.tuning-status { white-space: normal; }
+.tuning-resume { margin-top: 3px; }
 .reset-cards output { flex-basis: 100%; color: var(--hub-muted); }
 .reset-cards output:empty { display: none; }
 #account-list :focus-visible { outline: 2px solid var(--hub-focus); outline-offset: 2px; }
@@ -174,6 +177,7 @@ tbody tr:hover { background: #edf3f9; }
   <section id="account-list" class="panel" aria-labelledby="account-list-title">
     <div class="panel-head">
       <div><h2 id="account-list-title" tabindex="-1">全部账号</h2><span class="meta" id="meta" role="status">正在读取账号快照…</span></div>
+      <div><small id="tuning-health" role="status"></small> <button type="button" id="tuning-review" hidden></button></div>
       <div class="filters">
         <input id="search" placeholder="搜索名称、邮箱或 IP" aria-label="搜索账号">
         <select id="group-filter" aria-label="筛选分组"><option value="">全部分组</option></select>
