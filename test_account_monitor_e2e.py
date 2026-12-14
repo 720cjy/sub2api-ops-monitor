@@ -71,7 +71,7 @@ class SyntheticAPI(ThreadingHTTPServer):
 
     def accounts(self):
         return [{"id": i, "name": name, "status": "active", "platform": "openai", "type": "oauth",
-                 "schedulable": self.schedulable[i],
+                 "schedulable": self.schedulable[i], "priority": i - 21,
                  "group_ids": [4], "extra": {"codex_7d_used_percent": 43},
                  "credentials": {"email": f"fixture{i}@example.invalid", "refresh_token": PRIVATE_FIELD}}
                 for i, name in ((21, "Fixture active"), (22, "Fixture paused"))]
@@ -218,10 +218,11 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
             "OPS_MONITOR_PORT": str(port), "OPS_MONITOR_BIND_HOST": "127.0.0.1",
             "SUB2API_BASE_URL": f"http://127.0.0.1:{upstream.server_port}", "SUB2API_ADMIN_API_KEY": upstream.key,
             "OPS_AUDIT_PROXY_SECRET": proxy_secret, "OPS_ACCOUNT_MONITOR_ENABLED": str(feature),
-            "OPS_ACCOUNT_OVERLOAD_ENABLED": str(overload),
             "AUTO_ROTATION_STATE_FILE": str(Path(temp) / "rotation.json"), "AUTO_ROTATION_ENABLED": "false",
             "POLL_INTERVAL_SECONDS": "5",
         }
+        if overload is not None:
+            config["OPS_ACCOUNT_OVERLOAD_ENABLED"] = str(overload)
         if schedule_key:
             upstream.schedule_key = schedule_key
             config["OPS_ACCOUNT_SCHEDULING_API_KEY"] = schedule_key
@@ -356,8 +357,76 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertIn("use_token", json.loads(prepared[2]))
             self.assertFalse(upstream.write_log)
 
+    def test_tuning_button_requires_operator_csrf_and_current_version_and_survives_restart(self):
+        from account_monitor import ResetCardActions
+        from account_tuning import Tuning
+
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            ledger = ResetCardActions(Path(directory) / "rotation.json.reset-cards.sqlite3",
+                                      f"http://127.0.0.1:{upstream.server_port}")
+            tuner = Tuning(ledger)
+            tuner.set_running(False, 0, "initial")
+            config = dict(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                          scheduling_operators=IDENTITY["X-Ops-Operator"], tuning_accounts="21")
+            with running_monitor(**config) as (base, _):
+                operator = account_write_headers(base)
+                viewer = {**operator, "X-Ops-Operator": "viewer"}
+                logs = base + "/api/tuning/logs"
+                switch = base + "/api/tuning/control"
+                status = base + "/api/status"
+                self.assertEqual(fetch(logs)[0], 403)
+                self.assertEqual(fetch(logs + "?page=-2", headers=operator)[0], 400)
+                _, headers, raw = fetch(status, headers=operator)
+                self.assertTrue(json.loads(raw)["tuning"]["can_control"])
+                view = fetch(status, headers={**viewer, "If-None-Match": headers["ETag"]})
+                self.assertFalse(json.loads(view[2])["tuning"]["can_control"])
+                start = {"version": 1, "running": True}
+                for denied in (IDENTITY, viewer, {**operator, "Origin": "https://example.invalid"}):
+                    self.assertEqual(fetch(switch, headers=denied, data=start)[0], 403)
+                for bad in ({"running": 1, "version": 1}, {"running": True, "version": True}, {**start, "actor":"x"}):
+                    self.assertEqual(fetch(switch, headers=operator, data=bad)[0], 400)
+                self.assertEqual(fetch(switch, headers=operator, data=start)[0], 200)
+                self.assertEqual(fetch(switch, headers=operator, data=start)[0], 409)
+                self.assertEqual(fetch(switch, headers=operator, data={"running":False, "version":2})[0], 200)
+                self.assertEqual(fetch(switch, headers=operator, data=start)[0], 409)
+                self.assertNotIn("actor", fetch(logs, headers=viewer)[2])
+                entries = json.loads(fetch(logs, headers=operator)[2])["rows"]
+                self.assertEqual([row["kind"] for row in entries], ["pause", "start", "pause"])
+                self.assertEqual(entries[0]["actor"], IDENTITY["X-Ops-Operator"])
+            with running_monitor(**config) as (base, _):
+                control = json.loads(fetch(base + "/api/status", headers=IDENTITY)[2])["tuning"]
+                self.assertFalse(control["running"])
+                self.assertEqual(control["version"], 3)
+            self.assertFalse(upstream.write_log)
+
+    def test_journal_hides_accounts_outside_the_current_successful_directory(self):
+        from account_monitor import ResetCardActions
+        from account_tuning import Tuning
+
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            ledger = ResetCardActions(Path(directory) / "rotation.json.reset-cards.sqlite3",
+                                      f"http://127.0.0.1:{upstream.server_port}")
+            tuner = Tuning(ledger)
+            for account in ("99", "21"):
+                tuner.save(tuner.read(), event=(account, {
+                    "kind": "adjust", "at": 1, "account_id": account,
+                    "previous": {"priority": 6, "concurrency": 6}, "target": {"priority": 2, "concurrency": 6},
+                    "reviewer": PRIVATE_FIELD}))
+            with running_monitor(upstream=upstream, state_dir=directory, overload=False) as (base, _):
+                auth = account_write_headers(base)
+                logs = base + "/api/tuning/logs"
+                raw = fetch(logs, headers=auth)[2]
+                self.assertNotIn(PRIVATE_FIELD, raw)
+                recent, hidden = json.loads(raw)["rows"]
+                self.assertEqual(recent["account_name"], "Fixture active")
+                self.assertEqual(hidden, {"kind": "hidden", "at": 1})
+                upstream.accounts_down = True
+                refresh = json.loads(fetch(base + "/api/refresh", headers=auth, data={})[2])
+                self.assertEqual(refresh["sources"]["accounts"]["state"], "error")
+                self.assertEqual(json.loads(fetch(logs, headers=auth)[2])["rows"], [hidden, hidden])
+
     def test_modes_and_cached_metrics(self):
-        with running_monitor(scheduling=False) as (base, upstream):
+        with running_monitor(scheduling=False, overload=None) as (base, upstream):
             for path in ("/", "/accounts", "/api/status", "/api/accounts"):
                 self.assertEqual(fetch(base + path)[0], 403, path)
             self.assertEqual(upstream.calls["ops/account-availability"], 0)
@@ -369,6 +438,9 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             status, _, ops = fetch(base + "/api/status", headers=IDENTITY)
             self.assertEqual(status, 200)
             self.assertTrue(json.loads(ops)["connected"])
+            self.assertEqual(json.loads(ops)["account_stats"]["priorities"],
+                             [{"priority": 0, "count": 1}, {"priority": 1, "count": 1}])
+            self.assertFalse(json.loads(ops)["tuning"]["can_control"])
             for path in ("/dispatch/", "/usage/", "/import/", "/api/reset-cards", "/api/use-reset-card"):
                 self.assertEqual(fetch(base + path, headers=IDENTITY)[0], 404, path)
             self.assertEqual(fetch(base + "/api/accounts/refresh", headers=IDENTITY, data={})[0], 403)

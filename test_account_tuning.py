@@ -50,6 +50,91 @@ class TuningTests(unittest.TestCase):
         self.assertIsNone(self.tuner.read()["trial"])
         self.trial()
         self.assertEqual(self.backend.write.call_count, 2)
+        log = tuning.Tuning(self.ledger).journal(1)
+        self.assertEqual(log["total"], 2)
+        revert, change = log["rows"]
+        self.assertEqual([revert["kind"], change["kind"]], ["restore", "adjust"])
+        self.assertEqual(change["previous"], revert["target"])
+        self.assertEqual(change["target"], revert["previous"])
+        self.assertEqual(change["sample"], OVERLOADED)
+        self.assertEqual(change["decision"], "severe")
+        self.assertEqual(change["verified_at"], self.end + 120)
+        self.assertEqual(revert["verified_at"], self.clock)
+
+    def test_priority_distribution_includes_paused_zero_unknown_and_numeric_order(self):
+        result = app.priority_distribution([{"priority": 10}, {"priority": 2}, {"priority": 0},
+                                            {"priority": 2, "schedulable": False}, {"priority": True},
+                                            {"priority": -5}, {}, {"priority": "3"}])
+        self.assertEqual(result, [{"priority": 0, "count": 1}, {"priority": 2, "count": 2},
+                                  {"priority": 10, "count": 1}, {"priority": None, "count": 4}])
+
+    def test_journal_is_bounded_paged_and_site_specific(self):
+        with patch.object(tuning, "JOURNAL_LIMIT", 23):
+            for v in range(26):
+                self.assertTrue(self.tuner.set_running(bool(v % 2), v, str(v)))
+        self.assertEqual(self.tuner.journal(1)["total"], 23)
+        self.assertEqual(len(self.tuner.journal(1)["rows"]), 20)
+        self.assertEqual([e["actor"] for e in self.tuner.journal(20)["rows"]], ["5", "4", "3"])
+        other = tuning.Tuning(account_monitor.ResetCardActions(self.ledger.database, "other"))
+        self.assertEqual(other.journal(1)["rows"], [])
+
+    def test_journal_failure_prevents_dispatch_and_rolls_back_state(self):
+        with patch.object(self.tuner, "_record", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.trial()
+            with self.assertRaises(OSError):
+                self.tuner.set_running(False, 0, "test")
+        self.backend.write.assert_not_called()
+        state = self.tuner.read()
+        self.assertIsNone(state["trial"])
+        self.assertNotIn("paused", state)
+
+    def test_paused_cycle_does_not_sample_or_reverse_and_stale_samples_cannot_dispatch(self):
+        self.enterContext(patch.object(tuning.time, "time", side_effect=lambda: self.clock))
+        self.trial()
+        self.assertTrue(self.tuner.set_running(False, 0, "a"))
+        self.verify_trial(dict(HEALTHY_GROUP, failures=100))
+        self.backend.write.assert_called_once()
+        self.assertEqual(self.tuner.read()["trial"]["phase"], "observing")
+        def toggle(*_):
+            self.assertTrue(self.tuner.set_running(False, 2, "b"))
+            self.assertTrue(self.tuner.set_running(True, 3, "b"))
+            return {}
+        with (patch.object(app, "account_tuner", self.tuner), patch.object(self.tuner, "step") as step,
+              patch.object(app, "tuning_group_samples", side_effect=toggle) as collect):
+            self.assertEqual(app.tuning_cycle(self.clock), "已暂停")
+            collect.assert_not_called()
+            self.assertFalse(self.tuner.set_running(True, 0, "a"))
+            self.assertTrue(self.tuner.set_running(True, 1, "a"))
+            self.assertIn("放弃", app.tuning_cycle(self.clock))
+            step.assert_not_called()
+
+    def test_resume_after_observation_timeout_requires_review_instead_of_stale_rollback(self):
+        self.trial()
+        self.tuner.set_running(False, 0, "ops")
+        with patch.object(tuning.time, "time", return_value=self.clock + tuning.TRIAL_TIMEOUT + tuning.LAG):
+            self.assertTrue(self.tuner.set_running(True, 1, "ops"))
+        self.verify_trial(dict(HEALTHY_GROUP, failures=200))
+        self.backend.write.assert_called_once()
+        self.assertEqual(self.tuner.read()["trial"]["phase"], "review")
+        entry = self.tuner.journal(1)["rows"][-1]
+        self.assertIn("暂停期间", entry["review_reason"])
+        self.assertIn("verified_at", entry)
+
+    def test_tuning_control_interrupts_sampling_without_stopping_daily_metrics(self):
+        from threading import Event
+        signal = Event()
+        signal.set()
+        with (patch.object(account_monitor, "_config", return_value=("http://127.0.0.1", "test")),
+              patch.object(account_monitor, "_get", return_value={"total": 0}) as read,
+              patch.object(app, "tuning_wakeup", signal)):
+            with self.assertRaises(InterruptedError):
+                account_monitor.tuning_attempts(tuning.utc(self.end), self.pilot, cancel=signal)
+            with self.assertRaises(InterruptedError):
+                app.tuning_group_samples(self.end, self.groups)
+            read.assert_not_called()
+            account_monitor._DailyOverloadReader(None, "", "").get("/daily")
+            read.assert_called_once()
 
     def test_rollback_threshold_is_exact_across_different_window_volumes(self):
         baseline = dict(HEALTHY_GROUP, requests=1000, failures=10)
@@ -86,12 +171,17 @@ class TuningTests(unittest.TestCase):
             self.trial()
         fresh = tuning.Tuning(self.ledger)
         self.assertEqual(fresh.read()["trial"]["phase"], "unknown")
+        self.assertNotIn("verified_at", fresh.journal(1)["rows"][0])
         fresh.step(self.backend, self.end + WINDOW, (), self.pilot, self.groups)
         self.backend.write.assert_called_once()
         self.assertFalse(fresh.resume(21, {"concurrency": 9, "priority": 9}))
         self.assertFalse(fresh.resume(21, self.settings))
         ticket = fresh.review_ticket(fresh.read())
         self.assertTrue(fresh.close_review(21, ticket["operation_id"], "operator"))
+        closed = fresh.journal(1)["rows"]
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(closed[0]["reviewer"], "operator")
+        self.assertNotIn("verified_at", closed[0])
         self.assertTrue(fresh.resume(21, self.settings))
         self.assertFalse(fresh.read()["accounts"]["21"]["pending"])
 
@@ -169,7 +259,7 @@ class TuningTests(unittest.TestCase):
             if len(statuses) == 2:
                 raise StopLoop()
         with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=True, account_tuner=self.tuner,
-                            tuning_status={"last_evaluated_at":None}), patch.object(app, "tuning_cycle", side_effect=[RuntimeError(), ""]), patch.object(app.time, "sleep", side_effect=wait):
+                            tuning_status={"last_evaluated_at":None}), patch.object(app, "tuning_cycle", side_effect=[RuntimeError(), ""]), patch.object(app.tuning_wakeup, "wait", side_effect=wait):
             with self.assertRaises(StopLoop):
                 app.tuning_loop()
         self.assertIn("业务错误", statuses[0]["error"])

@@ -843,14 +843,17 @@ def _label(value):
 class _DailyOverloadReader:
     """Pace the success and failure collectors against the same upstream quota."""
 
-    def __init__(self, opener, base, key):
+    def __init__(self, opener, base, key, *, cancel=None):
         self.opener, self.base, self.key = opener, base, key
+        self.cancel = cancel
         self.deadline = time.monotonic() + OVERLOAD_STATS_TIMEOUT
         self.next_request = 0.0
         self.lock = threading.Lock()
 
     def _wait_for_slot(self):
         while True:
+            if self.cancel is not None and self.cancel.is_set():
+                raise InterruptedError('调参开关已变化，停止采样')
             with self.lock:
                 now = time.monotonic()
                 if max(now, self.next_request) >= self.deadline:
@@ -864,7 +867,10 @@ class _DailyOverloadReader:
                     if resume >= self.deadline:
                         raise TimeoutError('管理接口共享读取预算已用完')
                     delay = resume - now
-            time.sleep(delay)
+            if self.cancel is None:
+                time.sleep(delay)
+            else:
+                self.cancel.wait(delay)
 
     @staticmethod
     def _retry_after(headers):
@@ -1146,11 +1152,11 @@ def _daily_overload(opener, base, key, end, account_ids):
     return end.isoformat(), by_account
 
 
-def tuning_attempts(end, account_ids):
+def tuning_attempts(end, account_ids, *, cancel=None):
     """Use the 503 monitor's attribution and API budget for a closed three-hour window."""
     base, key = _config()
     opener = _opener()
-    read = _DailyOverloadReader(opener, base, key).get
+    read = _DailyOverloadReader(opener, base, key, cancel=cancel).get
     successes = _overload_successes(opener, base, key, end, account_ids, read=read, hours=3)
     failures = _overload_failures(opener, base, key, end, read=read, hours=3)
     return {
@@ -1256,7 +1262,7 @@ def _collect():
                  for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
     warnings = []
     sampled = datetime.now(timezone.utc)
-    overload_enabled = os.getenv('OPS_ACCOUNT_OVERLOAD_ENABLED', 'false').strip().lower() == 'true'
+    overload_enabled = os.getenv('OPS_ACCOUNT_OVERLOAD_ENABLED', 'true').strip().lower() == 'true'
     if not directory:
         return {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': [], 'total': 0,
                 'directory_started_at': directory_started, 'overload_503_enabled': overload_enabled, 'overload_503_pending': False}
