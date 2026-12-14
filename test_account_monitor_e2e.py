@@ -399,6 +399,32 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertEqual(control["version"], 3)
             self.assertFalse(upstream.write_log)
 
+    def test_journal_hides_accounts_outside_the_current_successful_directory(self):
+        from account_monitor import ResetCardActions
+        from account_tuning import Tuning
+
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            ledger = ResetCardActions(Path(directory) / "rotation.json.reset-cards.sqlite3",
+                                      f"http://127.0.0.1:{upstream.server_port}")
+            tuner = Tuning(ledger)
+            for account in ("99", "21"):
+                tuner.save(tuner.read(), event=(account, {
+                    "kind": "adjust", "at": 1, "account_id": account,
+                    "previous": {"priority": 6, "concurrency": 6}, "target": {"priority": 2, "concurrency": 6},
+                    "reviewer": PRIVATE_FIELD}))
+            with running_monitor(upstream=upstream, state_dir=directory, overload=False) as (base, _):
+                auth = account_write_headers(base)
+                logs = base + "/api/tuning/logs"
+                raw = fetch(logs, headers=auth)[2]
+                self.assertNotIn(PRIVATE_FIELD, raw)
+                recent, hidden = json.loads(raw)["rows"]
+                self.assertEqual(recent["account_name"], "Fixture active")
+                self.assertEqual(hidden, {"kind": "hidden", "at": 1})
+                upstream.accounts_down = True
+                refresh = json.loads(fetch(base + "/api/refresh", headers=auth, data={})[2])
+                self.assertEqual(refresh["sources"]["accounts"]["state"], "error")
+                self.assertEqual(json.loads(fetch(logs, headers=auth)[2])["rows"], [hidden, hidden])
+
     def test_modes_and_cached_metrics(self):
         with running_monitor(scheduling=False, overload=None) as (base, upstream):
             for path in ("/", "/accounts", "/api/status", "/api/accounts"):

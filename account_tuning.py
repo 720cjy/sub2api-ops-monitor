@@ -144,16 +144,25 @@ class Tuning:
     def save(self, state, *, event=None):
         with self.ledger._db() as db:
             self._save(db, state)
+            trial = state.get("trial")
+            if trial and trial.get("event") and trial["phase"] == "review":
+                record = {**trial["event"], "review_reason": state["accounts"][str(trial["id"])]["reason"]}
+                self._record(db, trial["operation_id"], record)
             if event:
                 self._record(db, *event)
 
     def set_running(self, running, version, actor):
         """Under tuning_write_lock, reject stale controls even across a pause/resume pair."""
         state = self.read()
-        if state.get("control_version", 0) != version or state.get("paused", False) != running:
+        current = not state.get("paused", False)
+        if state.get("control_version", 0) != version or current == running:
             return False
         state.update(paused=not running, control_version=version + 1)
-        event = {"kind": "start" if running else "pause", "at": time.time(), "actor": actor}
+        stamp = time.time()
+        if running:
+            # An old baseline cannot justify an automatic rollback after a long pause.
+            self._expire(state, stamp, "暂停期间试点观察已超时，待人工核对")
+        event = {"kind": "start" if running else "pause", "at": stamp, "actor": actor}
         self.save(state, event=(secrets.token_hex(16), event))
         return True
 
@@ -212,12 +221,18 @@ class Tuning:
         self.save(state)
         return True
 
-    def expire_unobserved_trial(self, stamp):
-        state = self.read()
+    @staticmethod
+    def _expire(state, stamp, reason):
         trial = state["trial"]
         if trial and trial["phase"] == "observing" and stamp >= trial["applied_at"] + TRIAL_TIMEOUT + LAG:
             trial["phase"] = "review"
-            state["accounts"][str(trial["id"])].update(reason="试点回读采样无法完成，待人工核对", pending=True)
+            state["accounts"][str(trial["id"])].update(reason=reason, pending=True)
+            return True
+        return False
+
+    def expire_unobserved_trial(self, stamp):
+        state = self.read()
+        if self._expire(state, stamp, "试点回读采样无法完成，待人工核对"):
             self.save(state)
 
     def dispatch(self, backend, state, trial, desired, final_phase):

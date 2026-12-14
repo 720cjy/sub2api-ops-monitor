@@ -90,6 +90,7 @@ class TuningTests(unittest.TestCase):
         self.assertNotIn("paused", state)
 
     def test_paused_cycle_does_not_sample_or_reverse_and_stale_samples_cannot_dispatch(self):
+        self.enterContext(patch.object(tuning.time, "time", side_effect=lambda: self.clock))
         self.trial()
         self.assertTrue(self.tuner.set_running(False, 0, "a"))
         self.verify_trial(dict(HEALTHY_GROUP, failures=100))
@@ -107,6 +108,33 @@ class TuningTests(unittest.TestCase):
             self.assertTrue(self.tuner.set_running(True, 1, "a"))
             self.assertIn("放弃", app.tuning_cycle(self.clock))
             step.assert_not_called()
+
+    def test_resume_after_observation_timeout_requires_review_instead_of_stale_rollback(self):
+        self.trial()
+        self.tuner.set_running(False, 0, "ops")
+        with patch.object(tuning.time, "time", return_value=self.clock + tuning.TRIAL_TIMEOUT + tuning.LAG):
+            self.assertTrue(self.tuner.set_running(True, 1, "ops"))
+        self.verify_trial(dict(HEALTHY_GROUP, failures=200))
+        self.backend.write.assert_called_once()
+        self.assertEqual(self.tuner.read()["trial"]["phase"], "review")
+        entry = self.tuner.journal(1)["rows"][-1]
+        self.assertIn("暂停期间", entry["review_reason"])
+        self.assertIn("verified_at", entry)
+
+    def test_tuning_control_interrupts_sampling_without_stopping_daily_metrics(self):
+        from threading import Event
+        signal = Event()
+        signal.set()
+        with (patch.object(account_monitor, "_config", return_value=("http://127.0.0.1", "test")),
+              patch.object(account_monitor, "_get", return_value={"total": 0}) as read,
+              patch.object(app, "tuning_wakeup", signal)):
+            with self.assertRaises(InterruptedError):
+                account_monitor.tuning_attempts(tuning.utc(self.end), self.pilot, cancel=signal)
+            with self.assertRaises(InterruptedError):
+                app.tuning_group_samples(self.end, self.groups)
+            read.assert_not_called()
+            account_monitor._DailyOverloadReader(None, "", "").get("/daily")
+            read.assert_called_once()
 
     def test_rollback_threshold_is_exact_across_different_window_volumes(self):
         baseline = dict(HEALTHY_GROUP, requests=1000, failures=10)

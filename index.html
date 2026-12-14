@@ -19,14 +19,17 @@
 .tuning-strip button{position:static;transform:none;white-space:nowrap;font-weight:600}
 .tuning-strip button:disabled{opacity:.65;cursor:not-allowed}
 #tuning-message{display:block;color:var(--amber)}
-#priorities{display:flex;gap:5px;flex-wrap:wrap;font-size:13px;margin-top:9px;font-variant-numeric:tabular-nums}
-#priorities span{background:var(--hub-subtle);border-radius:5px;padding:3px 6px;overflow-wrap:anywhere}
+#priorities,#priorities .levels{display:flex;gap:4px;flex-wrap:wrap;font-size:12px;margin-top:8px;font-variant-numeric:tabular-nums}
+#priorities span{background:var(--hub-subtle);border-radius:5px;padding:3px 4px;overflow-wrap:anywhere}
+#priorities details{width:100%}
+#priorities summary{cursor:pointer;color:var(--blue)}
 #priorities b{color:var(--blue)}
 .legacy-records{border-top:1px solid var(--line)}
 .legacy-records summary,#rotation-board>p{font-size:13px;padding:12px 18px;margin:0;color:var(--muted)}
 .legacy-records summary,#rotation-board a{cursor:pointer;color:var(--blue)}
 #journal-body td{white-space:normal;overflow-wrap:anywhere;max-width:250px}
 #journal-body small{display:block;margin-top:4px;color:var(--muted)}
+#journal-body .event-date{display:block}
 .pager{flex-wrap:wrap}
 </style><link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script></head><body><aside class="hub-nav">
   <span class="hub-brand">Sub2API 工作台</span>
@@ -123,9 +126,12 @@ function activeRows(active) {
 function pageRows(list,key){const total=Math.max(1,Math.ceil((list||[]).length/pageSize));if(pageState[key]>total)pageState[key]=total;const page=pageState[key];const start=(page-1)*pageSize;const info=$(key+'-page-info');const prev=$(key+'-prev');const next=$(key+'-next');if(info)info.textContent=`第 ${list.length?page:0} / ${total} 页 · 共 ${list.length} 条`;const input=$(key+'-page-input');if(input){input.max=String(total);input.value=String(list.length?page:1)}if(prev)prev.disabled=page<=1;if(next)next.disabled=page>=total;return (list||[]).slice(start,start+pageSize)}function jumpPage(key){if(key==="logs")return readLogPage(Number($('logs-page-input').value));const input=$(key+'-page-input');const value=Math.max(1,Number(input?.value)||1);pageState[key]=Math.floor(value);render()}function logRows(list){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="${x.status==='success'?'good':x.status==='error'?'bad':'warn'}">${text(x.status)}<br><span class="muted">${text(x.status_code)}</span></td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${text(x.account_name)}<br><span class="muted">#${text(x.account_id)}</span></td><td>${text(x.group_name)}<br><span class="muted">#${text(x.group_id)}</span></td><td class="time-duration ${durationClass(x.first_token_ms,'first')}">${x.stream===true?duration(x.first_token_ms):'—'}</td><td class="time-duration ${durationClass(x.duration_ms,'total',x.completion_tokens)}">${duration(x.duration_ms)}</td><td>${x.stream===true?'是':'—'}</td></tr>`).join(''):`<tr><td colspan="8" class="empty">暂无记录</td></tr>`}function changePage(key,delta){if(key==="logs")return readLogPage(logPage+delta);pageState[key]=Math.max(1,(pageState[key]||1)+delta);render()}
 function renderProductionAccounts(stats = {}) {
   const priorities = stats.priorities;
-  $('priorities').innerHTML = priorities?.length ? priorities.map(({priority, count}) =>
-    '<span>'+(priority == null ? '未知' : 'P'+esc(priority))+' · <b>'+esc(count)+'</b> 个</span>'
-  ).join('') : Array.isArray(priorities) ? '暂无账号' : '—';
+  const levels = (priorities || []).map(({priority, count}) =>
+    '<span>'+(priority == null ? '未知' : 'P'+esc(priority))+' · <b>'+esc(count)+'</b> 个</span>');
+  const expanded = document.querySelector('#priorities details')?.open;
+  const extra = levels.length > 4 ? '<details'+(expanded ? ' open' : '')+'><summary>其余 '+
+    (levels.length-4)+' 档</summary><div class="levels">'+levels.slice(4).join('')+'</div></details>' : '';
+  $('priorities').innerHTML = levels.length ? levels.slice(0, 4).join('')+extra : priorities ? '暂无账号' : '—';
   const known = Number.isInteger(stats.scheduling_on);
   $('production-count').textContent = known ? stats.scheduling_on + ' / ' + stats.total : '—';
   const notes = [];
@@ -163,9 +169,9 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === false ? '自动调参已暂停' :
     tuning.running == null && tuning.readonly ? '自动调参未就绪' : '自动调参已启用'];
   if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
-  if (tuning.error || (tuning.running && tuning.waiting) || (tuning.running == null && tuning.waiting))
+  if (tuning.error || (tuning.running !== false && tuning.waiting))
     status.push(tuning.error || tuning.waiting);
-  if (tuning.readonly && !tuning.error) status.push(tuning.readonly);
+  if (tuning.enabled && tuning.readonly && !tuning.error) status.push(tuning.readonly);
   if (rotation.storage_error) status.push('旧版恢复记录异常：' + rotation.storage_error);
   const pending = new Set([...(rotation.pending || []), ...(rotation.active || [])].map(x => x.key)).size;
   $('legacy-count').textContent = pending ? '（待处理 '+pending+' 个）' : '';
@@ -188,6 +194,10 @@ $('tuning-toggle').onclick = async () => {
   try {
     const response = await opsPost('/api/tuning/control', {redirect:'manual', cache:'no-store',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({running, version:tuning.version})});
+    if (response.type === 'opaqueredirect' || response.status === 401) {
+      clearDashboardAccess();
+      return;
+    }
     const result = await response.json();
     if (!response.ok) throw Error(result.error || '请刷新并核对开关状态');
     if (state.tuning && result.version >= state.tuning.version)
@@ -223,7 +233,8 @@ function journalRow(row) {
     esc(sample.overloaded)+'</small><small>窗口截至 '+time(row.window)+'</small>' : '';
   const change = key => before[key] === after[key] ? text(before[key])+'（不变）' : text(before[key])+' → '+text(after[key]);
   const result = row.verified_at ? '回读确认' : row.reviewed_at ? '未确认写入' : '<span class="warn">待核对</span>';
-  const review = row.reviewed_at ? '<small>人工已结案 '+esc(row.reviewer)+' '+time(row.reviewed_at)+'</small>' : '';
+  const review = row.reviewed_at ? '<small>人工已结案 '+esc(row.reviewer)+' '+time(row.reviewed_at)+'</small>' :
+    row.review_reason ? '<small class="warn">'+esc(row.review_reason)+'</small>' : '';
   return start+'<td>'+text(row.account_name)+'<small>#'+text(row.account_id)+'</small></td><td>'+
     (restore ? '回滚 · ' : '')+action+'</td><td>'+change('priority')+'</td><td>'+change('concurrency')+
     '</td><td>'+evidence+details+'</td><td>'+result+review+'</td></tr>';
@@ -237,7 +248,11 @@ async function loadJournal(page = journalPage) {
     const response = await fetch('/api/tuning/logs?page='+page, {cache:'no-store', redirect:'manual'});
     if (generation !== journalGeneration) return;
     if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
+      ++statusGeneration;
       clearDashboardAccess();
+      $('errors').textContent = '访问已失效，请重新登录后刷新';
+      document.querySelector('.actions > .button')?.classList.remove('loading');
+      document.querySelector('.wrap')?.classList.remove('loading');
       return;
     }
     if (!response.ok) throw Error('暂时无法读取升降级日志，请刷新重试');

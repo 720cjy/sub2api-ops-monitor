@@ -2174,7 +2174,7 @@ def tuning_group_samples(end, groups):
     result = {}
     for group in sorted(groups):
         # Each group has its own deadline; all readers share the process-wide request budget.
-        reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key)
+        reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key, cancel=tuning_wakeup)
         result[str(group)] = tuning_group_sample(end, group, reader.get)
     return result
 
@@ -2253,7 +2253,7 @@ def tuning_cycle(stamp):
     else:
         if state["window"] == end:
             return "等待下一统计窗口"
-        samples = tuple(account_monitor.tuning_attempts(account_tuning.utc(window), TUNING_ACCOUNTS)
+        samples = tuple(account_monitor.tuning_attempts(account_tuning.utc(window), TUNING_ACCOUNTS, cancel=tuning_wakeup)
                         for window in (end - account_tuning.WINDOW, end))
     metrics = tuning_group_samples(end, TUNING_GROUPS)
     with tuning_write_lock, store.rotation.lock:
@@ -2891,18 +2891,21 @@ class Handler(BaseHTTPRequestHandler):
                 result = account_tuner.journal(int(pages[0]))
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError):
                 return self.send_json(503, {"error": "调参记录暂不可读"})
-            names = store.account_names
+            with store.lock:
+                names = store.account_names if store.value["sources"]["accounts"]["state"] == "ok" else {}
+            authorized = can_schedule_accounts(actor)
             for row in result["rows"]:
-                if not can_schedule_accounts(actor):
+                if not authorized:
                     row.pop("actor", None)
                     row.pop("reviewer", None)
-                if "account_id" in row:
-                    if row["account_id"] not in names:
-                        stamp = row["at"]
-                        row.clear()
-                        row.update(kind="hidden", at=stamp)
-                    else:
-                        row["account_name"] = names[row["account_id"]]
+                if "account_id" not in row:
+                    continue
+                if row["account_id"] in names:
+                    row["account_name"] = names[row["account_id"]]
+                else:
+                    stamp = row["at"]
+                    row.clear()
+                    row.update(kind="hidden", at=stamp)
             return self.send_json(200, sanitize(result))
         if parsed.path == "/api/quality":
             return self.send_json(200, store.quality_snapshot())
@@ -2996,7 +2999,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "无效调参核对记录"})
             try:
                 with tuning_write_lock:
-                    closed = account_tuner.close_review(payload["account_id"], payload["operation_id"], actor)
+                    closed = account_tuner.close_review(payload["account_id"], payload["operation_id"], redact_text(actor))
             except account_monitor.CARD_STORE_ERRORS:
                 return self.send_json(503, {"error": "调参结案记录保存失败"})
             return self.send_json(200 if closed else 409, {"closed": closed} if closed else {"error": "试调记录已变化，请刷新"})

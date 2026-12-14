@@ -128,6 +128,9 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.doesNotMatch(logRow(2, 2), /优先级降级/);
   assert.match(logRow(3, 2, {kind:'restore'}), /回滚 · 优先级升级/);
   assert.match(logRow(3, 2, {reviewed_at:1}), /未确认写入.*人工已结案/);
+  assert.match(logRow(3, 2, {verified_at:1,review_reason:'观察超时'}), /回读确认.*观察超时/);
+  vm.runInContext('renderProductionAccounts({priorities:Array.from({length:10},(_,priority)=>({priority,count:2}))})',context);
+  assert.match(get('priorities').innerHTML, /P3 .*<details>.*其余 6 档.*P9 /);
   assert.equal(get('tuning-toggle').disabled,true);
   let finishPage;
   const pendingPage = new Promise(resolve => { finishPage = resolve; });
