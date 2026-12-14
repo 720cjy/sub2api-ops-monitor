@@ -16,6 +16,8 @@ BACKUP_RPM = 8
 MIN_GROUP_REQUESTS = 100
 LAG = 120
 TRIAL_TIMEOUT = 2 * WINDOW
+JOURNAL_LIMIT = 5000
+JOURNAL_PAGE_SIZE = 20
 ACCOUNT_PATH = "/api/v1/admin/accounts/"
 
 
@@ -112,9 +114,48 @@ class Tuning:
         db.execute("""INSERT INTO account_tuning_state(site,state) VALUES(?,?)
             ON CONFLICT(site) DO UPDATE SET state=excluded.state""", (self.ledger.site, json.dumps(state)))
 
-    def save(self, state):
+    @staticmethod
+    def _journal_schema(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS tuning_journal (
+            seq INTEGER PRIMARY KEY, site TEXT NOT NULL, ref TEXT NOT NULL, record TEXT NOT NULL,
+            UNIQUE(site, ref))""")
+        db.execute("CREATE INDEX IF NOT EXISTS tuning_by_site ON tuning_journal(site, seq)")
+
+    def _record(self, db, ref, event):
+        self._journal_schema(db)
+        db.execute("""INSERT INTO tuning_journal(site,ref,record) VALUES(?,?,?)
+            ON CONFLICT(site,ref) DO UPDATE SET record=excluded.record""",
+                   (self.ledger.site, ref, json.dumps(event)))
+        db.execute("""DELETE FROM tuning_journal WHERE site=? AND seq <= (
+            SELECT seq FROM tuning_journal WHERE site=? ORDER BY seq DESC LIMIT 1 OFFSET ?)""",
+                   (self.ledger.site, self.ledger.site, JOURNAL_LIMIT))
+
+    def journal(self, page):
+        with self.ledger._db() as db:
+            self._journal_schema(db)
+            db.execute("BEGIN")
+            total = db.execute("SELECT COUNT(*) FROM tuning_journal WHERE site=?", (self.ledger.site,)).fetchone()[0]
+            page = max(1, min(page, (total + JOURNAL_PAGE_SIZE - 1) // JOURNAL_PAGE_SIZE))
+            rows = db.execute("""SELECT record FROM tuning_journal WHERE site=?
+                ORDER BY seq DESC LIMIT ? OFFSET ?""",
+                              (self.ledger.site, JOURNAL_PAGE_SIZE, (page - 1) * JOURNAL_PAGE_SIZE))
+            return {"page": page, "total": total, "rows": [json.loads(row[0]) for row in rows]}
+
+    def save(self, state, *, event=None):
         with self.ledger._db() as db:
             self._save(db, state)
+            if event:
+                self._record(db, *event)
+
+    def set_running(self, running, version, actor):
+        """Under tuning_write_lock, reject stale controls even across a pause/resume pair."""
+        state = self.read()
+        if state.get("control_version", 0) != version or state.get("paused", False) != running:
+            return False
+        state.update(paused=not running, control_version=version + 1)
+        event = {"kind": "start" if running else "pause", "at": time.time(), "actor": actor}
+        self.save(state, event=(secrets.token_hex(16), event))
+        return True
 
     @staticmethod
     def review_ticket(state):
@@ -136,6 +177,7 @@ class Tuning:
         ticket = self.review_ticket(state)
         if not ticket or (ticket["account_id"], ticket["operation_id"]) != (account_id, operation_id):
             return False
+        event = state["trial"].get("event")
         state["trial"] = None
         state["holds"] = sorted(set(state["holds"]) | {account_id})
         summary = state["accounts"].setdefault(str(account_id), {})
@@ -147,6 +189,9 @@ class Tuning:
             db.execute("INSERT INTO tuning_reviews VALUES(?,?,?,?,?,?)",
                        (self.ledger.site, operation_id, account_id, actor, time.time(), json.dumps(ticket)))
             self._save(db, state)
+            if event:
+                event.update(reviewed_at=time.time(), reviewer=actor)
+                self._record(db, operation_id, event)
         return True
 
     def hold(self, account_id):
@@ -184,7 +229,16 @@ class Tuning:
         action = "恢复调参前参数" if final_phase == "restored" else "应用自动调参"
         summary.update(reason=f"{action}结果待核对", pending=True,
                        target=desired, previous=trial["after"] if final_phase == "restored" else trial["before"])
-        self.save(state)
+        # Only normalized parameters and aggregate evidence belong in the log.
+        # Commit the intent with the trial; readback updates the same row.
+        event = trial["event"] = {
+            "at": backend.now(), "account_id": str(account_id),
+            "kind": "restore" if final_phase == "restored" else "adjust",
+            "previous": summary["previous"], "target": desired,
+            "decision": summary.get("decision"), "sample": summary.get("sample"),
+            "window": summary.get("window"),
+        }
+        self.save(state, event=(trial["operation_id"], event))
         # A timeout may have applied the change. Only an authoritative read
         # that shows the desired values may clear this pending state.
         changed = {key: value for key, value in desired.items() if value != summary["previous"][key]}
@@ -198,11 +252,14 @@ class Tuning:
             state["trial"] = None
         else:
             trial.update(phase=final_phase, applied_at=backend.now())
-        self.save(state)
+        event["verified_at"] = verified_at
+        self.save(state, event=(trial["operation_id"], event))
 
     def step(self, backend, end, windows, pilot, groups):
         """Called with Monitor mutation serialization after reading closed-window samples."""
         state = self.read()
+        if state.get("paused"):
+            return
         trial = state["trial"]
         if trial:
             if trial["phase"] != "observing":

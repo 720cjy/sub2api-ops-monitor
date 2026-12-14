@@ -24,7 +24,9 @@
     .quality-table .watch{color:var(--amber)}
     .quality-table .good{color:var(--green)}
     .quality-filters{display:flex;gap:10px;margin:0 0 14px;flex-wrap:wrap}
-    .quality-filters select{border:1px solid var(--line);border-radius:7px;background:#0d1728;color:var(--text);padding:8px}
+    .quality-filters select{border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);padding:8px;max-width:100%}
+    .quality-filters label{min-width:0}
+    #quality-panel :is(.quality-intro,.quality-summary,.quality-filters,#quality-note){margin:12px 16px}
   `;
   document.head.appendChild(style);
 
@@ -51,10 +53,24 @@
       <th>账号</th><th>模型 / 条件</th><th>窗口 / 账号尝试</th><th>稳定性 / 尝试失败率</th>
       <th>首字耗时 P95</th><th>端到端输出 TPS</th><th>速度状态与依据</th>
     </tr></thead><tbody id="quality-rows"></tbody></table></div>
+    <div class="pager">
+      <button id="quality-prev" disabled>上一页</button>
+      <span id="quality-info" class="page-info" aria-live="polite"></span>
+      <label class="page-jump">跳转 <input id="quality-page" type="number" min="1" value="1" disabled></label>
+      <button id="quality-go" disabled>确定</button>
+      <button id="quality-next" disabled>下一页</button>
+    </div>
   `;
   tabs.parentElement.appendChild(panel);
 
   let latest = null;
+  const pageSize = 20;
+  let page = 1;
+  const prev = panel.querySelector('#quality-prev');
+  const next = panel.querySelector('#quality-next');
+  const jump = panel.querySelector('#quality-page');
+  const go = panel.querySelector('#quality-go');
+  const info = panel.querySelector('#quality-info');
   const modelSelect = panel.querySelector('#quality-model');
   const stateSelect = panel.querySelector('#quality-state');
   const render = () => {
@@ -62,7 +78,16 @@
     const rows = latest.rows.filter(row =>
       (!modelSelect.value || row.model === modelSelect.value) &&
       (!stateSelect.value || row.state === stateSelect.value));
-    panel.querySelector('#quality-rows').innerHTML = rows.length ? rows.map(row => {
+    const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+    page = Math.max(1, Math.min(pages, page));
+    prev.disabled = page === 1;
+    next.disabled = page === pages;
+    jump.disabled = go.disabled = pages === 1;
+    jump.max = pages;
+    jump.value = page;
+    info.textContent = '第 '+page+' / '+pages+' 页 · 每页 20 条 · 共 '+rows.length+' 条';
+    const visible = rows.slice((page - 1) * pageSize, page * pageSize);
+    panel.querySelector('#quality-rows').innerHTML = visible.length ? visible.map(row => {
       const m = row.metrics;
       const failures = Object.values(m.errors || {}).reduce((sum, count) => sum + count, 0);
       const stateClass = row.state === '疑似低质量' ? 'low' : row.state === '待观察' ? 'watch' : row.state === '正常' ? 'good' : '';
@@ -82,13 +107,26 @@
       </tr>`;
     }).join('') : '<tr><td colspan="7">没有符合筛选条件的账号</td></tr>';
   };
-  modelSelect.addEventListener('change', render);
-  stateSelect.addEventListener('change', render);
+  function changePage(target) {
+    if (!latest) return;
+    page = Math.floor(Number(target) || 1);
+    render();
+    panel.scrollIntoView({block:'start'});
+  }
+  prev.onclick = () => changePage(page - 1);
+  next.onclick = () => changePage(page + 1);
+  go.onclick = () => changePage(jump.value);
+  jump.onkeydown = event => { if (event.key === 'Enter') changePage(jump.value); };
+  modelSelect.addEventListener('change', () => changePage(1));
+  stateSelect.addEventListener('change', () => changePage(1));
 
   let generation = 0;
   function clearQuality(message) {
     ++generation;
     latest = null;
+    page = jump.value = 1;
+    info.textContent = '';
+    prev.disabled = next.disabled = go.disabled = jump.disabled = true;
     for (const id of ['quality-floor','quality-summary','quality-note','quality-rows'])
       panel.querySelector('#'+id).replaceChildren();
     modelSelect.replaceChildren(new Option('全部模型', ''));
@@ -137,6 +175,7 @@
       const models = [...new Set(latest.rows.map(row => row.model).filter(model => model !== '—'))].sort();
       modelSelect.innerHTML = '<option value="">全部模型</option>' + models.map(model => `<option value="${escapeHtml(model)}">${escapeHtml(model)}</option>`).join('');
       modelSelect.value = models.includes(selected) ? selected : '';
+      if (selected && !modelSelect.value) page = 1;
       render();
     } catch (error) {
       if (current !== generation) return;

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from itertools import chain
 import fcntl
 import ipaddress
@@ -53,6 +54,7 @@ SCHEDULING_OPERATORS = {name.strip() for name in os.getenv("OPS_ACCOUNT_SCHEDULI
 schedule_journal = account_monitor.ScheduleJournal(reset_card_actions)
 account_tuner = account_tuning.Tuning(reset_card_actions)
 tuning_write_lock = threading.Lock()
+tuning_wakeup = threading.Event()
 TUNING_ENABLED = ACCOUNT_MONITOR_ENABLED and account_tuning.configured()
 TUNING_ACCOUNTS = account_tuning.ids("OPS_ACCOUNT_TUNING_ACCOUNT_IDS", 16) if TUNING_ENABLED else frozenset()
 TUNING_GROUPS = account_tuning.ids("OPS_ACCOUNT_TUNING_GROUP_IDS", 8) if TUNING_ENABLED else frozenset()
@@ -116,6 +118,15 @@ def can_reset_cards(actor: str) -> bool:
 def can_schedule_accounts(actor: str) -> bool:
     return (ACCOUNT_SCHEDULING_ENABLED and (not SCHEDULING_API_KEY or SCHEDULING_API_KEY.startswith("adm_sc_"))
             and account_operator_allowed(actor, SCHEDULING_OPERATORS))
+
+
+def priority_distribution(accounts):
+    counts = Counter()
+    for account in accounts:
+        priority = account.get("priority")
+        counts[priority if type(priority) is int and priority >= 0 else None] += 1
+    return [{"priority": level, "count": counts[level]}
+            for level in sorted(counts, key=lambda n: (n is None, n))]
 
 
 def atomic_group_path_ready() -> bool:
@@ -1826,6 +1837,7 @@ class Store:
             quarantined = {str(item["account_id"]) for item in rotation["active"]} & account_map.keys()
             known = [row["schedulable"] for row in account_map.values() if type(row.get("schedulable")) is bool]
             account_stats = {"scheduling_on": sum(known), "scheduling_unknown": len(account_map) - len(known),
+                             "priorities": priority_distribution(account_map.values()),
                              "production": len(account_map) - len(quarantined), "total": len(account_map), "quarantined": len(quarantined)}
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
             with self.lock:
@@ -2229,6 +2241,8 @@ def tuning_cycle(stamp):
     end = account_tuning.closed_window(stamp)
     with tuning_write_lock:
         state = account_tuner.read()
+    if state.get("paused"):
+        return "已暂停"
     trial = state["trial"]
     if trial:
         if trial["phase"] != "observing":
@@ -2242,11 +2256,14 @@ def tuning_cycle(stamp):
         samples = tuple(account_monitor.tuning_attempts(account_tuning.utc(window), TUNING_ACCOUNTS)
                         for window in (end - account_tuning.WINDOW, end))
     metrics = tuning_group_samples(end, TUNING_GROUPS)
-    backend = TuningBackend(Client(BASE_URL, TUNING_API_KEY), metrics)
     with tuning_write_lock, store.rotation.lock:
         # An operator may have taken over a trial while data was being collected.
-        if account_tuner.read()["trial"] == trial:
+        current = account_tuner.read()
+        if current.get("paused") or current.get("control_version") != state.get("control_version"):
+            return "调参开关已变化，放弃本轮采样"
+        if current["trial"] == trial:
             store.rotation.ensure_storage()
+            backend = TuningBackend(Client(BASE_URL, TUNING_API_KEY), metrics)
             account_tuner.step(backend, end, samples, TUNING_ACCOUNTS, TUNING_GROUPS)
             return ""
         return "试调记录已变化，等待重新评估"
@@ -2263,29 +2280,58 @@ def tuning_display(row, state, snapshot):
     return {**summary, "hold": row["id"] in state["holds"]}
 
 
+def tuning_controls(actor):
+    if not TUNING_ENABLED:
+        return {"can_control": False, "readonly": "服务端未启用自动调参"}
+    if not TUNING_READY:
+        return {"can_control": False, "readonly": "试点范围或调参密钥未配置完整"}
+    try:
+        state = account_tuner.read()
+    except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
+        return {"can_control": False, "readonly": "调参记录暂不可读"}
+    allowed = can_schedule_accounts(actor)
+    return {"running": not state.get("paused", False), "version": state.get("control_version", 0),
+            "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
+
+
+def change_tuning(running, version, actor):
+    global tuning_status
+    with tuning_write_lock:
+        if not account_tuner.set_running(running, version, redact_text(actor)):
+            return False
+        tuning_status = {**tuning_status, "error": "", "waiting": "等待完整采样" if running else "已暂停"}
+        tuning_wakeup.set()
+        return True
+
+
 def tuning_loop():
     global tuning_status
     if not TUNING_READY:
         tuning_status = {**tuning_status, "error": "自动调参需要试点账号、分组、受限写入密钥及能读取完整成员关系的独立读取身份"}
         return
     while True:
+        tuning_wakeup.clear()
         try:
             waiting = tuning_cycle(time.time())
-            tuning_status = {"waiting": waiting, "error": "",
-                             "last_evaluated_at": tuning_status["last_evaluated_at"] if waiting else now()}
+            with tuning_write_lock:
+                if not tuning_wakeup.is_set():
+                    tuning_status = {"waiting": waiting, "error": "",
+                                     "last_evaluated_at": tuning_status["last_evaluated_at"] if waiting else now()}
         except (RuntimeError, *account_monitor.CARD_STORE_ERRORS,
                 KeyError, ValueError, TypeError, AttributeError, EOFError, HTTPException) as exc:
             # Report error categories only. Raw upstream exceptions may contain credentials.
             reason = "上游采样返回业务错误" if type(exc) is RuntimeError else "采样、参数写入或回读失败"
             if isinstance(exc, TuningSampleError):
                 reason = str(exc)
-            tuning_status = {**tuning_status, "waiting": "", "error": f"{reason}（{type(exc).__name__}），下轮重试"}
             try:
                 with tuning_write_lock:
+                    if tuning_wakeup.is_set():
+                        continue
+                    tuning_status = {**tuning_status, "waiting": "", "error": f"{reason}（{type(exc).__name__}），下轮重试"}
                     account_tuner.expire_unobserved_trial(time.time())
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, KeyError, TypeError):
                 pass
-        time.sleep(900)
+        tuning_wakeup.wait(900)
 
 
 def recovery_loop() -> None:
@@ -2636,10 +2682,14 @@ class Handler(BaseHTTPRequestHandler):
             headers["Vary"] = "Accept-Encoding"
         self.send_bytes(status, body, "application/json; charset=utf-8", headers)
 
-    def send_status(self, query: dict[str, list[str]]) -> None:
+    def send_status(self, query: dict[str, list[str]], actor: str) -> None:
         start, end = query_number(query, "start"), query_number(query, "end")
         include_logs = query.get("logs") != ["paged"]
         tag, payload = store.snapshot(start, end, include_logs=include_logs)
+        payload["tuning"].update(tuning_controls(actor))
+        # The operator's permissions and the runtime switch change independently of polls.
+        control_tag = hashlib.sha256(json.dumps(payload["tuning"], sort_keys=True).encode()).hexdigest()[:16]
+        tag = tag[:-1] + '|' + control_tag + '"'
         if not include_logs:
             tag = tag[:-1] + '|paged"'
         if self.headers.get("If-None-Match") == tag:
@@ -2830,7 +2880,30 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 log_page_slots.release()
         if parsed.path == "/api/status":
-            return self.send_status(query)
+            return self.send_status(query, actor)
+        if parsed.path == "/api/tuning/logs":
+            pages = query.get("page", ["1"])
+            if len(pages) != 1 or not re.fullmatch(r"[1-9][0-9]{0,4}", pages[0]):
+                return self.send_json(400, {"error": "无效的日志页码"})
+            if not TUNING_ENABLED and not account_tuner.ledger.database.exists():
+                return self.send_json(200, {"page": 1, "total": 0, "rows": []})
+            try:
+                result = account_tuner.journal(int(pages[0]))
+            except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError):
+                return self.send_json(503, {"error": "调参记录暂不可读"})
+            names = store.account_names
+            for row in result["rows"]:
+                if not can_schedule_accounts(actor):
+                    row.pop("actor", None)
+                    row.pop("reviewer", None)
+                if "account_id" in row:
+                    if row["account_id"] not in names:
+                        stamp = row["at"]
+                        row.clear()
+                        row.update(kind="hidden", at=stamp)
+                    else:
+                        row["account_name"] = names[row["account_id"]]
+            return self.send_json(200, sanitize(result))
         if parsed.path == "/api/quality":
             return self.send_json(200, store.quality_snapshot())
         self.send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
@@ -2901,6 +2974,19 @@ class Handler(BaseHTTPRequestHandler):
             print(json.dumps({**audit, "at": now(), "outcome": result["outcome"],
                               "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
+        if parsed.path == "/api/tuning/control":
+            if not TUNING_ENABLED or not TUNING_READY or not can_schedule_accounts(actor):
+                return self.send_json(403, {"error": "服务端未就绪或当前操作员无调参权限"})
+            payload = self.read_write_payload()
+            if (set(payload) != {"running", "version"} or type(payload["running"]) is not bool
+                    or type(payload["version"]) is not int or payload["version"] < 0):
+                return self.send_json(400, {"error": "请提供有效的调参开关和版本"})
+            try:
+                if not change_tuning(payload["running"], payload["version"], actor):
+                    return self.send_json(409, {"error": "开关状态已变化，请刷新后核对"})
+            except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
+                return self.send_json(503, {"error": "调参开关保存失败，请刷新核对"})
+            return self.send_json(200, tuning_controls(actor))
         if TUNING_ENABLED and parsed.path == "/api/tuning/close-review":
             if not can_schedule_accounts(actor):
                 return self.send_json(403, {"error": "当前操作员未获授权核对调参"})
@@ -2955,7 +3041,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(status, result)
         if parsed.path == "/api/refresh":
             store.poll()
-            return self.send_status(query)
+            return self.send_status(query, actor)
         if parsed.path in ("/api/rotation/toggle", "/api/rotation/settings"):
             self.close_connection = True  # Retired endpoint ignores the request body.
             self.send_json(410, {"error": "静置调度已停用，请在运维监控查看并发与优先级策略"})

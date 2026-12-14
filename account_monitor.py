@@ -1256,7 +1256,7 @@ def _collect():
                  for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
     warnings = []
     sampled = datetime.now(timezone.utc)
-    overload_enabled = os.getenv('OPS_ACCOUNT_OVERLOAD_ENABLED', 'false').strip().lower() == 'true'
+    overload_enabled = os.getenv('OPS_ACCOUNT_OVERLOAD_ENABLED', 'true').strip().lower() == 'true'
     if not directory:
         return {'updated_at': sampled.isoformat(timespec='milliseconds'), 'accounts': [], 'total': 0,
                 'directory_started_at': directory_started, 'overload_503_enabled': overload_enabled, 'overload_503_pending': False}

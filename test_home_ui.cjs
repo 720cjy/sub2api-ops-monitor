@@ -39,6 +39,9 @@ test('the home page opens today’s request logs and still switches tabs and dat
     assert.deepEqual([...panels.keys()].filter(key => !panels.get(key).classList.contains('hidden')), [id]);
   }
   assertTab('logs');
+  assert.deepEqual(tabs.map(b => b.dataset.tab), ['upstream','request','logs','rotation-board','journal']);
+  assert.doesNotMatch(html, /本页请求成功率|success-rate/);
+  assert.match(html, /<details class="legacy-records">/);
 
   const urls = [];
   let finishToday;
@@ -87,7 +90,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   let logData = logs('current');
   let statusRequests = 0;
   const refreshed = {
-    ready:true, account_stats:{scheduling_on:2,total:5,scheduling_unknown:1},
+    ready:true, account_stats:{scheduling_on:2,total:5,scheduling_unknown:1,
+      priorities:[{priority:0,count:1},{priority:3,count:3},{priority:null,count:1}]},
     sources:{accounts:{state:'error',updated_at:new Date(now).toISOString()}, logs:{state:'error'}}
   };
   context.document.querySelector = selector => selector.startsWith('meta') ? {content:'fixture'} : null;
@@ -106,13 +110,25 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(statusRequests, 2);
   assert.equal(get('production-count').textContent, '2 / 5');
   assert.match(get('production-note').textContent, /状态未知 1 个.*账号清单沿用缓存/);
-  assert.equal(get('success-rate').textContent, '100.0%');
-  assert.match(get('success-rate-note').textContent, /明确结果的请求 1 条/);
+  assert.match(get('priorities').innerHTML, /P0 .*<b>1<\/b>.*P3 .*<b>3<\/b>.*未知 .*<b>1<\/b>/);
+  const priorities = get('priorities').innerHTML;
   logData = {...logData, source:'request'};
   await vm.runInContext('readLogPage(1)', context);
   vm.runInContext('render()', context);
-  assert.equal(get('success-rate').textContent, '—');
-  assert.match(get('success-rate-note').textContent, /仅返回错误日志/);
+  assert.equal(get('priorities').innerHTML, priorities);
+  assert.match(get('logs-page-info').textContent, /仅请求错误/);
+  const logRow = (before, after, extra = {}) => {
+    context.row = {kind:'adjust', account_name:'<script>',account_id:'21',
+      previous:{priority:before,concurrency:6}, target:{priority:after,concurrency:2}, ...extra};
+    return vm.runInContext('journalRow(row)', context);
+  };
+  assert.match(logRow(6, 2), /&lt;script&gt;.*优先级升级.*6 → 2.*待核对/);
+  assert.match(logRow(1, 3, {verified_at:1}), /优先级降级.*回读确认/);
+  assert.match(logRow(2, 2), /降并发.*2（不变）/);
+  assert.doesNotMatch(logRow(2, 2), /优先级降级/);
+  assert.match(logRow(3, 2, {kind:'restore'}), /回滚 · 优先级升级/);
+  assert.match(logRow(3, 2, {reviewed_at:1}), /未确认写入.*人工已结案/);
+  assert.equal(get('tuning-toggle').disabled,true);
   let finishPage;
   const pendingPage = new Promise(resolve => { finishPage = resolve; });
   context.fetch = async url => url.startsWith('/api/request-logs')
@@ -124,6 +140,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   await oldPage;
   assert.match(get('errors').innerHTML, /重新登录/);
   assert.equal(get('production-count').textContent, '—');
+  assert.equal(get('priorities').innerHTML, '—');
   assert.equal(get('logs-body').innerHTML, '');
   assert.deepEqual(events, ['ops-access-expired']);
 
