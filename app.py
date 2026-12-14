@@ -183,7 +183,7 @@ def redact_plain_text(text: str) -> str:
     if not text:
         return text
     # A narrower key may be a prefix of another configured credential.
-    credentials = (API_KEY, AUDIT_PROXY_SECRET, SCHEDULING_API_KEY, TUNING_API_KEY,
+    credentials = (API_KEY, AUDIT_PROXY_SECRET, SCHEDULING_API_KEY, account_monitor.RESET_CARD_WRITE_KEY, TUNING_API_KEY,
                    TUNING_MEMBERSHIP_KEY, WRITE_TOKEN)
     for secret in sorted(credentials, key=len, reverse=True):
         if secret:
@@ -2668,6 +2668,12 @@ class Handler(BaseHTTPRequestHandler):
                 can_schedule = False
                 schedule_error = "调度记录不可读取，暂时无法更改调度"
         can_use = can_reset_cards(actor)
+        if not ACCOUNT_RESET_CARDS_ENABLED:
+            card_readonly_reason = "服务端未开启重置卡写入"
+        elif not can_use:
+            card_readonly_reason = "当前登录身份未获用卡授权"
+        else:
+            card_readonly_reason = account_monitor.reset_card_writer_error()
         card_operations = {}
         store_error = ""
         if can_use:
@@ -2719,6 +2725,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {**snapshot, "tuning_review": review, "tuning_health": tuning_status if TUNING_ENABLED else None, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
                              "schedule_store_error": schedule_error, "scheduling_readonly_reason": readonly_reason or schedule_error,
                              "reset_cards_enabled": can_use,
+                             "reset_cards_readonly_reason": store_error or card_readonly_reason,
+                             "current_operator": redact_plain_text(actor),
                              "reset_card_operations": {k: v for k, v in card_operations.items() if int(k) in verified},
                              "private_access_partial": bool(statuses & {"deferred", "unavailable"}),
                              "verified_private_accounts": sorted(verified) if notes else [], "private_access_note": " · ".join(notes),

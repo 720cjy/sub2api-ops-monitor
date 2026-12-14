@@ -53,6 +53,13 @@ _daily_scope = None
 _daily_started = 0.0
 _reset_card_slots = threading.BoundedSemaphore(4)
 CARD_STORE_ERRORS = (sqlite3.Error, OSError)
+RESET_CARD_WRITE_KEY = os.getenv('OPS_ACCOUNT_RESET_CARDS_API_KEY', '').strip()
+
+
+def reset_card_writer_error():
+    if RESET_CARD_WRITE_KEY and not RESET_CARD_WRITE_KEY.startswith('adm_sc_'):
+        return '用卡写入密钥需要使用主站受限管理密钥'
+    return ''
 
 
 class _AdminReadMeter:
@@ -313,13 +320,15 @@ def _reset_card_shadow(account, *, scoped):
 
 
 def _consume_reset_card(account_id):
+    if error := reset_card_writer_error():
+        return 503, {'outcome': 'rejected', 'error': error}
     try:
         base, key = _config()
     except SnapshotUnavailable as exc:
         return 503, {'outcome': 'rejected', 'error': str(exc)}
     request = Request(f'{base}/api/v1/admin/openai/accounts/{account_id}/reset-quota', data=b'{}',
                       method='POST', headers={'Content-Type': 'application/json', 'Accept': 'application/json',
-                                              'x-api-key': key})
+                                              'x-api-key': RESET_CARD_WRITE_KEY or key})
     unknown = {'outcome': 'unknown', 'error': '用卡结果待确认，请先核对上游记录，避免重复扣卡'}
     try:
         note_admin_request()
@@ -654,6 +663,8 @@ class ResetCardActions:
         return 404, {'receipt_status': 'not_received', 'error': '未收到本次用卡提交'}
 
     def prepare(self, account_id, actor, *, seen=None):
+        if error := reset_card_writer_error():
+            return 503, {'error': error}
         status, result = query_reset_cards(account_id, for_use=True)
         if status != 200:
             return status, result

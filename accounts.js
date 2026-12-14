@@ -2,6 +2,7 @@
 
 let accounts=[], updated="", warning="", cacheSampled="";
 let scheduleReadonlyReason = "";
+let cardReadonlyReason = "";
 let schedulingEnabled = false, resetCardsEnabled = false, tuningReview = null;
 const schedulePending = new Set();
 const scheduleUncertain = new Map();
@@ -102,11 +103,11 @@ function resetCardControl(account) {
   if (!account.reset_cards_supported || !Number.isSafeInteger(account.id) || account.id <= 0) return '';
   const state = cardLookups.get(account.id);
   const useUnavailable = account.reset_card_shadow ? '影子账号共享母账号额度，请选择母账号用卡' :
-    !resetCardsEnabled ? '当前用卡操作不可用或未获授权' : '';
+    cardReadonlyReason || (!resetCardsEnabled ? '当前用卡操作不可用或未获授权' : '');
   return '<div class="reset-cards" data-card-count="'+account.id+'"><span class="reset-card-count">'+
     esc(cardCountLabel(state))+'</span><button type="button" data-card-action="use" data-account="'+account.id+
     '" aria-label="为'+esc(account.name)+'使用重置卡"'+
-    (useUnavailable ? ' disabled title="'+useUnavailable+'"' : '')+
+    (useUnavailable ? ' disabled title="'+esc(useUnavailable)+'"' : '')+
     ' aria-disabled="'+Boolean(useUnavailable || state?.pending || cardBlocked(state) || !spendableCount(state))+'">使用重置卡</button>'+
     '<button type="button" data-card-action="query" data-account="'+account.id+'" aria-label="'+esc(account.name)+
     ' 的重置卡查询" aria-disabled="'+Boolean(state?.pending)+'">重置卡查询</button>'+
@@ -354,7 +355,7 @@ el('rows').addEventListener('click', async event => {
   const account = accounts.find(row => row.id === id);
   const state = cardLookups.get(id) || {};
   if (!account?.reset_cards_supported || state.pending || (action !== 'query' && !resetCardsEnabled)) return;
-  if (action === 'use' && (account.reset_card_shadow || cardBlocked(state) || !spendableCount(state))) return;
+  if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || cardBlocked(state) || !spendableCount(state))) return;
   state.countRevision = (state.countRevision || 0) + 1;
   state.pending = true;
   state.querying = action === 'query';
@@ -386,7 +387,7 @@ el('rows').addEventListener('click', async event => {
     if (!response.ok) throw Error(result.error || '查询失败');
     state.message = cardSummary(result);
     setCardCount(state, result);
-    if (!resetCardsEnabled || cardBlocked(state) || !spendableCount(state)) return;
+    if (!resetCardsEnabled || cardReadonlyReason || cardBlocked(state) || !spendableCount(state)) return;
     if (!result.use_token || !/^[0-9a-f]{32}$/.test(result.operation_id)) {
       state.message = result.available_count === 0 && result.source === 'live'
         ? '当前可用 0 张，无法使用重置卡' : '暂时无法使用重置卡，请检查写入权限';
@@ -761,7 +762,7 @@ function render() {
   }
   el('meta').dataset.warning = String(Boolean(warning));
   el('meta').textContent = '显示 '+shown.length+' / '+accounts.length+' · 更新于 '+
-    sampleFormatter.format(Date.parse(updated))+' · 每小时自动刷新'+(schedulingEnabled?'':' · 调度只读'+(scheduleReadonlyReason?'（'+scheduleReadonlyReason+'）':''))+(warning?' · '+warning:'');
+    sampleFormatter.format(Date.parse(updated))+' · 每小时自动刷新'+(warning?' · '+warning:'');
 }
 
 function syncStatus() {
@@ -848,6 +849,13 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   showTuningControls(snapshot.tuning_health, snapshot.tuning_review);
   const previouslyAuthorized = resetCardsEnabled;
   resetCardsEnabled = snapshot.reset_cards_enabled === true;
+  cardReadonlyReason = snapshot.reset_cards_readonly_reason || snapshot.reset_card_store_error || '';
+  const access = el('action-access');
+  access.textContent = [snapshot.current_operator && '当前操作员 '+snapshot.current_operator,
+    schedulingEnabled ? '调度可操作' : '调度只读（'+(scheduleReadonlyReason || '未获授权')+'）',
+    resetCardsEnabled && !cardReadonlyReason ? '可使用重置卡' : '用卡只读（'+(cardReadonlyReason || '未获授权')+'）'
+  ].filter(Boolean).join(' · ');
+  access.hidden = false;
   if (previouslyAuthorized && !resetCardsEnabled) cardLookups.clear();
   privateAccessPartial = snapshot.private_access_partial === true;
   verifiedPrivateAccounts = new Set(snapshot.verified_private_accounts || []);
@@ -928,7 +936,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   }
   updated = snapshot.updated_at;
   warning = [snapshot.warning || (snapshot.stale ? '采集失败，正在显示上次快照' : ''),
-    snapshot.reset_card_store_error, snapshot.private_access_note].filter(Boolean).join(' · ');
+    snapshot.private_access_note].filter(Boolean).join(' · ');
   cacheSampled = snapshot.cache_sampled_at || '';
   overloadPending = snapshot.overload_503_pending === true;
   overloadEnabled = snapshot.overload_503_enabled === true;
@@ -959,6 +967,9 @@ function discardSnapshot(message, forgetAccess = false) {
   overloadEnabled = false;
   schedulingEnabled = false;
   resetCardsEnabled = false;
+  cardReadonlyReason = '';
+  el('action-access').textContent = '';
+  el('action-access').hidden = true;
   cardLookups.clear();
   queuedCardReads.clear();
   visibleCards.clear();

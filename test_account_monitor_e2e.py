@@ -169,8 +169,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        expected_key = (getattr(self.server, "schedule_key", self.server.key)
-                        if path.endswith("/schedulable") else self.server.key)
+        expected_key = (getattr(self.server, "schedule_key", self.server.key) if path.endswith("/schedulable")
+                        else getattr(self.server, "reset_key", self.server.key))
         if self.headers.get("x-api-key") != expected_key:
             return self.respond({}, 401)
         with self.server.lock:
@@ -206,7 +206,7 @@ def running_upstream(key=TEST_KEY):
 @contextmanager
 def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduling_operators=None,
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
-                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None):
+                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None, reset_key=None):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -225,6 +225,9 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
         if schedule_key:
             upstream.schedule_key = schedule_key
             config["OPS_ACCOUNT_SCHEDULING_API_KEY"] = schedule_key
+        if reset_key:
+            upstream.reset_key = reset_key
+            config["OPS_ACCOUNT_RESET_CARDS_API_KEY"] = reset_key
         if tuning_accounts is not None:
             config.update(OPS_ACCOUNT_TUNING_ENABLED="true", OPS_ACCOUNT_TUNING_ACCOUNT_IDS=tuning_accounts,
                           OPS_ACCOUNT_TUNING_GROUP_IDS="19", OPS_ACCOUNT_TUNING_API_KEY="adm_sc_fixture")
@@ -325,6 +328,9 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                     self.assertEqual(account_view["scheduling_readonly_reason"], "" if name == "team-schedule"
                                      else "当前登录身份未获调度授权")
                     self.assertEqual(account_view["reset_cards_enabled"], name == "team-card")
+                    self.assertEqual(account_view["current_operator"], name)
+                    self.assertEqual(account_view["reset_cards_readonly_reason"],
+                                     "" if name == "team-card" else "当前登录身份未获用卡授权")
                     self.assertEqual(fetch(cards, headers=auth)[0], 200)
                     if name != "team-card":
                         self.assertEqual(fetch(cards + "?prepare=1", headers=auth)[0], 403)
@@ -462,8 +468,23 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertEqual(fetch(path + "/use", headers=headers, data={"use_token": "synthetic"})[0], 403)
             self.assertFalse(upstream.write_log)
 
+    def test_invalid_card_writer_blocks_spending_but_preserves_card_lookup(self):
+        with running_monitor(overload=False, reset_cards=True, reset_card_operators="fixture-operator",
+                             key="adm_sc_synthetic", reset_key="invalid-fixture") as (base, upstream):
+            headers = account_write_headers(base)
+            view = json.loads(fetch(base + "/api/accounts", headers=headers)[2])
+            self.assertIn("受限管理密钥", view["reset_cards_readonly_reason"])
+            self.assertNotIn("invalid-fixture", json.dumps(view))
+            path = base + "/api/accounts/21/reset-cards"
+            upstream.reset_card_count = 1
+            self.assertEqual(json.loads(fetch(path, headers=headers)[2])["available_count"], 1)
+            code, _, raw = fetch(path + "?prepare=1", headers=headers)
+            self.assertEqual(code, 503)
+            self.assertNotIn("use_token", raw)
+            self.assertFalse(upstream.write_log)
+
     def test_authorized_reset_card_use_validates_operator_and_consumes_once(self):
-        with running_monitor(overload=False, key="adm_sc_synthetic", reset_cards=True,
+        with running_monitor(overload=False, key="adm_sc_synthetic", reset_key="adm_sc_fixture_card_writer", reset_cards=True,
                              reset_card_operators="fixture-operator,second-operator") as (base, upstream):
             path = base + "/api/accounts/21/reset-cards"
             headers = account_write_headers(base)
