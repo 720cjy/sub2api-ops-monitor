@@ -74,8 +74,22 @@ async function page({receipt = null, enabled = true, visibleOperation = null, on
     vm.runInContext('render()', context);
   }
   assert.match(html(), /使用重置卡/);
-  return {click, html, requests, refresh: (force=false) => vm.runInContext(force ? 'refreshAccounts(true)' : 'refreshAccounts()', context)};
+  return {click, html, requests, access: () => element('action-access').textContent,
+    refresh: (force=false) => vm.runInContext(force ? 'refreshAccounts(true)' : 'refreshAccounts()', context)};
 }
+
+test('live inventory and operator identity do not grant spending permission', async () => {
+  let reason = '服务端未开启重置卡写入';
+  const ui = await page({onList: () => ({current_operator:'fixture-user', scheduling_enabled:true,
+    reset_card_receipts_enabled:true, reset_cards_enabled:!reason, reset_cards_readonly_reason:reason})});
+  assert.match(ui.access(), /fixture-user.*调度可操作.*用卡只读（服务端未开启重置卡写入）/);
+  assert.match(ui.html(), /disabled title="服务端未开启重置卡写入"/);
+  await ui.click('use');
+  assert.ok(!ui.requests.some(([, url]) => url.includes('prepare=1') || url.endsWith('/use')));
+  reason = '';
+  await ui.refresh();
+  assert.match(ui.access(), /可使用重置卡/);
+});
 
 test('lost POST without a receipt keeps the recovery instructions despite denied quota read', async () => {
   const ui = await page();

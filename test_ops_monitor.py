@@ -932,9 +932,10 @@ class OpsRegressionTests(unittest.TestCase):
     def test_redacts_all_configured_operator_credentials_from_diagnostics(self):
         with patch.multiple(app, API_KEY="fixture-read", TUNING_MEMBERSHIP_KEY="fixture-read-full",
                             TUNING_API_KEY="fixture-tuning", SCHEDULING_API_KEY="fixture-scheduling",
-                            WRITE_TOKEN="fixture-form", AUDIT_PROXY_SECRET="fixture-proxy"):
+                            WRITE_TOKEN="fixture-form", AUDIT_PROXY_SECRET="fixture-proxy"), \
+                patch.object(app.account_monitor, "RESET_CARD_WRITE_KEY", "fixture-card-write"):
             values = (app.TUNING_MEMBERSHIP_KEY, app.SCHEDULING_API_KEY, app.TUNING_API_KEY,
-                      app.WRITE_TOKEN, app.AUDIT_PROXY_SECRET, app.API_KEY)
+                      app.WRITE_TOKEN, app.AUDIT_PROXY_SECRET, app.API_KEY, app.account_monitor.RESET_CARD_WRITE_KEY)
             self.assertEqual(app.sanitize({"detail": " ".join(values)}),
                              {"detail": " ".join(["[REDACTED]"] * len(values))})
 

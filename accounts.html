@@ -115,9 +115,8 @@ tbody tr:hover { background: #edf3f9; }
   .problem-link, .account-overview .stat { display: grid; justify-content: start; }
 }
 
-.scroll { max-height: 72vh; overflow: auto; }
-#account-table th { position: sticky; top: 0; z-index: 1; }
 #account-list .meta { display: block; }
+#action-access { margin: 0 12px 9px; overflow-wrap: anywhere; }
 #account-list .meta[data-warning="true"] { color: var(--hub-warning); }
 
 .schedule-cell, .status-cell { white-space: nowrap; }
@@ -190,6 +189,7 @@ tbody tr:hover { background: #edf3f9; }
         </select>
       </div>
     </div>
+    <p id="action-access" class="meta" hidden></p>
     <p id="schedule-notice" class="schedule-notice" role="status" hidden></p>
     <div class="quick-filters" aria-label="快捷筛选">
       <button type="button" class="quick-filter" data-quick-filter="quota-high" aria-pressed="false" title="近 7 天额度已用至少 90%">额度即将用完</button>
