@@ -170,6 +170,58 @@ class TuningTests(unittest.TestCase):
         for stamp, expected in [(self.clock-1,2),(self.clock+1,4)]:
             self.assertEqual(app.tuning_display(stale, state, {"directory_started_at":stamp})["current"]["concurrency"], expected)
 
+    def test_group_log_window_capacity(self):
+        stamp = tuning.utc(self.end - 15).isoformat()
+        for total, size in ((0, 100), (4001, 100), (50000, 100), (4001, 80), (50001, 100)):
+            seen = []
+            def read(path, query):
+                self.assertEqual(path, app.ENDPOINTS["logs"])
+                self.assertEqual(query["page_size"], 100)
+                number = query["page"]
+                seen.append(number)
+                offset = (number - 1) * size
+                items = [{"group_id": 19, "request_id": str(n), "created_at": stamp,
+                          "kind": "error" if n % 5 == 0 else "success", "duration_ms": 125,
+                          "queue_wait_ms": 8} for n in range(offset, min(total, offset + size))]
+                return {"page": number, "page_size": size, "pages": max(1, (total+size-1)//size),
+                        "total": total, "items": items}
+            with self.subTest(total=total, size=size):
+                if total > app.TUNING_GROUP_LOG_LIMIT:
+                    with self.assertRaisesRegex(ValueError, "50000"):
+                        app.tuning_group_sample(self.end, 19, read)
+                    self.assertEqual(seen, [1])
+                    continue
+                metrics = app.tuning_group_sample(self.end, 19, read)
+                self.assertEqual(metrics, {"requests": total, "failures": (total+4)//5,
+                                           "p95": 125 if total else None, "queue_p95": 8 if total else None})
+                self.assertEqual(seen, list(range(1, max(1, (total+size-1)//size)+1)))
+
+    def test_oversized_second_group_never_dispatches_first_group_results(self):
+        def read(_, query):
+            total = 0 if query["group_id"] == "19" else 50001
+            return {"total": total, "pages": 1, "items": []}
+        tuner = Mock()
+        tuner.read.return_value = {"trial": None, "window": None}
+        readers = [Mock(get=read), Mock(get=read)]
+        with patch.multiple(app, account_tuner=tuner, TUNING_GROUPS={19, 20}), \
+             patch.object(account_monitor, "_config", return_value=("https://example.invalid", "fixture")), \
+             patch.object(account_monitor, "_DailyOverloadReader", side_effect=readers) as make_reader, \
+             patch.object(account_monitor, "tuning_attempts", return_value={}):
+            with self.assertRaisesRegex(app.TuningSampleError, "超过 50000"):
+                app.tuning_cycle(self.clock)
+        self.assertEqual(make_reader.call_count, 2)
+        tuner.step.assert_not_called()
+
+    def test_changed_or_overlapping_group_pages_abort_sampling(self):
+        stamp = tuning.utc(self.end - 1).isoformat()
+        item = {"group_id": 19, "request_id": "one", "created_at": stamp, "kind": "success"}
+        first = {"page": 1, "page_size": 1, "pages": 2, "total": 2, "items": [item]}
+        for change in ({}, {"page": 1}, {"total": 3, "pages": 3}, {"items": []},
+                       {"items": [dict(item, group_id=20)]}):
+            second = {**first, "page": 2, **change}
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                app.tuning_group_sample(self.end, 19, Mock(side_effect=[first, second]))
+
     def test_group_pagination_gaps_are_rejected(self):
         request = {"request_id": "request", "group_id": 19, "kind": "success", "duration_ms": 20,
                    "created_at": tuning.utc(self.end - 15).isoformat()}
@@ -250,7 +302,10 @@ class TuningHttpTests(unittest.TestCase):
                         sample_at = tuning.utc(end - 5).isoformat()
                         rows = [{"group_id": 19, "request_id": str(index), "created_at": sample_at,
                                  "kind": "success", "duration_ms": 135} for index in range(120)]
-                        self.send_data({"items": rows, "pages": 1, "total": len(rows)})
+                        size = int(query["page_size"][0])
+                        number = int(query["page"][0])
+                        self.send_data({"items": rows[(number-1)*size:number*size], "pages": (len(rows)+size-1)//size,
+                                        "page": number, "page_size": size, "total": len(rows)})
                 elif url.path.endswith("/21"):
                     full = self.headers.get("x-api-key") == "fixture-read-key"
                     self.send_data({**account, "group_ids": all_groups if full else [19]})
