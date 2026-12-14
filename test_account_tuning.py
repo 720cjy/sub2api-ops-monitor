@@ -51,6 +51,19 @@ class TuningTests(unittest.TestCase):
         self.trial()
         self.assertEqual(self.backend.write.call_count, 2)
 
+    def test_rollback_threshold_is_exact_across_different_window_volumes(self):
+        baseline = dict(HEALTHY_GROUP, requests=1000, failures=10)
+        for failed, degraded in ((35, False), (36, True), (37, True)):
+            with self.subTest(failed=failed):
+                observed = dict(baseline, requests=1200, failures=failed)
+                self.assertIs(tuning.group_regression(baseline, observed), degraded)
+
+        self.backend.group_metrics.return_value = {"19": baseline}
+        self.trial()
+        self.verify_trial(dict(baseline, requests=1200, failures=36))
+        self.assertEqual(self.settings, {"concurrency": 4, "priority": 2})
+        self.assertIsNone(self.tuner.read()["trial"])
+
     def test_stable_account_steps_to_six_and_pending_trial_does_not_write_again(self):
         self.trial(HEALTHY)
         self.assertEqual(self.settings, {"concurrency": 6, "priority": 2})

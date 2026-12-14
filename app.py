@@ -180,7 +180,12 @@ def redact_text(value: Any, depth: int = 0) -> str:
 
 
 def redact_plain_text(text: str) -> str:
-    for secret in (API_KEY, AUDIT_PROXY_SECRET):
+    if not text:
+        return text
+    # A narrower key may be a prefix of another configured credential.
+    credentials = (API_KEY, AUDIT_PROXY_SECRET, SCHEDULING_API_KEY, TUNING_API_KEY,
+                   TUNING_MEMBERSHIP_KEY, WRITE_TOKEN)
+    for secret in sorted(credentials, key=len, reverse=True):
         if secret:
             text = text.replace(secret, "[REDACTED]")
     match = CREDENTIAL_ASSIGNMENT.search(text)
@@ -2565,7 +2570,10 @@ def request_log_page(client, start, end, number):
     total = meta.get("total")
     batch = rows(raw)
     if (total is None or total < 0 or meta.get("page", number) != number
-            or meta.get("page_size", LOG_PAGE_SIZE) != LOG_PAGE_SIZE or len(batch) > LOG_PAGE_SIZE):
+            or meta.get("page_size", LOG_PAGE_SIZE) != LOG_PAGE_SIZE):
+        raise APIError("主站返回了不完整的分页数据")
+    expected_rows = min(LOG_PAGE_SIZE, max(0, total - (number - 1) * LOG_PAGE_SIZE))
+    if len(batch) != expected_rows:
         raise APIError("主站返回了不完整的分页数据")
     fields = ("created_at", "status", "status_code", "account_id", "account_name", "group_id",
               "group_name", "platform", "model", "duration_ms", "first_token_ms", "completion_tokens", "stream")

@@ -85,7 +85,11 @@ function pageRows(list,key){const total=Math.max(1,Math.ceil((list||[]).length/p
 function renderProductionAccounts(stats = {}) {
   const known = Number.isInteger(stats.scheduling_on);
   $('production-count').textContent = known ? stats.scheduling_on + ' / ' + stats.total : '—';
-  $('production-note').textContent = stats.scheduling_unknown ? '状态未知 '+stats.scheduling_unknown+' 个' : '';
+  const notes = [];
+  if (stats.scheduling_unknown) notes.push('状态未知 '+stats.scheduling_unknown+' 个');
+  if (state.sources?.accounts?.state === 'error')
+    notes.push(state.sources.accounts.updated_at ? '账号清单沿用缓存' : '账号清单同步失败');
+  $('production-note').textContent = notes.join(' · ');
 }
 function renderSyncSources() {
   const sources = state.sources || {};
@@ -100,21 +104,16 @@ function renderSyncSources() {
   });
   const historyState = history.state || (history.loading ? 'loading' : 'waiting');
   items.push(`<span class="sync-source" title="${esc(history.label || '')}">历史回填 · ${titles[historyState]}</span>`);
-  $('sync-sources').innerHTML = items.join('');
   const needsHistory = timelineBounds().start < new Date().setHours(0, 0, 0, 0);
   const notes = [];
-  if (sources.accounts?.state === 'error') notes.push(sources.accounts.updated_at ? '账号清单沿用缓存' : '账号清单同步失败');
   if (needsHistory && historyState !== 'ok') notes.push(historyState === 'error'
     ? '历史回填失败，统计可能不完整'
     : historyState === 'partial' ? '历史请求日志缺失' : '历史尚未加载完整');
   if (state.retention_hours && timelineBounds().start < Date.now() - state.retention_hours * 3600000 - 60000) {
     notes.push('本实例仅保留最近 '+state.retention_hours+' 小时，所选区间覆盖不完整');
   }
-  $('production-note').textContent = notes.join(' · ');
-  $('success-rate-note').textContent = sources.logs?.state === 'unavailable'
-    ? '请求日志接口不可用'
-    : sources.logs?.state === 'error' ? '请求日志同步失败，统计基于缓存'
-    : needsHistory && historyState !== 'ok' ? '历史请求日志可能不完整' : '';
+  for (const note of notes) items.push('<span class="sync-source">'+esc(note)+'</span>');
+  $('sync-sources').innerHTML = items.join('');
 }
 function renderTuningStatus(tuning = {}, rotation = {}) {
   const status = [tuning.enabled ? '自动调参已启用' : '自动调参未启用'];
@@ -162,7 +161,8 @@ async function readLogPage(target, renew = false) {
   const {start, end} = logBounds;
   $('logs-page-info').textContent = '正在读取第 '+logPage+' 页';
   try {
-    const response = await fetch('/api/request-logs?start='+Math.floor(start)+'&end='+Math.floor(end)+'&page='+logPage, {cache:'no-store'});
+    const response = await fetch('/api/request-logs?start='+Math.floor(start)+'&end='+Math.floor(end)+'&page='+logPage, {cache:'no-store', redirect:'manual'});
+    if ([401, 403].includes(response.status) || response.type === 'opaqueredirect') throw Error('请求日志访问已失效，请重新登录');
     const data = await response.json();
     if (generation !== logGeneration) return;
     if (!response.ok) throw Error(data.error || '读取失败');
@@ -175,6 +175,8 @@ async function readLogPage(target, renew = false) {
     $('success-rate').textContent = data.source==='logs' && measured.length ?
       (100 * measured.filter(x=>x.status==='success').length / measured.length).toFixed(1)+'%' : '—';
     $('logs-page-info').textContent = '第 '+logPage+' / '+logPages+' 页 · '+(data.truncated?'展示最近 ':'共 ')+count+' 条'+(data.source==='request'?'（仅请求错误）':'');
+    $('success-rate-note').textContent = data.source === 'request' ? '仅返回错误日志，无法计算成功率'
+      : measured.length ? '本页有明确结果的请求 '+measured.length+' 条' : '本页没有已知结果的请求';
     $('logs-prev').disabled = logPage<=1;
     $('logs-next').disabled = logPage>=logPages;
     $('logs-page-input').value = logPage;
@@ -183,12 +185,33 @@ async function readLogPage(target, renew = false) {
     if (generation !== logGeneration) return;
     $('logs-page-info').textContent = error.message;
     $('logs-body').innerHTML = '';
+    $('success-rate-note').textContent = '本页读取失败';
     $('log-count').textContent = $('success-rate').textContent = '—';
   }
 }
+function clearDashboardAccess() {
+  state = {};
+  needsFullLoad = true;
+  render();
+  // Invalidate an outstanding log page before clearing its protected rows.
+  ++logGeneration;
+  logPage = logPages = 1;
+  logBounds = null;
+  $('logs-body').replaceChildren();
+  $('logs-prev').disabled = $('logs-next').disabled = true;
+  $('logs-page-input').max = $('logs-page-input').value = 1;
+  $('logs-page-info').textContent = '请重新登录后读取';
+  $('success-rate-note').textContent = '';
+  for (const id of ['request-count','upstream-count','log-count','success-rate']) $(id).textContent = '—';
+  document.dispatchEvent(new Event('ops-access-expired'));
+}
+let statusGeneration = 0, refreshingRange = null;
 function manualRefresh(){needsFullLoad=true;return loadData(true)}function statusQuery(full){if(full){const bounds=timelineBounds();return `/api/status?logs=paged&start=${Math.floor(bounds.start)}&end=${Math.floor(bounds.end)}`;}const start=Date.now()-30*60*1000;const end=Date.now();return `/api/status?logs=paged&start=${Math.floor(start)}&end=${Math.floor(end)}`}function recordKey(item){return String(item.id||item.request_id||[item.created_at,item.account_id,item.group_id,item.model,item.duration_ms,item.first_token_ms].join('|'))}function mergeRecords(previous,incoming){const merged=new Map((previous||[]).map(item=>[recordKey(item),item]));for(const item of incoming||[])merged.set(recordKey(item),item);return [...merged.values()].sort((a,b)=>(Date.parse(b.created_at||'')||0)-(Date.parse(a.created_at||'')||0))}async function loadData(refresh = false) {
-  if (logPage === 1 || refresh) readLogPage(logPage, logPage === 1);
   const rangeVersion = timelineVersion;
+  if (refreshingRange === rangeVersion) return;
+  if (refresh) refreshingRange = rangeVersion;
+  const generation = ++statusGeneration;
+  if (logPage === 1 || refresh) readLogPage(logPage, logPage === 1);
   let full = needsFullLoad;
   const button = document.querySelector('.actions > .button');
   const wrap = document.querySelector('.wrap');
@@ -199,7 +222,11 @@ function manualRefresh(){needsFullLoad=true;return loadData(true)}function statu
       const query = statusQuery(fullRange);
       const response = refresh
         ? await opsPost(query.replace('/api/status', '/api/refresh'), {cache:'no-store'})
-        : await fetch(query, {cache:'no-store'});
+        : await fetch(query, {cache:'no-store', redirect:'manual'});
+      if (!refresh && ([401, 403].includes(response.status) || response.type === 'opaqueredirect')) {
+        if (generation === statusGeneration) clearDashboardAccess();
+        throw Error('访问已失效，请重新登录后刷新');
+      }
       if (!response.ok) {
         if (refresh) throw new Error((await response.json()).error || '刷新失败');
         throw new Error('状态接口 HTTP '+response.status);
@@ -207,11 +234,11 @@ function manualRefresh(){needsFullLoad=true;return loadData(true)}function statu
       return response.json();
     };
     let incoming = await fetchStatus(full);
-    if (rangeVersion !== timelineVersion) return;
+    if (generation !== statusGeneration) return;
     if (!full && incoming.history?.state !== state.history?.state && ['ok','partial','error'].includes(incoming.history?.state)) {
       full = true;
       incoming = await fetchStatus(full);
-      if (rangeVersion !== timelineVersion) return;
+      if (generation !== statusGeneration) return;
     }
     if (full || !state.ready) {
       state = incoming;
@@ -224,11 +251,12 @@ function manualRefresh(){needsFullLoad=true;return loadData(true)}function statu
     needsFullLoad = false;
     render();
   } catch (error) {
-    if (rangeVersion === timelineVersion) {
+    if (generation === statusGeneration) {
       $('errors').innerHTML = `<div class="error">${refresh ? '刷新失败' : '本地服务读取失败'}：${esc(error.message)}</div>`;
     }
   } finally {
-    if (rangeVersion === timelineVersion) {
+    if (refresh && refreshingRange === rangeVersion) refreshingRange = null;
+    if (generation === statusGeneration) {
       button?.classList.remove('loading');
       wrap?.classList.remove('loading');
     }
