@@ -2672,6 +2672,8 @@ class Handler(BaseHTTPRequestHandler):
             card_readonly_reason = "服务端未开启重置卡写入"
         elif not can_use:
             card_readonly_reason = "当前登录身份未获用卡授权"
+        elif not API_KEY.startswith("adm_sc_"):
+            card_readonly_reason = "采集密钥只能读取缓存卡数，用卡需实时卡数"
         else:
             card_readonly_reason = account_monitor.reset_card_writer_error()
         card_operations = {}
@@ -2724,7 +2726,8 @@ class Handler(BaseHTTPRequestHandler):
                 notes.append("自动调参状态暂不可读取")
         self.send_json(200, {**snapshot, "tuning_review": review, "tuning_health": tuning_status if TUNING_ENABLED else None, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
                              "schedule_store_error": schedule_error, "scheduling_readonly_reason": readonly_reason or schedule_error,
-                             "reset_cards_enabled": can_use,
+                             "reset_cards_enabled": can_use and not card_readonly_reason,
+                             "reset_card_receipts_enabled": can_use,
                              "reset_cards_readonly_reason": store_error or card_readonly_reason,
                              "current_operator": redact_plain_text(actor),
                              "reset_card_operations": {k: v for k, v in card_operations.items() if int(k) in verified},

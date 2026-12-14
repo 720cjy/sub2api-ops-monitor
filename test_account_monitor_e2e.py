@@ -315,7 +315,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertFalse(upstream.write_log)
 
     def test_proxy_identity_controls_each_action_on_the_server(self):
-        with running_monitor(overload=False, scheduling=True, reset_cards=True,
+        with running_monitor(overload=False, key="adm_sc_reader", scheduling=True, reset_cards=True,
                              scheduling_operators="team-schedule", reset_card_operators=" team-card, @local ") as (base, upstream):
             headers = account_write_headers(base)
             cards = base + "/api/accounts/21/reset-cards"
@@ -455,6 +455,18 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertEqual(upstream.directory_scans, 0)
             self.assertFalse(upstream.write_log)
 
+    def test_cached_card_inventory_does_not_advertise_spending_access(self):
+        with running_monitor(overload=False, reset_cards=True, reset_card_operators="fixture-operator") as (base, upstream):
+            headers = account_write_headers(base)
+            view = json.loads(fetch(base + "/api/accounts", headers=headers)[2])
+            self.assertFalse(view["reset_cards_enabled"])
+            self.assertTrue(view["reset_card_receipts_enabled"])
+            self.assertIn("缓存", view["reset_cards_readonly_reason"])
+            code, _, raw = fetch(base + "/api/accounts/21/reset-cards?prepare=1", headers=headers)
+            self.assertEqual(code, 200)
+            self.assertNotIn("use_token", raw)
+            self.assertFalse(upstream.write_log)
+
     def test_reset_card_disabled_retains_lookup_and_rejects_consumption(self):
         with running_monitor(overload=False, reset_cards=False) as (base, upstream):
             path = base + "/api/accounts/21/reset-cards"
@@ -474,6 +486,8 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             headers = account_write_headers(base)
             view = json.loads(fetch(base + "/api/accounts", headers=headers)[2])
             self.assertIn("受限管理密钥", view["reset_cards_readonly_reason"])
+            self.assertFalse(view["reset_cards_enabled"])
+            self.assertTrue(view["reset_card_receipts_enabled"])
             self.assertNotIn("invalid-fixture", json.dumps(view))
             path = base + "/api/accounts/21/reset-cards"
             upstream.reset_card_count = 1

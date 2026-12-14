@@ -81,7 +81,7 @@ async function page({receipt = null, enabled = true, visibleOperation = null, on
 test('live inventory and operator identity do not grant spending permission', async () => {
   let reason = '服务端未开启重置卡写入';
   const ui = await page({onList: () => ({current_operator:'fixture-user', scheduling_enabled:true,
-    reset_cards_readonly_reason:reason})});
+    reset_card_receipts_enabled:true, reset_cards_enabled:!reason, reset_cards_readonly_reason:reason})});
   assert.match(ui.access(), /fixture-user.*调度可操作.*用卡只读（服务端未开启重置卡写入）/);
   assert.match(ui.html(), /disabled title="服务端未开启重置卡写入"/);
   await ui.click('use');

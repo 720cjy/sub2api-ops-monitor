@@ -3,7 +3,7 @@
 let accounts=[], updated="", warning="", cacheSampled="";
 let scheduleReadonlyReason = "";
 let cardReadonlyReason = "";
-let schedulingEnabled = false, resetCardsEnabled = false, tuningReview = null;
+let schedulingEnabled = false, canReviewCards = false, tuningReview = null;
 const schedulePending = new Set();
 const scheduleUncertain = new Map();
 const scheduleRevisions = new Map();
@@ -103,7 +103,7 @@ function resetCardControl(account) {
   if (!account.reset_cards_supported || !Number.isSafeInteger(account.id) || account.id <= 0) return '';
   const state = cardLookups.get(account.id);
   const useUnavailable = account.reset_card_shadow ? '影子账号共享母账号额度，请选择母账号用卡' :
-    cardReadonlyReason || (!resetCardsEnabled ? '当前用卡操作不可用或未获授权' : '');
+    cardReadonlyReason || (!canReviewCards ? '当前用卡操作不可用或未获授权' : '');
   return '<div class="reset-cards" data-card-count="'+account.id+'"><span class="reset-card-count">'+
     esc(cardCountLabel(state))+'</span><button type="button" data-card-action="use" data-account="'+account.id+
     '" aria-label="为'+esc(account.name)+'使用重置卡"'+
@@ -112,7 +112,7 @@ function resetCardControl(account) {
     '<button type="button" data-card-action="query" data-account="'+account.id+'" aria-label="'+esc(account.name)+
     ' 的重置卡查询" aria-disabled="'+Boolean(state?.pending)+'">重置卡查询</button>'+
     '<button type="button" data-card-action="acknowledge" data-account="'+account.id+'"'+
-    (resetCardsEnabled && state?.operation?.outcome === 'unknown' && !state?.pending ? '' : ' hidden')+'>已核对主站用卡记录</button>'+
+    (canReviewCards && state?.operation?.outcome === 'unknown' && !state?.pending ? '' : ' hidden')+'>已核对主站用卡记录</button>'+
     '<output>'+esc(cardOutput(state))+'</output></div>';
 }
 
@@ -124,7 +124,7 @@ function showCardState(id, state) {
   const group = button.closest('.reset-cards');
   group.querySelector('[data-card-action="query"]').setAttribute('aria-disabled', String(state.pending));
   group.querySelector('[data-card-action="acknowledge"]').hidden =
-    !resetCardsEnabled || state.pending || state.operation?.outcome !== 'unknown';
+    !canReviewCards || state.pending || state.operation?.outcome !== 'unknown';
   group.querySelector('.reset-card-count').textContent = cardCountLabel(state);
   group.querySelector('output').textContent = cardOutput(state);
 }
@@ -286,8 +286,8 @@ async function refreshReceipt(id, state) {
 
 async function queryCard(id, state) {
   const notes = [];
-  const lookupAfterCount = resetCardsEnabled && privateAccessPartial && !verifiedPrivateAccounts.has(id);
-  if (resetCardsEnabled && cardBlocked(state) && !lookupAfterCount) {
+  const lookupAfterCount = canReviewCards && privateAccessPartial && !verifiedPrivateAccounts.has(id);
+  if (canReviewCards && cardBlocked(state) && !lookupAfterCount) {
     try {
       const note = await refreshReceipt(id, state);
       if (note) notes.push(note);
@@ -319,7 +319,7 @@ async function queryCard(id, state) {
     state.countError = true;
     notes.push('卡数暂时无法读取，请稍后再试');
   }
-  if (lookupAfterCount && resetCardsEnabled && cardLookups.get(id) === state) {
+  if (lookupAfterCount && canReviewCards && cardLookups.get(id) === state) {
     // A denied quota read can refresh the list. Verify the receipt afterwards
     // so its own fresh detail authorization decides whether it can be shown.
     try {
@@ -354,7 +354,7 @@ el('rows').addEventListener('click', async event => {
   const action = button.dataset.cardAction;
   const account = accounts.find(row => row.id === id);
   const state = cardLookups.get(id) || {};
-  if (!account?.reset_cards_supported || state.pending || (action !== 'query' && !resetCardsEnabled)) return;
+  if (!account?.reset_cards_supported || state.pending || (action !== 'query' && !canReviewCards)) return;
   if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || cardBlocked(state) || !spendableCount(state))) return;
   state.countRevision = (state.countRevision || 0) + 1;
   state.pending = true;
@@ -387,7 +387,7 @@ el('rows').addEventListener('click', async event => {
     if (!response.ok) throw Error(result.error || '查询失败');
     state.message = cardSummary(result);
     setCardCount(state, result);
-    if (!resetCardsEnabled || cardReadonlyReason || cardBlocked(state) || !spendableCount(state)) return;
+    if (!canReviewCards || cardReadonlyReason || cardBlocked(state) || !spendableCount(state)) return;
     if (!result.use_token || !/^[0-9a-f]{32}$/.test(result.operation_id)) {
       state.message = result.available_count === 0 && result.source === 'live'
         ? '当前可用 0 张，无法使用重置卡' : '暂时无法使用重置卡，请检查写入权限';
@@ -847,16 +847,17 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   schedulingEnabled = snapshot.scheduling_enabled === true;
   scheduleReadonlyReason = snapshot.scheduling_readonly_reason || snapshot.schedule_store_error || '';
   showTuningControls(snapshot.tuning_health, snapshot.tuning_review);
-  const previouslyAuthorized = resetCardsEnabled;
-  resetCardsEnabled = snapshot.reset_cards_enabled === true;
-  cardReadonlyReason = snapshot.reset_cards_readonly_reason || snapshot.reset_card_store_error || '';
+  const previouslyAuthorized = canReviewCards;
+  canReviewCards = (snapshot.reset_card_receipts_enabled ?? snapshot.reset_cards_enabled) === true;
+  cardReadonlyReason = snapshot.reset_cards_readonly_reason || snapshot.reset_card_store_error ||
+    (snapshot.reset_cards_enabled === true ? '' : '当前登录身份未获用卡授权');
   const access = el('action-access');
   access.textContent = [snapshot.current_operator && '当前操作员 '+snapshot.current_operator,
     schedulingEnabled ? '调度可操作' : '调度只读（'+(scheduleReadonlyReason || '未获授权')+'）',
-    resetCardsEnabled && !cardReadonlyReason ? '可使用重置卡' : '用卡只读（'+(cardReadonlyReason || '未获授权')+'）'
+    canReviewCards && !cardReadonlyReason ? '可使用重置卡' : '用卡只读（'+(cardReadonlyReason || '未获授权')+'）'
   ].filter(Boolean).join(' · ');
   access.hidden = false;
-  if (previouslyAuthorized && !resetCardsEnabled) cardLookups.clear();
+  if (previouslyAuthorized && !canReviewCards) cardLookups.clear();
   privateAccessPartial = snapshot.private_access_partial === true;
   verifiedPrivateAccounts = new Set(snapshot.verified_private_accounts || []);
   // A later detail read verifies scheduling; it does not deliver a card receipt.
@@ -902,9 +903,9 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   const operations = snapshot.reset_card_operations || {};
   for (const account of accounts) {
     const previous = cardLookups.get(account.id);
-    if (previous?.quota && resetCardsEnabled && (!privateAccessPartial || verifiedPrivateAccounts.has(account.id))) mergeQuota(account, previous.quota);
+    if (previous?.quota && canReviewCards && (!privateAccessPartial || verifiedPrivateAccounts.has(account.id))) mergeQuota(account, previous.quota);
     const op = operations[account.id];
-    if (!resetCardsEnabled || !op || previous?.pending) continue;
+    if (!canReviewCards || !op || previous?.pending) continue;
     const state = previous || {};
     if (state.operation?.id !== op.id || state.operation?.outcome !== op.outcome) {
       recordOperation(state, op);
@@ -966,7 +967,7 @@ function discardSnapshot(message, forgetAccess = false) {
   overloadPending = false;
   overloadEnabled = false;
   schedulingEnabled = false;
-  resetCardsEnabled = false;
+  canReviewCards = false;
   cardReadonlyReason = '';
   el('action-access').textContent = '';
   el('action-access').hidden = true;
