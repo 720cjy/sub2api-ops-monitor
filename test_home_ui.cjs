@@ -22,7 +22,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
     const classes = new Set((tag.match(/class="([^"]+)"/)?.[1] || '').split(/\s+/));
     return {classList:{add:key => classes.add(key), remove:key => classes.delete(key),
       contains:key => classes.has(key), toggle:(key, on) => on ? classes.add(key) : classes.delete(key)},
-      addEventListener() {}};
+      addEventListener() {}, replaceChildren() { this.innerHTML = ''; }};
   }
   const tabs = [...html.matchAll(/<button\b[^>]*data-tab="([^"]+)"[^>]*>/g)]
     .map(([tag, tab]) => ({...element(tag), dataset:{tab}}));
@@ -44,8 +44,9 @@ test('the home page opens today’s request logs and still switches tabs and dat
   let finishToday;
   const todayResponse = new Promise(resolve => { finishToday = resolve; });
   const logs = model => ({total:5000000,source:'logs',rows:[{status:'success', model, created_at:new Date(now-1000).toISOString()}]});
-  const context = vm.createContext({Date:Clock, setTimeout() {},
-    document:{getElementById:get, querySelector:() => null,
+  const events = [];
+  const context = vm.createContext({Date:Clock, Event, setTimeout() {},
+    document:{getElementById:get, querySelector:() => null, dispatchEvent:e => events.push(e.type),
       querySelectorAll:selector => selector === '.tab' ? tabs : selector === '.panel' ? [...panels.values()] : []},
     fetch:async url => {
       urls.push(url);
@@ -79,4 +80,51 @@ test('the home page opens today’s request logs and still switches tabs and dat
   await vm.runInContext('readLogPage(250000)', context);
   assert.match(urls.at(-1), /&page=250000$/);
   assert.match(get('logs-page-info').textContent, /250000 \/ 250000/);
+
+  // An older background poll must not replace an operator's newer refresh.
+  let finishPoll;
+  const delayed = new Promise(resolve => { finishPoll = resolve; });
+  let logData = logs('current');
+  let statusRequests = 0;
+  const refreshed = {
+    ready:true, account_stats:{scheduling_on:2,total:5,scheduling_unknown:1},
+    sources:{accounts:{state:'error',updated_at:new Date(now).toISOString()}, logs:{state:'error'}}
+  };
+  context.document.querySelector = selector => selector.startsWith('meta') ? {content:'fixture'} : null;
+  context.fetch = async url => {
+    if (url.startsWith('/api/request-logs')) return {ok:true, json:async () => logData};
+    statusRequests++;
+    if (url.startsWith('/api/status')) return {ok:true, json:() => delayed};
+    return {ok:true, json:async () => refreshed};
+  };
+  const slow = vm.runInContext('loadData()', context);
+  const manual = vm.runInContext('manualRefresh()', context);
+  await vm.runInContext('loadData()', context);
+  await manual;
+  finishPoll({ready:true, account_stats:{scheduling_on:0,total:0}});
+  await slow;
+  assert.equal(statusRequests, 2);
+  assert.equal(get('production-count').textContent, '2 / 5');
+  assert.match(get('production-note').textContent, /状态未知 1 个.*账号清单沿用缓存/);
+  assert.equal(get('success-rate').textContent, '100.0%');
+  assert.match(get('success-rate-note').textContent, /明确结果的请求 1 条/);
+  logData = {...logData, source:'request'};
+  await vm.runInContext('readLogPage(1)', context);
+  vm.runInContext('render()', context);
+  assert.equal(get('success-rate').textContent, '—');
+  assert.match(get('success-rate-note').textContent, /仅返回错误日志/);
+  let finishPage;
+  const pendingPage = new Promise(resolve => { finishPage = resolve; });
+  context.fetch = async url => url.startsWith('/api/request-logs')
+    ? {ok:true, json:() => pendingPage} : {ok:false, status:403};
+  assert.match(get('logs-body').innerHTML, /current/);
+  const oldPage = vm.runInContext('readLogPage(2)', context);
+  await vm.runInContext('loadData()', context);
+  finishPage(logs('expired-session-log'));
+  await oldPage;
+  assert.match(get('errors').innerHTML, /重新登录/);
+  assert.equal(get('production-count').textContent, '—');
+  assert.equal(get('logs-body').innerHTML, '');
+  assert.deepEqual(events, ['ops-access-expired']);
+
 });

@@ -76,8 +76,10 @@ def group_regression(before, after):
         return None
     if min(before["requests"], after["requests"]) * 1.5 < max(before["requests"], after["requests"]):
         return None
-    failures = after["failures"] / after["requests"] - before["failures"] / before["requests"]
-    if failures >= .02:
+    # Compare the difference to 2/100 exactly, including at the rollback boundary.
+    before_n, after_n = before["requests"], after["requests"]
+    failure_delta = after["failures"] * before_n - before["failures"] * after_n
+    if 100 * failure_delta >= 2 * before_n * after_n:
         return True
     for metric in ("p95", "queue_p95"):
         baseline, observed = before[metric], after[metric]

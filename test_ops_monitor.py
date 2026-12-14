@@ -8,7 +8,7 @@ import time
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 with tempfile.TemporaryDirectory() as import_data:
     with patch.dict(os.environ, {"AUTO_ROTATION_STATE_FILE": str(Path(import_data) / "state.json")}):
@@ -928,6 +928,29 @@ class OpsRegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "64 KiB"):
             handler.read_write_payload()
         self.assertEqual(handler.rfile.tell(), 0)
+
+    def test_redacts_all_configured_operator_credentials_from_diagnostics(self):
+        with patch.multiple(app, API_KEY="fixture-read", TUNING_MEMBERSHIP_KEY="fixture-read-full",
+                            TUNING_API_KEY="fixture-tuning", SCHEDULING_API_KEY="fixture-scheduling",
+                            WRITE_TOKEN="fixture-form", AUDIT_PROXY_SECRET="fixture-proxy"):
+            values = (app.TUNING_MEMBERSHIP_KEY, app.SCHEDULING_API_KEY, app.TUNING_API_KEY,
+                      app.WRITE_TOKEN, app.AUDIT_PROXY_SECRET, app.API_KEY)
+            self.assertEqual(app.sanitize({"detail": " ".join(values)}),
+                             {"detail": " ".join(["[REDACTED]"] * len(values))})
+
+    def test_log_browser_rejects_incomplete_pages_and_accepts_a_shrunken_total(self):
+        client = Mock()
+        for page, total, count, valid in ((1, 21, 19, False), (2, 21, 2, False),
+                                          (2, 21, 1, True), (2, 20, 0, True)):
+            with self.subTest(page=page, total=total, count=count):
+                client.get.return_value = {"page": page, "page_size": 20, "total": total,
+                                           "items": [{"status": "success"}] * count}
+                if valid:
+                    result = app.request_log_page(client, 100, 200, page)
+                    self.assertEqual((result["total"], len(result["rows"])), (total, count))
+                else:
+                    with self.assertRaises(app.APIError):
+                        app.request_log_page(client, 100, 200, page)
 
     def test_admin_key_redacted_and_cross_origin_redirect_rejected(self):
         self.assertNotIn("adm_sc_example123", app.redact_text("adm_sc_example123"))

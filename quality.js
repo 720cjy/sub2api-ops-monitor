@@ -85,12 +85,31 @@
   modelSelect.addEventListener('change', render);
   stateSelect.addEventListener('change', render);
 
+  let generation = 0;
+  function clearQuality(message) {
+    ++generation;
+    latest = null;
+    for (const id of ['quality-floor','quality-summary','quality-note','quality-rows'])
+      panel.querySelector('#'+id).replaceChildren();
+    modelSelect.replaceChildren(new Option('全部模型', ''));
+    panel.querySelector('#quality-message').textContent = message;
+  }
+  document.addEventListener('ops-access-expired', () => clearQuality('访问已失效，请重新登录后刷新'));
+
   async function loadQuality() {
     if (panel.classList.contains('hidden')) return;
+    const current = ++generation;
     try {
-      const response = await fetch('/api/quality', {cache: 'no-store'});
+      const response = await fetch('/api/quality', {cache:'no-store', redirect:'manual'});
+      if (current !== generation) return;
+      if ([401, 403].includes(response.status) || response.type === 'opaqueredirect') {
+        clearQuality('访问已失效，请重新登录后刷新');
+        return;
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      latest = await response.json();
+      const result = await response.json();
+      if (current !== generation) return;
+      latest = result;
       const coverage = latest.coverage;
       const states = latest.states;
       panel.querySelector('#quality-message').textContent =
@@ -120,6 +139,7 @@
       modelSelect.value = models.includes(selected) ? selected : '';
       render();
     } catch (error) {
+      if (current !== generation) return;
       panel.querySelector('#quality-message').textContent = `质量数据读取失败：${error.message}`;
     }
   }
