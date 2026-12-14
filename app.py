@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import secrets
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -2136,56 +2137,87 @@ class TuningBackend:
             raise APIError("主站拒绝账号调参")
 
 
+TUNING_GROUP_LOG_LIMIT = 50_000
+TUNING_GROUP_PAGE_SIZE = 100  # Sub2API caps ops/requests at 100 rows per page.
+MIN_GROUP_SAMPLE = account_tuning.MIN_GROUP_REQUESTS
+
+
+class TuningSampleError(ValueError):
+    """Operator-safe reason a group sample cannot be used."""
+
+
+def _sample_latency(value):
+    if type(value) in (float, int) and 0 <= value <= sys.float_info.max:
+        return value
+    return None
+
+
 def tuning_group_samples(end, groups):
     base, key = account_monitor._config()
-    read = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key).get
-    start = end - account_tuning.WINDOW
     result = {}
     for group in sorted(groups):
-        events = {}
-        identities = set()
-        total = None
-        for page in range(1, 41):
-            data = read(ENDPOINTS["logs"], {"page": page, "page_size": 500, "group_id": str(group),
-                                           "start_time": account_tuning.utc(start).isoformat(),
-                                           "end_time": account_tuning.utc(end).isoformat()})
-            if total is None:
-                total = data["total"]
-            if (not isinstance(data["items"], list) or type(total) is not int or not 0 <= total <= 20000
-                    or total != data["total"] or type(data["pages"]) is not int):
-                raise ValueError("试点分组请求日志分页不一致或超限")
-            for item in data["items"]:
-                row = normalize_log(item)
-                if str(row["group_id"]) != str(group) or not row["request_id"] or row["status"] not in ("error", "success"):
-                    raise ValueError("试点分组请求统计无法确认归属或最终结果")
-                stamp = row["ts"]
-                if stamp is None:
-                    raise ValueError("试点分组请求时间缺失")
-                identities.add((row["request_id"], stamp, row["status"], item.get("error_id")))
-                if start <= stamp < end:
-                    previous = events.get(row["request_id"])
-                    rank = (row["explicit_outcome"], stamp, row["status"] == "error")
-                    if previous is None or rank > previous[0]:
-                        events[row["request_id"]] = (rank, row, pick(item, "queue_duration_ms", "queue_wait_ms"))
-            if page >= data["pages"]:
-                break
-        else:
-            raise ValueError("试点分组请求日志分页未完成")
-        if len(identities) != total:
-            raise ValueError("试点分组请求日志分页不完整")
-
-        def tail(values):
-            numbers = [value for value in values if type(value) in (float, int) and math.isfinite(value) and value >= 0]
-            return quality.percentile(numbers, .95) if len(numbers) >= MIN_GROUP_SAMPLE else None
-
-        result[str(group)] = {"requests": len(events),
-                              "failures": sum(row["status"] == "error" for _, row, _ in events.values()),
-                              "p95": tail(row["duration_ms"] for _, row, _ in events.values()),
-                              "queue_p95": tail(queue for _, _, queue in events.values())}
+        # Each group has its own deadline; all readers share the process-wide request budget.
+        reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key)
+        result[str(group)] = tuning_group_sample(end, group, reader.get)
     return result
 
 
-MIN_GROUP_SAMPLE = account_tuning.MIN_GROUP_REQUESTS
+def tuning_group_sample(end, group, read):
+    start = end - account_tuning.WINDOW
+    query = {"page_size": TUNING_GROUP_PAGE_SIZE, "group_id": str(group),
+             "start_time": account_tuning.utc(start).isoformat(), "end_time": account_tuning.utc(end).isoformat()}
+    events = {}
+    identities = set()
+    pagination = None
+    page = 1
+    while True:
+        data = read(ENDPOINTS["logs"], {**query, "page": page})
+        total, size, pages = data["total"], data.get("page_size", TUNING_GROUP_PAGE_SIZE), data["pages"]
+        if type(total) is not int or not 0 <= total <= TUNING_GROUP_LOG_LIMIT:
+            raise TuningSampleError("试点分组请求日志总数无效或超过 50000 条")
+        if type(size) is not int or not 1 <= size <= TUNING_GROUP_PAGE_SIZE:
+            raise TuningSampleError("试点分组请求日志页长无效")
+        expected_pages = max(1, (total + size - 1) // size)
+        if (type(pages) is not int or (pages != expected_pages and not (total == 0 and pages == 0))
+                or data.get("page", page) != page or pagination not in (None, (total, size))):
+            raise TuningSampleError("试点分组请求日志分页不一致")
+        pagination = total, size
+        items = data["items"]
+        if not isinstance(items, list) or len(items) != min(size, total - (page - 1) * size):
+            raise TuningSampleError("试点分组请求日志分页不完整")
+        for item in items:
+            row = normalize_log(item)
+            request_id, status, stamp = row["request_id"], row["status"], row["ts"]
+            if (str(row["group_id"]) != str(group) or not isinstance(request_id, str)
+                    or not request_id or status not in ("error", "success") or stamp is None):
+                raise TuningSampleError("试点分组请求统计无法确认归属、时间或最终结果")
+            # Retain bounded identifiers and metrics, without holding full log rows or request IDs.
+            request_key = hashlib.sha256(request_id.encode()).digest()
+            error_id = item.get("error_id")
+            if error_id is not None and not (type(error_id) is int or isinstance(error_id, str) and len(error_id) <= 128):
+                raise TuningSampleError("试点分组请求日志错误标识无效")
+            identity = (request_key, stamp, status, error_id)
+            if identity in identities:
+                raise TuningSampleError("试点分组请求日志重复，分页不完整")
+            identities.add(identity)
+            if start <= stamp < end:
+                previous = events.get(request_key)
+                rank = (row["explicit_outcome"], stamp, status == "error")
+                if previous is None or rank > previous[0]:
+                    duration = _sample_latency(row["duration_ms"])
+                    queue = _sample_latency(pick(item, "queue_duration_ms", "queue_wait_ms"))
+                    events[request_key] = (rank, duration, queue)
+        if page == expected_pages:
+            break
+        page += 1
+
+    def tail(values):
+        numbers = [value for value in values if value is not None]
+        return quality.percentile(numbers, .95) if len(numbers) >= MIN_GROUP_SAMPLE else None
+
+    return {"requests": len(events), "failures": sum(rank[2] for rank, _, _ in events.values()),
+            "p95": tail(duration for _, duration, _ in events.values()),
+            "queue_p95": tail(queue for _, _, queue in events.values())}
 
 
 def tuning_cycle(stamp):
@@ -2240,6 +2272,8 @@ def tuning_loop():
                 KeyError, ValueError, TypeError, AttributeError, EOFError, HTTPException) as exc:
             # Report error categories only. Raw upstream exceptions may contain credentials.
             reason = "上游采样返回业务错误" if type(exc) is RuntimeError else "采样、参数写入或回读失败"
+            if isinstance(exc, TuningSampleError):
+                reason = str(exc)
             tuning_status = {**tuning_status, "waiting": "", "error": f"{reason}（{type(exc).__name__}），下轮重试"}
             try:
                 with tuning_write_lock:
