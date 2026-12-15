@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir --disable-pip-version-check certifi==2024.8.30 \
     && mkdir -p /app/data \
     && chown -R 10001:10001 /app
 COPY app.py quality.py quality_review.py quality_sampler.py account_monitor.py account_tuning.py index.html quality.js accounts.html accounts.js monitor-shell.css monitor-shell.js ./
+COPY usage.py usage.html usage.js ./
 ENV OPS_MONITOR_PORT=8095
 EXPOSE 8095
 USER 10001:10001

@@ -139,6 +139,15 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return 200, page([{"id": 3, "name": "Fixture proxy", "password": PRIVATE_FIELD}])
         if path == "ops/account-availability":
             return 200, {"account": {"21": {"is_available": True}, "22": {"is_available": False}}}
+        if path == "usage/stats":
+            if q.get("timezone") != ["Asia/Shanghai"] or q.get("start_date") != q.get("end_date"):
+                return 400, {}
+            return 200, dict(total_requests=1, total_input_tokens=1, total_output_tokens=2,
+                             total_cache_creation_tokens=3, total_cache_read_tokens=4, total_cost=2,
+                             total_actual_cost=1, total_account_cost=1.5, average_duration_ms=700,
+                             credentials=PRIVATE_FIELD)
+        if path == "dashboard/snapshot-v2":
+            return 403, {"error": PRIVATE_FIELD}
         if path == "usage":
             sample = {"account_id": 21, "input_tokens": 2, "cache_read_tokens": 8, "cache_creation_tokens": 0}
             return 200, page([{**sample, "id": 200, "created_at": (stamp - timedelta(minutes=5)).isoformat()},
@@ -427,21 +436,35 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
 
     def test_modes_and_cached_metrics(self):
         with running_monitor(scheduling=False, overload=None) as (base, upstream):
-            for path in ("/", "/accounts", "/api/status", "/api/accounts"):
+            for path in ("/", "/accounts", "/api/status", "/api/accounts", "/usage", "/usage.js",
+                         "/api/usage", "/api/usage/catalog"):
                 self.assertEqual(fetch(base + path)[0], 403, path)
             self.assertEqual(upstream.calls["ops/account-availability"], 0)
-            for path in ("/", "/accounts"):
+            for path in ("/", "/accounts", "/usage", "/usage/"):
                 status, headers, html = fetch(base + path, headers=IDENTITY)
                 self.assertEqual(status, 200)
                 self.assertIn("no-store", headers["Cache-Control"])
                 self.assertIn("账号 Monitor", html)
+                self.assertIn('href="/usage"', html)
+                if path.startswith("/usage"):
+                    self.assertIn('href="/usage" aria-current="page"', html)
+                    self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
             status, _, ops = fetch(base + "/api/status", headers=IDENTITY)
             self.assertEqual(status, 200)
             self.assertTrue(json.loads(ops)["connected"])
             self.assertEqual(json.loads(ops)["account_stats"]["priorities"],
                              [{"priority": 0, "count": 1}, {"priority": 1, "count": 1}])
             self.assertFalse(json.loads(ops)["tuning"]["can_control"])
-            for path in ("/dispatch/", "/usage/", "/import/", "/api/reset-cards", "/api/use-reset-card"):
+            for path in ("/api/usage", "/api/usage/catalog"):
+                status, _, raw = fetch(base + path, headers=IDENTITY)
+                self.assertEqual(status, 200, raw)
+                self.assertNotIn(TEST_KEY, raw)
+                self.assertNotIn(PRIVATE_FIELD, raw)
+                if path == "/api/usage":
+                    self.assertEqual(json.loads(raw)["summary"]["total_tokens"], 10)
+                    self.assertIn("warning", json.loads(raw))
+            self.assertEqual(fetch(base + "/api/usage?account_id=999", headers=IDENTITY)[0], 400)
+            for path in ("/dispatch/", "/import/", "/api/reset-cards", "/api/use-reset-card"):
                 self.assertEqual(fetch(base + path, headers=IDENTITY)[0], 404, path)
             self.assertEqual(fetch(base + "/api/accounts/refresh", headers=IDENTITY, data={})[0], 403)
             deadline = time.monotonic() + 15
@@ -458,8 +481,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 time.sleep(.1)
             self.assertFalse(value["scheduling_enabled"])
             self.assertTrue(value["overload_503_enabled"])
-            token = re.search(r'<meta name="ops-write-token" content="([^"]+)"', html).group(1)
-            auth = {**IDENTITY, "Origin": base, "X-Ops-Token": token}
+            auth = account_write_headers(base)
             self.assertEqual(fetch(base + "/api/accounts/21/schedulable", headers=auth,
                                    data={"schedulable": False, "expected": True})[0], 403)
             rows = {row["id"]: row for row in value["accounts"]}
@@ -485,6 +507,8 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
     def test_feature_off_keeps_ops_and_skips_account_scan(self):
         with running_monitor(feature=False) as (base, upstream):
             self.assertEqual(fetch(base + "/api/status", headers=IDENTITY)[0], 200)
+            page = fetch(base + "/usage", headers=IDENTITY)[2]
+            self.assertIn('href="/accounts" hidden', page)
             for path in ("/accounts", "/api/accounts", "/api/accounts/21/reset-cards"):
                 self.assertEqual(fetch(base + path, headers=IDENTITY)[0], 404)
             self.assertEqual(upstream.calls["ops/account-availability"], 0)

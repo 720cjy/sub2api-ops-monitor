@@ -1,0 +1,69 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
+
+const script = readFileSync(join(__dirname, 'usage.js'), 'utf8');
+const html = readFileSync(join(__dirname, 'usage.html'), 'utf8');
+const context = vm.createContext({URLSearchParams, AbortController, TextEncoder, Blob});
+const run = source => vm.runInContext(source, context);
+run(script.replace(/init\(\);\s*$/, ''));
+
+test('usage opens today with all screenshot presets, and fills gaps in Beijing time', () => {
+  assert.equal(run('range.range'), 'today');
+  assert.match(html, /data-range="today" aria-pressed="true">今天/);
+  for (const name of ['yesterday','24h','7d','14d','30d','month','last_month']) {
+    assert.ok(html.includes('data-range="' + name + '"'));
+  }
+  const days = run("trendRows({start:'2028-02-28',end:'2028-03-01',trend:[{date:'2028-02-29',requests:4}]},'day')");
+  assert.equal(days.length, 3);
+  assert.equal(days[1].requests, 4);
+  assert.equal(days[2].requests, 0);
+  const hours = run("trendRows({start:'2024-02-28',end:'2024-02-28',trend:[]},'hour')");
+  assert.equal(hours.length, 24);
+  assert.equal(hours[0].date, '2024-02-28 00:00');
+  assert.equal(run('compact(2130000000)'), '2.13B');
+  assert.equal(run('money(0)'), '$0.0000');
+});
+
+test('selected groups de-duplicate accounts, costs sum and duration is request-weighted', () => {
+  run("catalog={accounts:[{id:'1'},{id:'2'}],groups:[{id:'3',members:['1']},{id:'4',members:['1','2']}]}");
+  assert.equal(run("members('groups',['3','4']).length"), 2);
+  const summary = run(`combine([1,3].map(n=>({
+    summary: {requests:n, cost:3, actual_cost:4, account_cost:2, average_duration_ms:n*100},
+    trend:[], account:{id:n}
+  }))).summary`);
+  assert.equal(summary.average_duration_ms, 250);
+  assert.equal(summary.account_cost, 4);
+  assert.equal(summary.actual_cost, 8);
+  assert.equal(summary.cost, 6);
+  assert.equal(run("splitPrice('100',3).join(',')"), '33.34,33.33,33.33');
+  assert.equal(run("ratio('100',200)"), '0.5000x');
+  assert.equal(run("ratio('100',0)"), '—');
+  assert.equal(run("ratio('',200)"), '—');
+});
+
+test('an older response cannot replace a newly chosen range', async () => {
+  const nodes = {};
+  context.document = {getElementById: id => nodes[id] ??= {setAttribute() {}, value:'hour'}};
+  const calls = [];
+  context.fetch = url => new Promise(resolve => calls.push({url, resolve}));
+  run('let shown; render = report => { shown = report.start; };');
+  const first = run('load()');
+  const next = run("range={range:'7d'};load()");
+  assert.match(calls[0].url, /range=today/);
+  assert.match(calls[1].url, /range=7d/);
+  calls[1].resolve({ok:true, json:async () => ({start:'recent'})});
+  await next;
+  calls[0].resolve({ok:true, json:async () => ({start:'late'})});
+  await first;
+  assert.equal(run('shown'), 'recent');
+});
+
+test('spreadsheet contains numeric cells and treats untrusted names as literal text', async () => {
+  const bytes = Buffer.from(await run("workbook([['汇总',[['=1+1 & <test>', 100]]]])").arrayBuffer());
+  assert.equal(bytes.readUInt32LE(0), 0x04034b50);
+  assert.match(bytes.toString(), /inlineStr.*=1\+1 &amp; &lt;test&gt;.*<v>100<\/v>/);
+  assert.doesNotMatch(bytes.toString(), /<f>/);
+});

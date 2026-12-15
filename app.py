@@ -35,6 +35,7 @@ import account_tuning
 import quality
 import quality_review
 import quality_sampler
+import usage
 
 ROOT = Path(__file__).resolve().parent
 
@@ -837,7 +838,7 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
-    """Keep only fields needed to assess Sub2API's displayed output TPS."""
+    """Keep only the metrics used by quality and rolling usage reports."""
     created = pick(item, "created_at")
     return {
         "id": pick(item, "id"), "request_id": pick(item, "request_id"),
@@ -848,7 +849,8 @@ def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
         "service_tier": pick(item, "service_tier"),
         "reasoning_effort": pick(item, "reasoning_effort"),
         "first_token_ms": pick(item, "first_token_ms"),
-        "output_tokens": pick(item, "output_tokens"),
+        **{key: item.get(key) for key in (*usage.TOKENS, "total_cost", "actual_cost",
+                                          "account_stats_cost", "account_rate_multiplier")},
         "duration_ms": pick(item, "duration_ms"),
     }
 
@@ -2072,8 +2074,8 @@ class Store:
                 self.value["sources"]["usage"] = dict(previous, state="error", error=friendly_error(exc))
                 self.revision += 1
             return
-        self.source_cursors["usage"] = end.timestamp()
         with self.lock:
+            self.source_cursors["usage"] = end.timestamp()
             self.value["sources"]["usage"] = {"state": "ok", "updated_at": now()}
             self.revision += 1
         if self.usage_history_done:
@@ -2788,6 +2790,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(304, b"", "application/json; charset=utf-8", {"ETag": tag})
         self.send_json(200, payload, {"ETag": tag})
 
+    def send_usage(self, path, query):
+        def read(endpoint, params):
+            try:
+                payload = unwrap(Client(BASE_URL, API_KEY).get(endpoint, params))
+            except APIError as exc:
+                if str(exc).startswith("HTTP 429 "):
+                    raise usage.Unavailable("主站用量查询频繁，请稍后重试") from None
+                raise usage.Unavailable("无法读取主站用量，请检查连接和管理密钥的读取权限") from None
+            if not isinstance(payload, dict):
+                raise usage.Unavailable("主站用量响应无效")
+            return payload
+
+        try:
+            if path == "/api/usage/catalog":
+                result = usage.catalog(store)
+            else:
+                result = usage.report(query, store, read, max_age=max(3 * POLL_SECONDS, 180))
+        except usage.InvalidQuery as exc:
+            return self.send_json(400, {"error": str(exc)})
+        except usage.Unavailable as exc:
+            return self.send_json(503, {"error": str(exc)})
+        self.send_json(200, sanitize(result))
+
     def send_accounts(self, actor: str, *, force: bool = False) -> None:
         try:
             snapshot = account_monitor.snapshot(force=force)
@@ -2904,11 +2929,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
         if parsed.path == "/quality.js":
             return self.send_bytes(200, (ROOT / "quality.js").read_bytes(), "application/javascript; charset=utf-8")
-        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
+        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css", "/usage.js"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
             content_type = "text/css" if parsed.path.endswith(".css") else "application/javascript"
             return self.send_bytes(200, (ROOT / parsed.path[1:]).read_bytes(), content_type + "; charset=utf-8")
-        if ACCOUNT_MONITOR_ENABLED and parsed.path in {"/accounts", "/accounts/"}:
-            page = (ROOT / "accounts.html").read_text(encoding="utf-8").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN)
+        if parsed.path in {"/api/usage", "/api/usage/catalog"}:
+            return self.send_usage(parsed.path, urllib.parse.parse_qs(parsed.query, keep_blank_values=True))
+        if parsed.path in {"/usage", "/usage/"} or (ACCOUNT_MONITOR_ENABLED and parsed.path in {"/accounts", "/accounts/"}):
+            if parsed.path.startswith("/usage"):
+                page = (ROOT / "usage.html").read_text(encoding="utf-8").replace(
+                    "__ACCOUNT_NAV_HIDDEN__", "" if ACCOUNT_MONITOR_ENABLED else "hidden")
+            else:
+                page = (ROOT / "accounts.html").read_text(encoding="utf-8").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN)
             policy = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
             return self.send_bytes(200, page.encode(), "text/html; charset=utf-8", {"Content-Security-Policy": policy})

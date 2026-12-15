@@ -1,0 +1,222 @@
+<!doctype html>
+<html class="hub-page" lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>用量分析 · Sub2API</title>
+  <link rel="stylesheet" href="/monitor-shell.css">
+  <script src="/monitor-shell.js"></script>
+  <script defer src="/usage.js"></script>
+  <style>
+    * { box-sizing: border-box }
+    [hidden] { display: none !important }
+    body { font: 14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; font-variant-numeric: tabular-nums }
+    main { max-width: 1680px; margin: auto; padding: 30px clamp(16px,2.4vw,42px) 50px; display: grid; gap: 18px; grid-template-columns: minmax(0,1fr) }
+    h1, h2, p { margin: 0 }
+    h1 { font-size: 30px; letter-spacing: -.04em }
+    h2 { font-size: 16px }
+    .kicker { color: var(--hub-accent); font-size: 11px; letter-spacing: .18em; font-weight: 800; margin-bottom: 6px }
+    small, .muted, label, .metric p { font-size: 13px; color: var(--hub-muted) }
+    .row, .between, .picker > button, .metric { display: flex; align-items: center; gap: 10px }
+    .row, .between { flex-wrap: wrap }
+    .between, .picker > button { justify-content: space-between }
+    button, select, input { color: var(--hub-text); background: var(--hub-surface); border-radius: 8px; font: inherit; padding: 8px 12px; border: 1px solid var(--hub-line); min-width: 0; max-width: 100% }
+    button, select { cursor: pointer }
+    button:hover { background: var(--hub-hover); border-color: var(--hub-focus) }
+    button:disabled { cursor: wait; opacity: .65 }
+    .action, button[aria-pressed="true"] { color: var(--hub-accent); background: var(--hub-accent-bg); font-weight: 600 }
+    .primary { color: var(--hub-primary-text); background: var(--hub-primary); border-color: transparent }
+    .primary:hover { background: var(--hub-primary); filter: brightness(1.1) }
+    .panel, .metric, .popup { border: 1px solid var(--hub-line); border-radius: 14px; background: var(--hub-surface); padding: 19px; min-width: 0 }
+    .metrics { display: grid; grid-template-columns: 1fr 1.2fr 1.22fr .9fr; gap: 14px }
+    .metric { padding: 18px 15px; gap: 13px; min-height: 135px }
+    .metric strong { display: block; font-size: clamp(21px,1.84vw,32px); letter-spacing: -.035em; line-height: 1.35; margin: 3px 0; overflow-wrap: anywhere }
+    .metric div { min-width: 0 }
+    .metric small { display: block; font-size: 12px }
+    .metric svg { width: 38px; height: 38px; padding: 9px; border-radius: 10px; flex: none; background: var(--hub-accent-bg); color: var(--hub-accent) }
+    .metric:nth-child(2) svg { background: var(--hub-warning-bg); color: var(--hub-warning) }
+    .metric:nth-child(3) svg { background: var(--hub-success-bg); color: var(--hub-success) }
+    .metric:nth-child(4) svg { background: color-mix(in srgb,#9653da 14%,transparent); color: color-mix(in srgb,#9653da 77%,var(--hub-text)) }
+    svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round }
+    #actual { color: var(--hub-success) }
+    #cost { color: var(--hub-warning) }
+    #cache { text-decoration: underline dotted; text-underline-offset: 3px; cursor: help }
+    .toolbar { padding: 14px 18px; background: var(--hub-subtle) }
+    #scope-title, #scope-label { overflow-wrap: anywhere }
+    #scope-title { max-width: 210px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+    .picker { position: relative; max-width: 100% }
+    .picker > button { min-width: 138px; max-width: 100% }
+    .picker > button[aria-expanded=true] { outline: 2px solid var(--hub-focus) }
+    .popup { z-index: 5; position: absolute; left: var(--popup-left, 0); top: calc(100% + 8px); width: min(380px,calc(100vw - var(--hub-width) - 40px)); padding: 12px; box-shadow: 0 10px 35px #0a244424; max-height: 70vh; overflow: auto }
+    #ranges { display: grid; grid-template-columns: 1fr 1fr; gap: 3px }
+    #ranges button, .toggle button { border: 0; font-size: 13px }
+    .dates { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin: 10px 0; padding-top: 12px; border-top: 1px solid var(--hub-line) }
+    .dates input, #scope-menu :is(select,input[type=search]) { display: block; margin-top: 6px; width: 100%; padding: 6px }
+    #choices { max-height: 220px; overflow: auto; margin: 8px 0 }
+    #choices label { display: flex; align-items: center; gap: 6px; padding: 5px 0; color: var(--hub-text); overflow-wrap: anywhere; cursor: pointer }
+    #choices label:hover { background: var(--hub-hover) }
+    .toggle { display: flex; padding: 3px; border-radius: 9px; background: var(--hub-subtle); gap: 3px }
+    .toggle button { padding: 5px 9px; font-size: 12px }
+    .toggle button[aria-pressed="false"] { color: var(--hub-muted); background: transparent }
+    .toggle button[aria-pressed="true"] { background: var(--hub-surface); box-shadow: 0 1px 4px #0a24441c }
+    #notice, #selection-error { padding: 10px 12px; color: var(--hub-warning); background: var(--hub-warning-bg); border-radius: 8px }
+    #notice:empty, #selection-error:empty { display: none }
+    #notice[role=alert] { color: var(--hub-danger); background: var(--hub-danger-bg) }
+    #content { display: grid; gap: 18px; min-width: 0; grid-template-columns: minmax(0,1fr) }
+    #distributions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px }
+    .breakdown { display: flex; align-items: center; gap: 16px; margin-top: 12px; min-height: 178px }
+    .ring { flex: none; width: clamp(104px,10vw,170px); aspect-ratio: 1; border-radius: 50%; display: grid; place-items: center }
+    .ring::after { content: ""; width: 59%; aspect-ratio: 1; border-radius: 50%; background: var(--hub-surface) }
+    .scroll { overflow: auto; max-height: 320px; min-width: 0; flex: 1 }
+    .breakdown .scroll { max-height: 226px }
+    table { border-collapse: separate; border-spacing: 0; width: 100%; text-align: right; font-size: 13px; white-space: nowrap }
+    td, th { border-bottom: 1px solid var(--hub-line); padding: 8px 9px }
+    th { position: sticky; top: 0; background: var(--hub-surface); font-size: 12px; color: var(--hub-muted); font-weight: 550 }
+    tr:last-child td { border: none }
+    tr:hover td { background: var(--hub-hover) }
+    td:first-child, th:first-child { text-align: left; padding-left: 2px }
+    .breakdown :is(td,th) { padding: 6px 4px; font-size: 12px }
+    .breakdown td:first-child { max-width: 155px; text-overflow: ellipsis; overflow: hidden }
+    .key { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 7px }
+    #bars { display: flex; gap: 5px; align-items: stretch; overflow-x: auto; margin-top: 14px; padding-bottom: 8px }
+    .bar { flex: 1 0 36px; padding: 0; background: none; border: none; color: var(--hub-muted); font-size: 11px; white-space: nowrap }
+    .track { display: flex; align-items: end; height: 142px; border-bottom: 1px solid var(--hub-line); background: repeating-linear-gradient(to top,transparent 0 34px,var(--hub-subtle) 34px 35px); margin-bottom: 4px }
+    .fill { width: 74%; margin: 0 auto; max-width: 68px; background: #5086d8; border-radius: 5px 5px 0 0 }
+    .bar:is(:hover,:focus-visible) .fill { background: #0fa396 }
+    details { margin-top: 14px }
+    summary { color: var(--hub-accent); font-weight: 600; cursor: pointer }
+    #price-panel .row { margin: 12px 0 }
+    #price-panel input { width: 120px }
+    #ratio { color: var(--hub-success); font-size: 19px }
+    @media (max-width: 1210px) {
+      .metric { display: block; position: relative }
+      .metric svg { position: absolute; right: 12px; top: 12px; width: 30px; height: 30px; padding: 6px }
+      .breakdown { flex-direction: column; align-items: stretch }
+      .breakdown .ring { align-self: center; width: 125px }
+      .breakdown .scroll { flex: auto }
+    }
+    @media (max-width: 1060px) {
+      .metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
+      .metric { min-height: 120px }
+      #distributions { grid-template-columns: minmax(0,1fr) }
+      .breakdown { flex-direction: row; align-items: center }
+      .toolbar { align-items: start }
+    }
+    @media (max-width: 780px) {
+      .breakdown { flex-direction: column; align-items: stretch }
+      .toolbar, .toolbar > .row { position: static }
+      .popup { position: fixed; inset: 12vh auto auto calc(var(--hub-width) + 16px); max-height: 78vh }
+      .panel { padding: 13px }
+      .metric { padding: 12px }
+      .metric svg { display: none }
+      .metrics { gap: 8px }
+      main { padding-top: 20px; gap: 12px }
+    }
+    @media (max-width: 470px) {
+      .dates { grid-template-columns: minmax(0,1fr) }
+      .metrics { grid-template-columns: minmax(0,1fr) }
+      .metric { display: flex; min-height: auto }
+      .metric svg { display: block; position: static }
+    }
+  </style>
+</head>
+<body>
+<aside class="hub-nav">
+  <span class="hub-brand">Sub2API 工作台</span>
+  <nav aria-label="监控模式">
+    <a href="/">运维监控</a>
+    <a href="/accounts" __ACCOUNT_NAV_HIDDEN__>账号 Monitor</a>
+    <a href="/usage" aria-current="page">用量分析</a>
+  </nav>
+  <button type="button" class="hub-theme-toggle" aria-pressed="false">夜间模式</button>
+</aside>
+<main>
+  <header class="between">
+    <div><p class="kicker">SUB2API / USAGE</p><h1>用量分析</h1><p id="period" class="muted">今天 · 北京时间</p></div>
+    <div class="row"><span id="status" role="status" class="muted"></span><button class="action" id="refresh">刷新数据</button></div>
+  </header>
+  <section class="metrics" aria-label="用量汇总">
+    <article class="metric">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8m-8 4h5"/></svg>
+      <div><p>总请求数</p><strong id="requests">—</strong><small id="scope-label">全部账号</small></div>
+    </article>
+    <article class="metric">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg>
+      <div><p>总 Token</p><strong id="tokens">—</strong><small id="io">输入 — / 输出 —</small><small id="cache" tabindex="0">缓存 —</small></div>
+    </article>
+    <article class="metric">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v12m3-10h-4a2 2 0 0 0 0 4h2a2 2 0 0 1 0 4H9"/></svg>
+      <div><p>总消费</p><strong id="actual">—</strong><small id="cost">成本 —</small><small id="standard">标准 —</small></div>
+    </article>
+    <article class="metric">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6h5"/></svg>
+      <div><p>平均耗时</p><strong id="duration">—</strong></div>
+    </article>
+  </section>
+  <section class="panel toolbar between" aria-label="筛选用量">
+    <div class="row">
+      <label for="range">时间轴</label>
+      <div class="picker">
+        <button id="range" aria-controls="range-menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/></svg>
+          <span id="range-label">今天</span><span aria-hidden="true">⌄</span>
+        </button>
+        <div class="popup" id="range-menu" hidden>
+          <div id="ranges">
+            <button data-range="today" aria-pressed="true">今天</button><button data-range="yesterday">昨天</button>
+            <button data-range="24h">近 24 小时</button><button data-range="7d">近 7 天</button>
+            <button data-range="14d">近 14 天</button><button data-range="30d">近 30 天</button>
+            <button data-range="month">本月</button><button data-range="last_month">上月</button>
+          </div>
+          <form id="custom">
+            <div class="dates"><label>开始日期<input type="date" id="start" required></label><label>结束日期<input type="date" id="end" required></label></div>
+            <div class="between"><span class="muted">含首尾两天 · 北京时间</span><button class="primary">应用</button></div>
+          </form>
+        </div>
+      </div>
+      <label for="scope">查询范围</label>
+      <div class="picker">
+        <button id="scope" aria-controls="scope-menu" aria-expanded="false"><span id="scope-title">全部账号</span><span aria-hidden="true">⌄</span></button>
+        <div class="popup" id="scope-menu" hidden>
+          <label>查询方式<select id="mode"><option value="all">全部账号</option><option value="accounts">自选账号（可多选）</option><option value="groups">Sub2API 分组（可多选）</option></select></label>
+          <div id="selector" hidden>
+            <input type="search" id="search" aria-label="搜索名称或编号" placeholder="搜索名称或编号">
+            <div id="choices"></div>
+            <p class="muted" id="selected"></p>
+          </div>
+          <p id="selection-error" role="alert"></p>
+          <div class="between"><button id="clear">清空选择</button><button class="primary" id="apply">查询用量</button></div>
+        </div>
+      </div>
+    </div>
+    <label class="row">粒度<select id="unit"><option value="hour">按小时</option><option value="day">按天</option></select></label>
+  </section>
+  <p id="notice" role="status"></p>
+  <div id="content" hidden>
+    <div id="distributions">
+      <section class="panel" id="models"><div class="between"><h2>模型分布</h2></div><div class="breakdown"></div></section>
+      <section class="panel" id="groups"><div class="between"><h2>分组使用分布</h2></div><div class="breakdown"></div></section>
+    </div>
+    <section class="panel" id="price-panel">
+      <div class="between"><h2>账号用量与倍率</h2><button id="export" class="action">导出 Excel</button></div>
+      <div class="row">
+        <label>总购买价（元） <input type="number" id="price" min="0" step="0.01" placeholder="填写购买价"></label>
+        <label>金额口径 <select id="basis"><option value="cost">标准金额</option><option value="actual_cost">实际扣费</option><option value="account_cost">账号成本</option></select></label>
+        <span id="calculation" class="muted"></span><strong id="ratio"></strong>
+      </div>
+      <div class="scroll">
+        <table><thead><tr><th>账号</th><th>请求数</th><th>总 Token</th><th>所选金额</th><th>购买价（元）</th><th>倍率</th></tr></thead><tbody id="members"></tbody></table>
+      </div>
+      <small>总购买价按账号均分，可逐个修改。倍率 = 购买价（元）÷ 所选金额（美元）。</small>
+    </section>
+    <section class="panel" id="trend">
+      <div class="between"><h2>Token 消耗趋势</h2><span class="muted" id="highlight"></span></div>
+      <div id="bars"></div>
+      <details><summary id="detail-label">用量明细</summary><div class="scroll">
+        <table><thead><tr><th>时间</th><th>请求数</th><th>输入</th><th>输出</th><th>缓存写入</th><th>缓存读取</th><th>总 Token</th><th>标准金额</th><th>实际扣费</th></tr></thead><tbody id="details"></tbody></table>
+      </div></details>
+    </section>
+  </div>
+</main>
+</body>
+</html>
