@@ -10,6 +10,7 @@ import math
 import sqlite3
 import threading
 import time
+from urllib.error import HTTPError
 
 import account_monitor
 from account_tuning import WINDOW, closed_window, utc
@@ -22,6 +23,19 @@ MIN_SLOTS = math.ceil(SLOTS * .9)
 
 class Incomplete(ValueError):
     pass
+
+
+def read_error(exc, label):
+    # Upstream error strings can contain response bodies, identities and signed URLs.
+    if isinstance(exc, Incomplete):
+        return str(exc)
+    if isinstance(exc, HTTPError) and exc.code in (401, 403):
+        return f"{label}（HTTP {exc.code}），请核对采集身份和读取权限"
+    if isinstance(exc, HTTPError) and exc.code == 429:
+        return f"{label}（HTTP 429），读取受限，等待重试"
+    if isinstance(exc, TimeoutError):
+        return f"{label}，请求超时或后台读取预算不足"
+    return f"{label}，请核对接口、读取权限和采样预算"
 
 
 def timestamp(value):
@@ -48,16 +62,26 @@ def readable(value):
 def ledger_status(ledger):
     """No schema creation, migration or write locks from a quality request."""
     path = ledger.database
-    if not path.exists():
-        if path.with_name(path.name + '.initialized').exists():
-            raise Incomplete("操作记录缺失")
-        return set(), {}
+    try:
+        path.stat()
+    except FileNotFoundError:
+        try:
+            path.with_name(path.name + '.initialized').stat()
+        except FileNotFoundError:
+            return set(), {}
+        raise Incomplete("操作记录缺失") from None
     blocked, changes = set(), {}
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.25)
     try:
         db.execute("BEGIN")
         tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if ("operations" not in tables or version not in (0, 1)
+                or ("schedule_operations" in tables) != (version == 1)):
+            raise Incomplete("操作记录结构不可核实")
         site = (ledger.site,)
+        blocked.update(str(x) for x, in db.execute(
+            "SELECT DISTINCT account_id FROM operations WHERE site=? AND outcome IN ('pending','unknown')", site))
         if 'schedule_operations' in tables:
             blocked.update(str(x) for x, in db.execute(
                 "SELECT account_id FROM schedule_operations WHERE site=? AND pending=1", site))
@@ -102,7 +126,8 @@ def directory(accounts, names, *, complete, available, models, groups, now):
         mapping = (row.get("credentials") or {}).get("model_mapping") if supported else {}
         extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
         try:
-            exhausted = float(extra.get("codex_7d_used_percent") or extra.get("used_7d_percent") or 0) >= 100
+            usage = float(extra.get("codex_7d_used_percent") or extra.get("used_7d_percent") or 0)
+            exhausted = not math.isfinite(usage) or not 0 <= usage < 100
         except (ValueError, TypeError, OverflowError):
             exhausted = True
         signature = digest(json.dumps([ids, limit, row.get("priority"), row.get("schedulable"), verified,
@@ -116,10 +141,12 @@ def directory(accounts, names, *, complete, available, models, groups, now):
                            complete=verified, limit=limit if valid else None, signature=signature,
                            platform=row.get("platform"), proxy=identifier(row.get("proxy_id")),
                            route_known=(row.get("proxy_mode") in ("direct", "none") or
-                                        ("proxy_id" in row and row.get("proxy_mode") != "random")),
+                                        (bool(identifier(row.get("proxy_id"))) and row.get("proxy_mode") != "random")),
                            exhausted=exhausted,
                            models=supported, available_models=[m for m in supported if available(row, m, now)],
-                           active=valid and available(row, None, now), enabled=row.get("schedulable") is True)
+                           active=(valid and available(row, None, now) and row.get("is_available") is not False
+                                   and not row.get("is_rate_limited") and not row.get("has_error")),
+                           enabled=row.get("schedulable") is True)
     return result
 
 
@@ -332,6 +359,9 @@ def collect_window(end, read, normalize):
         stamp, status = row["ts"], row["status"]
         aid = identifier(row["account_id"])
         ctx = scope(item)
+        if stamp == end:
+            # An inclusive upstream end belongs to the next window.
+            continue
         raw_counts[ctx[0]] += 1
         if raw_counts[ctx[0]] > GROUP_LIMIT:
             raise Incomplete("单组 3 小时超过 5 万条请求")
@@ -362,6 +392,7 @@ def collect_window(end, read, normalize):
         last = max(x[0] for x in records)
         final_context = None
         for stamp, aid, ctx, status, overloaded in records:
+            merged = None
             if outcome:
                 merged = merge_scope(ctx, outcome[1])
                 if merged is None:
@@ -376,9 +407,13 @@ def collect_window(end, read, normalize):
             cell.failed += 1
             cell.overloaded += int(overloaded)
             cell.errors[failure_kind(status, overloaded)] += 1
-            if not outcome or outcome[1][0] != ctx[0] or request in uncertain_order:
+            if (not outcome or merged is None
+                    or request in uncertain_order or not outcome[0][0]
+                    or (outcome[3] == "success" and (not outcome[2] or last >= outcome[0][1]))):
                 cell.unknown += 1
                 out.issues.add(aid)
+                if outcome and outcome[2]:
+                    out.issues.add(outcome[2])
             elif outcome[3] == "success":
                 cell.recovered += 1
         if outcome and outcome[3] == "error":
@@ -448,9 +483,9 @@ class Sampler:
             with self.lock:
                 self.load.add(time.time(), accounts, data)
                 self.load_message = ""
-        except Exception:
+        except Exception as exc:
             with self.lock:
-                self.load_message = "并发占用或排队采样不可用"
+                self.load_message = read_error(exc, "并发占用或排队采样不可用")
                 self.next_load = time.time() + 120
 
     def _collect(self, end, normalize):
@@ -467,7 +502,7 @@ class Sampler:
                 self.message = ""
         except Exception as exc:
             with self.lock:
-                self.message = str(exc) if isinstance(exc, Incomplete) else "尝试详情或请求日志未完整取得，请核对读取权限和采样预算"
+                self.message = read_error(exc, "尝试详情或请求日志未完整取得")
                 self.retry = time.time() + 180
         finally:
             with self.lock:

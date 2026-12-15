@@ -1665,16 +1665,20 @@ class Store:
             upstream = self.value["upstream_errors"]
             directory_source = self.value["sources"]["accounts"]
             connected = self.value["connected"]
-            upstream_ok = self.value["sources"]["upstream"]["state"] == "ok"
+            upstream_source = self.value["sources"]["upstream"]
+            upstream_ok = upstream_source["state"] == "ok"
             names = {key: quality_sampler.readable(value) or f"账号 #{key}" for key, value in self.account_names.items()}
             source = dict(self.value["sources"]["usage"])
             history = dict(self.value["usage_history"])
             ops_source = dict(self.value["sources"]["logs"])
             ops_history = dict(self.value["history"])
-        if review:
-            if directory_source["state"] != "ok":
+        # Share directory visibility with the legacy speed view after the first poll.
+        # Only the account view starts additional background reads.
+        if review or directory_source["state"] != "waiting":
+            if (directory_source["state"] != "ok" or
+                    stamp - (parse_time(directory_source.get("updated_at")) or 0) > max(3*POLL_SECONDS, 180)):
                 return {"error": "账号目录未同步，已隐藏旧建议"}
-            enabled = os.getenv("OPS_ACCOUNT_OVERLOAD_ENABLED", "true").strip().lower() == "true"
+            enabled = review and os.getenv("OPS_ACCOUNT_OVERLOAD_ENABLED", "true").strip().lower() == "true"
             accounts, loads, windows, message, load_note = self.quality_sampler.snapshot(stamp, normalize_log, enabled)
             names = {key: row["name"] for key, row in accounts.items()}
             if not accounts and self.account_names:
@@ -1701,10 +1705,18 @@ class Store:
         result["stability_complete"] = (result["assessment_ready"] and upstream_ok and
                                         ops_source.get("state") == "ok" and ops_history.get("state") == "ok"
                                         and DATA_RETENTION_HOURS >= 168)
+        for row in result["rows"]:
+            for field in ("model", "reasoning_effort", "service_tier"):
+                row[field] = quality_sampler.readable(row.get(field)) or "—"
+        with self.lock:
+            if self.value["sources"]["accounts"] is not directory_source:
+                return {"error": "账号目录正在刷新，请稍后重试"}
         if review:
             daily_ready = True
             if not connected or not upstream_ok or ops_source.get("state") != "ok" or ops_history.get("state") != "ok":
                 message = "请求或上游日志未完整同步，暂停建议"
+                if ops_history.get("state") == "partial":
+                    message = "历史回填未完整覆盖，暂停建议，请核对日志接口和历史采样页数上限"
                 daily_ready = False
             elif not result["assessment_ready"]:
                 message = "用量数据未完整同步，暂停建议"
@@ -1712,7 +1724,7 @@ class Store:
             elif load_note:
                 message = load_note
             if any(stamp - (parse_time(s.get("updated_at")) or 0) > max(3*POLL_SECONDS, 180)
-                   for s in (directory_source, source, ops_source)):
+                   for s in (directory_source, source, ops_source, upstream_source)):
                 message = "采样已过期，已隐藏建议"
                 daily_ready = False
             try:
@@ -1724,12 +1736,6 @@ class Store:
                         message = "操作状态待核实，暂停建议"
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError, AttributeError):
                 blocked, changes, message = set(), {}, "操作记录不可核实，暂停建议"
-            for row in result["rows"]:
-                groups = accounts[row["account_id"]]["groups"]
-                if row.get("group_id") not in groups:
-                    row["group_id"] = ""
-                for field in ("model", "reasoning_effort", "service_tier"):
-                    row[field] = quality_sampler.readable(row.get(field)) or "—"
             info = quality_review.review(accounts, loads, windows, result["rows"], attempts, stamp, blocked, changes,
                                          max(2, MIN_GROUP_MODEL_CAPACITY, MIN_GROUP_CAPACITY), message)
             info["daily_ready"] = daily_ready

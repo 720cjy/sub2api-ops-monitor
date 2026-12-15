@@ -72,11 +72,15 @@ class Index:
 
 def capacity(aid, account, groups, accounts, loads, blocked, views, minimum, start, recent):
     """Reserve headroom once per physical backup, including all its other workloads."""
+    if not account["route_known"]:
+        return {"ready": False, "reason": "代理路径未核实"}
     models = set(account["models"])
     if not models:
         return {"ready": False, "reason": "模型支持范围未知"}
+    if any(scope[1] not in models for v in views for gid in groups for scope in v.conditions[aid, gid]):
+        return {"ready": False, "reason": "实际使用的模型与账号映射不一致"}
     demand = loads[aid]["windows"]
-    if any(w["samples"] < MIN_SLOTS for w in demand):
+    if any(w["samples"] < MIN_SLOTS or w["peak"] is None for w in demand):
         return {"ready": False, "reason": "峰值并发采样不足"}
     peak = max(w["peak"] for w in demand)
     if not peak:
@@ -85,6 +89,7 @@ def capacity(aid, account, groups, accounts, loads, blocked, views, minimum, sta
     slots = {}
     for key, other in accounts.items():
         if (key == aid or key in blocked or key in recent or not other["active"] or not other["complete"]
+                or not other["route_known"] or not other["enabled"]
                 or other["exhausted"] or (other["proxy"] and other["proxy"] == account["proxy"])
                 or other["platform"] != account["platform"] or not set(groups).intersection(other["groups"])
                 or not loads[key]["since"] or loads[key]["since"] > start
@@ -94,7 +99,7 @@ def capacity(aid, account, groups, accounts, loads, blocked, views, minimum, sta
                        for v in views)):
             continue
         samples = loads[key]["windows"]
-        if all(w["samples"] >= MIN_SLOTS for w in samples):
+        if all(w["samples"] >= MIN_SLOTS and w["peak"] is not None for w in samples):
             free = other["limit"] - max(w["peak"] for w in samples)
             if free > 0:
                 slots[key] = free
@@ -209,7 +214,7 @@ def assess(row, aid, accounts, loads, views, blocked, minimum, start, recent):
             return "维持", "两窗流量相差超过 1.5 倍"
         if any(s["samples"] < MIN_SLOTS or s["full"] * 10 < s["samples"] for s in row["load"]):
             return "维持", "需求未确认，缺少持续满载并排队的证据"
-        if row["speed"] != "正常" or aid in recent:
+        if row["speed"] != "正常" or aid in recent or set(account["available_models"]) != set(account["models"]):
             return "维持", "速度未确认稳定或近期出现异常"
         row["target"] = min(6, current+2)
         return "建议升并发", "两窗流量稳定，满载并排队采样均达到 10%"
@@ -244,6 +249,8 @@ def review(accounts, loads, windows, speed, attempts, now, blocked, changes, min
         elif attempt["status"] == "success":
             daily[key].success += 1
             trend[key][slot].success += 1
+    # A recently changed backup has not established its capacity under this configuration.
+    recent.update(key for key, stamp in changes.items() if stamp > start)
     rows = []
     for aid, account in accounts.items():
         speeds = by_account[aid]

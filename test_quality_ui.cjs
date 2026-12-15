@@ -20,15 +20,20 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   }));
   const speeds = rows.map((r,i)=>({account_id:r.id,group_id:'1', model:i<25?'a':'b',recent_metrics:{},reasons:[]}));
   const data = {review:{rows},rows:[...speeds,...speeds]};
-  let load, expire, failed=false;
+  let load, expire, timeout, stall=false, failed=false;
   const calls=[];
   const document = {
     querySelector:()=>tabs, createElement:element, head:{appendChild(){}},
     addEventListener(name,handler){expire=handler;},
   };
   vm.runInNewContext(readFileSync(join(__dirname,'quality.js'),'utf8'), {
-    document, setInterval(fn){load=fn;}, Option:function(){},
-    fetch:async(url,options)=>{calls.push([url,options.method||'GET']);return {ok:!failed,json:async()=>data};},
+    document, AbortController, setInterval(fn){load=fn;}, Option:function(){},
+    setTimeout(fn){timeout=fn;},clearTimeout(){},
+    fetch:async(url,options)=>{
+      calls.push([url,options.method||'GET']);
+      if (stall) return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(Error())));
+      return {ok:!failed,json:async()=>data};
+    },
   });
   const count = () => (get('#quality-rows').innerHTML.match(/<tr>/g)||[]).length;
   const info = () => get('#quality-info').textContent;
@@ -71,6 +76,17 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   await load();
   assert.equal(count(),20);
   assert.ok(calls.every(([url,method])=>url==='/api/quality?view=accounts' && method==='GET'));
+  stall=true;
+  const pending=load(), n=calls.length;
+  await load();
+  assert.equal(calls.length,n);
+  timeout();
+  await pending;
+  assert.equal(count(),0);
+  assert.match(get('#quality-message').textContent,/超时/);
+  stall=false;
+  await load();
+  assert.equal(count(),20);
   expire();
   assert.equal(count(),0);
   assert.equal(info(),'');

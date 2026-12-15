@@ -103,6 +103,7 @@
   const prev = el('prev'), next = el('next'), jump = el('page'), go = el('go'), info = el('info');
   const pageSize = 20;
   let data = null, page = 1, generation = 0, selected = null;
+  let pending = null;
   const tone = action => ({'复核移组':'q-risk','建议降并发':'q-watch','建议升并发':'q-gain',
     '先补容量':'q-watch','排查异常':'q-watch','排查共性':'q-watch'})[action] || '';
   const conditions = s => [s.stream===true?'流式':s.stream===false?'非流式':'流式未知',s.tier,s.effort]
@@ -207,6 +208,8 @@
   }
   function clear(message) {
     ++generation;
+    pending?.abort();
+    pending=null;
     data=null;
     selected=null;
     page=jump.value=1;
@@ -220,13 +223,20 @@
   }
   document.addEventListener('ops-access-expired',()=>clear('访问已失效，请重新登录后刷新'));
   async function load() {
-    if(panel.classList.contains('hidden'))return;
+    if(panel.classList.contains('hidden') || pending)return;
     const current=++generation;
+    const controller = pending = new AbortController();
+    const timeout = setTimeout(()=>controller.abort(), 25000);
     try {
-      const response=await fetch('/api/quality?view=accounts',{cache:'no-store',redirect:'manual'});
+      const response=await fetch('/api/quality?view=accounts',{cache:'no-store',redirect:'manual',signal:controller.signal});
       if(current!==generation)return;
       if([401,403].includes(response.status)||response.type==='opaqueredirect'){
         clear('访问已失效，请重新登录后刷新');return;
+      }
+      if (response.status===503) {
+        const failure=await response.json();
+        if(current===generation)clear(failure.error || '采样不可用，已隐藏旧建议');
+        return;
       }
       if(!response.ok)throw Error('HTTP '+response.status);
       const result=await response.json();
@@ -257,7 +267,10 @@
       el('note').textContent=[v.warning,v.load_note,v.unlinked?'缺少请求关联 '+v.unlinked+' 条':''].filter(Boolean).join(' · ');
       render();
     } catch {
-      if(current===generation)clear('质量数据读取失败，已隐藏旧建议 · '+time(Date.now()/1000));
+      if(current===generation)clear((controller.signal.aborted?'质量数据读取超时':'质量数据读取失败')+'，已隐藏旧建议 · '+time(Date.now()/1000));
+    } finally {
+      clearTimeout(timeout);
+      if(pending===controller)pending=null;
     }
   }
   tab.addEventListener('click',()=>{

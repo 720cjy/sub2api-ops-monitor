@@ -133,6 +133,26 @@ class RecommendationTests(unittest.TestCase):
         self.loads["1"]["windows"][0]["samples"] = qs.MIN_SLOTS-1
         self.assertNotEqual(self.result()["action"],"复核移组")
 
+    def test_unverified_or_recently_changed_backups_do_not_count(self):
+        for key in ("2", "3"):
+            self.accounts[key]["route_known"] = False
+        self.assertEqual(self.result()["action"], "先补容量")
+        for key in ("2", "3"):
+            self.accounts[key]["route_known"] = True
+        self.args["changes"] = {"2": END-1, "4": END-2}
+        self.assertEqual(self.result()["groups"][0]["capacity"]["backups"], 1)
+        self.assertEqual(self.result()["action"], "先补容量")
+
+    def test_unknown_model_or_route_blocks_concurrency_reduction(self):
+        self.single(6, severe)
+        self.row["route_known"] = False
+        self.assertIsNone(self.result()["target"])
+        self.row["route_known"] = True
+        for w in self.windows:
+            w.cells["1", ("19", "unmapped", *SCOPE[2:])] = severe()
+        self.assertIsNone(self.result()["target"])
+        self.assertIn("映射", self.result()["reason"])
+
     def test_overload_thresholds_no_reverse_increase(self):
         self.single(6,lambda:qs.Counts(success=1496,failed=204,overloaded=204))
         self.assertEqual(self.result()["target"],2)
@@ -229,6 +249,32 @@ class ClosedWindowTests(unittest.TestCase):
         self.assertNotIn("sensitive-id",repr(view))
         self.assertNotIn("server_is_overloaded",repr(view))
 
+    def test_success_must_be_attributable_and_after_the_failed_attempt(self):
+        for shift, actor in ((-1, 2), (0, 2), (1, None)):
+            self.logs = [dict(self.base, kind="success", account_id=actor, created_at=
+                              datetime.fromtimestamp(self.stamp+shift, timezone.utc).isoformat())]
+            view = self.collect()
+            self.assertEqual(view.cells["1", SCOPE].recovered, 0)
+            self.assertEqual(view.cells["1", SCOPE].unknown, 1)
+            self.assertIn("1", view.issues)
+            if actor:
+                self.assertIn(str(actor), view.issues)
+
+    def test_read_errors_hide_sensitive_details_and_back_off(self):
+        sampler = qs.Sampler()
+        sampler.update(fixture()[0], NOW)
+        for status in (403, 429):
+            exception = qs.HTTPError("https://example.invalid/hidden", status, "secret", {}, None)
+            with patch.object(qs, "reader", side_effect=exception):
+                sampler._collect(END, app.normalize_log)
+                sampler.next_load = 0
+                sampler.sample_load()
+            for message in (sampler.message, sampler.load_message):
+                self.assertIn(str(status), message)
+                self.assertNotIn("secret", message)
+                self.assertNotIn("hidden", message)
+            self.assertGreater(sampler.retry, time.time())
+
     def test_dedup_and_final_attribution(self):
         self.events += [self.event,dict(self.event,upstream_request_id="other",at_unix_ms=self.stamp*1000-1)]
         a = self.collect().cells["1",SCOPE]
@@ -246,6 +292,11 @@ class ClosedWindowTests(unittest.TestCase):
     def test_plain_503_is_not_overload(self):
         self.events[0]["message"]="gateway unavailable"
         self.assertEqual(self.collect().cells["1",SCOPE].overloaded,0)
+
+    def test_inclusive_end_belongs_to_the_next_window(self):
+        self.logs.append(dict(self.base, account_id=2, kind="success", request_id="next",
+                              created_at=datetime.fromtimestamp(END, timezone.utc).isoformat()))
+        self.assertEqual(self.collect().cells["2", SCOPE].success, 0)
 
     def test_unknown_attempt_order_and_unassigned_requests(self):
         self.logs.append(dict(self.base, id=99, account_id=None, kind="error", request_id=None))
@@ -327,6 +378,18 @@ class ClosedWindowTests(unittest.TestCase):
             self.assertEqual(qs.ledger_status(ledger)[0],{"1"})
             self.assertEqual(before,p.read_bytes())
 
+    def test_unknown_card_receipt_or_corrupt_ledger_blocks_advice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp)/"ledger"
+            ledger = account_monitor.ResetCardActions(p, "http://localhost")
+            with ledger._db() as db:
+                db.execute("INSERT INTO operations (site,account_id,id,outcome,updated_at,operator) "
+                           "VALUES (?,?,?,?,?,?)", (ledger.site, 1, "test", "unknown", "0", "sample"))
+            self.assertEqual(qs.ledger_status(ledger)[0], {"1"})
+            p.write_bytes(b"")
+            with self.assertRaises(qs.Incomplete):
+                qs.ledger_status(ledger)
+
 
 class ReviewIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -359,8 +422,11 @@ class ReviewIntegrationTests(unittest.TestCase):
         result = snapshot["review"]["rows"][0]
         self.assertEqual(result["action"], "复核移组")
         self.assertEqual([g["id"] for g in result["groups"] if g["review"]], ["19"])
+        legacy = self.store.quality_snapshot()
+        self.assertFalse(self.store.quality_sampler.snapshot.call_args.args[2])
         for hidden in ("hidden", "private-id", "private-text", "@example.invalid"):
             self.assertNotIn(hidden, json.dumps(snapshot))
+            self.assertNotIn(hidden, json.dumps(legacy))
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_sync_failure_invalidates_advice(self):
@@ -373,6 +439,16 @@ class ReviewIntegrationTests(unittest.TestCase):
             self.assertEqual(row["action"], "继续采样")
         self.store.value["sources"]["accounts"]["state"] = "error"
         self.assertEqual(set(self.store.quality_snapshot(review=True)), {"error"})
+
+    def test_expired_directory_hidden_and_stale_upstream_blocked(self):
+        stale = datetime.fromtimestamp(time.time()-86400, timezone.utc).isoformat()
+        self.store.value["sources"]["upstream"]["updated_at"] = stale
+        result = self.store.quality_snapshot(review=True)["review"]
+        self.assertFalse(result["daily_ready"])
+        self.assertTrue(all(row["action"] == "继续采样" for row in result["rows"]))
+        self.store.value["sources"]["accounts"]["updated_at"] = stale
+        self.assertEqual(set(self.store.quality_snapshot(review=True)), {"error"})
+        self.assertEqual(set(self.store.quality_snapshot()), {"error"})
 
 
 class SpeedTests(unittest.TestCase):
