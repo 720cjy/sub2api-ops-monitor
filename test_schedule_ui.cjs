@@ -11,7 +11,7 @@ const status = schedulable => ({id:21, schedulable, healthy:schedulable === true
   status:schedulable ? '正常' : '调度停止', status_category:schedulable ? 'normal' : 'stopped'});
 const delay = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {resolve, promise}; };
 
-async function page(onRequest, storage = new Map()) {
+async function page(onRequest, storage = new Map(), clock = {}) {
   const elements = new Map(), listeners = [], requests = [], prompts = [];
   const row = () => ({...status(true), name:'测试账号', groups:[]});
   const snapshot = () => ({accounts:[row()], updated_at:new Date().toISOString(), scheduling_enabled:true});
@@ -22,9 +22,11 @@ async function page(onRequest, storage = new Map()) {
   }
   const context = vm.createContext({
     document:{getElementById:element, querySelectorAll:() => [], querySelector:() => ({content:'page-token'}),
-      addEventListener() {}, hidden:true}, window:{addEventListener() {}}, location:{href:'https://test.invalid/accounts'},
+      addEventListener(type, fn) { if (type === 'visibilitychange') clock.onVisibility = fn; },
+      hidden:clock.hidden ?? true}, window:{addEventListener() {}}, location:{href:'https://test.invalid/accounts'},
     crypto:webcrypto, sessionStorage:{getItem:k => storage.get(k), setItem:(k,v) => storage.set(k,v)},
-    Option:class {}, URL, AbortSignal, setTimeout() {}, clearTimeout() {},
+    Option:class {}, URL, AbortSignal, Date:clock.Date || Date,
+    setTimeout:clock.setTimeout || (() => {}), clearTimeout:clock.clearTimeout || (() => {}),
     confirm(message) { prompts.push(message); return true; },
     async fetch(url, options) {
       const method = options.method || 'GET';
@@ -52,7 +54,9 @@ async function page(onRequest, storage = new Map()) {
     const event = {target:{closest:s => s === 'button[data-fold]' ? {dataset:{fold:key}} : null}};
     for (const listener of listeners) await listener(event);
   }
-  return {click, fold, cardQuery, html, requests, prompts, element, meta:() => element('meta').textContent,
+  return {click, fold, cardQuery, html, requests, prompts, element,
+    setHidden(hidden) { context.document.hidden = hidden; clock.onVisibility(); },
+    meta:() => element('meta').textContent,
     nextDelay:() => vm.runInContext('nextRefresh - Date.now()', context),
     refresh:() => vm.runInContext('refreshAccounts()', context)};
 }
@@ -286,33 +290,44 @@ test('an unhealthy account with scheduling off counts as stopped and has an icon
   assert.doesNotMatch(ui.html(), /调度已关/);
 });
 
+const visible = view => Array.from(view.html().matchAll(/<tr><td class="identity"><strong>(.*?)<\/strong>/g), m => m[1]);
+const sections = view => Array.from(view.html().matchAll(/data-fold="(\w+)"/g), m => m[1]);
+
 test('independent account sections preserve session state, count overlaps once and never submit writes', async () => {
   const rows = [
     {...status(false), id:1, status:'异常', status_category:'error', name:'Error <one>', groups:['A']},
     {...status(false), id:2, name:'Stopped two', groups:['B']},
     {...status(true), id:3, name:'Healthy three'},
-    {...status(true), id:4, name:'Limited four', status_category:'limited', status:'限流', healthy:false}
+    {...status(true), id:4, name:'Limited four', status_category:'limited', status:'限流', healthy:false},
+    {...status(true), id:5, name:'Expired five', expires_at:'2020-01-01T00:00:00Z'}
   ];
   const storage = new Map();
   const snapshot = () => Response.json({accounts:rows, updated_at:new Date().toISOString()});
   const ui = await page(snapshot, storage);
-  const visible = view => Array.from(view.html().matchAll(/<tr><td class="identity"><strong>(.*?)<\/strong>/g), m => m[1]);
-  assert.deepEqual(visible(ui), ['Limited four', 'Healthy three']);
+  assert.deepEqual(sections(ui), ['normal', 'expired', 'error', 'stopped']);
+  assert.deepEqual(visible(ui), []);
   assert.equal(ui.element('stopped').textContent, 2);
-  assert.equal((ui.html().match(/<strong>Error &lt;one&gt;/g) || []).length, 1);
+  assert.equal((ui.html().match(/<strong>Error &lt;one&gt;<\/strong>/g) || []).length, 1);
   assert.match(ui.html(), /其中 1 个调度停止/);
-  assert.match(ui.meta(), /显示 2 \/ 4 · 已折叠 2 个/);
+  assert.match(ui.html(), /含 1 个限流/);
+  assert.match(ui.meta(), /共 5 个账号 · 全部已折叠/);
+  await ui.fold('normal');
+  assert.deepEqual(visible(ui), ['Healthy three']);
+  assert.match(ui.meta(), /显示 1 \/ 5 · 已折叠 4 个/);
+  await ui.fold('expired');
+  assert.deepEqual(visible(ui), ['Healthy three','Expired five']);
   await ui.fold('error');
   assert.match(ui.html(), /data-fold="error" aria-expanded="true"/);
   assert.match(ui.html(), /data-fold="stopped" aria-expanded="false"/);
-  assert.equal(visible(ui)[0], 'Error &lt;one&gt;');
+  assert.deepEqual(visible(ui), ['Healthy three','Expired five','Error &lt;one&gt;','Limited four']);
   await ui.fold('stopped');
-  assert.equal(visible(ui).length, 4);
+  assert.equal(visible(ui).length, 5);
   await ui.fold('error');
+  await ui.fold('expired');
   await ui.refresh();
   const restored = await page(snapshot, storage);
   for (const view of [ui, restored]) {
-    assert.deepEqual(visible(view), ['Stopped two','Limited four','Healthy three']);
+    assert.deepEqual(visible(view), ['Healthy three','Stopped two']);
     assert.ok(view.requests.every(r => r.method === 'GET' && r.url === '/api/accounts'));
   }
   ui.element('search').value = 'error';
@@ -331,8 +346,10 @@ test('independent account sections preserve session state, count overlaps once a
   await ui.refresh();
   assert.deepEqual(visible(ui), visible(restored));
   rows.splice(0, 2);
+  rows.splice(1);
   await ui.refresh();
-  assert.doesNotMatch(ui.html(), /data-fold|Error &lt;one&gt;|Stopped two/);
+  assert.deepEqual(sections(ui), ['normal']);
+  assert.doesNotMatch(ui.html(), /Error &lt;one&gt;|Stopped two/);
 });
 
 test('a pending scheduling operation stays discoverable when the error section is closed', async () => {
@@ -340,6 +357,102 @@ test('a pending scheduling operation stays discoverable when the error section i
     accounts:[{...status(false), name:'Pending', schedule_operation_id:'b'.repeat(32)}]}));
   assert.match(ui.html(), /data-fold="error" aria-expanded="false".*1 个待核对/);
   await ui.fold('error');
+  assert.match(ui.html(), /核对调度/);
+  assert.equal(ui.requests.length, 1);
+});
+
+test('expired rows override healthy, error, limited and stopped without losing their diagnostic flags', async () => {
+  const past = '2026-12-15T09:00:00+08:00';
+  const now = Date.parse(past);
+  const rows = [
+    {...status(true), id:1, name:'A', expires_at:past},
+    {...status(false), id:2, name:'B', expires_at:past, status_category:'error', status:'异常'},
+    {...status(false), id:3, name:'C', expires_at:past},
+    {...status(true), id:4, name:'D', expires_at:past, status_category:'limited', status:'限流'},
+    {...status(true), id:5, name:'E', expires_at:'invalid', proxy_name:'test', proxy_expires_at:past},
+    {...status(true), id:6, name:'F', expires_at:'2026-12-18T01:00:00Z'},
+    {...status(true), id:7, name:'G', expires_at:null}
+  ];
+  const ui = await page(() => Response.json({accounts:rows, updated_at:past}), new Map(),
+    {Date:class extends Date { static now() { return now; } }});
+  assert.deepEqual(sections(ui), ['normal', 'expired']);
+  assert.equal(ui.element('expired').textContent, 4);
+  assert.equal(ui.element('expiring').textContent, 1);
+  assert.equal(ui.element('healthy').textContent, 3);
+  assert.equal(ui.element('problem-count').textContent, '5 个账号需关注');
+  assert.equal(ui.element('stopped').textContent, 2);
+  assert.equal((ui.html().match(/class="identity"/g) || []).length, 7);
+  await ui.fold('expired');
+  assert.deepEqual(visible(ui), ['A', 'B', 'C', 'D']);
+  assert.match(ui.html(), /class="pill expired">已过期/);
+  assert.match(ui.html(), /其中 2 个调度停止/);
+  for (const [status, names] of Object.entries({
+    normal:['F','E','G'], expired:['A','B','C','D'], stopped:['B','C'], expiring:['F'],
+    problem:['A','B','C','D','F'], error:['B'], limited:['D'], 'proxy-expiring':['E']
+  })) {
+    ui.element('status-filter').value = status;
+    ui.element('search').oninput();
+    assert.deepEqual(visible(ui), names, status);
+    assert.doesNotMatch(ui.html(), /data-fold/);
+  }
+  assert.equal(ui.requests.length, 1);
+});
+
+test('expiry boundaries reclassify without polling, on return from background and after renewal', async () => {
+  let now = Date.parse('2026-12-15T01:00:00Z');
+  const timers = new Map();
+  const clock = {
+    hidden:false, Date:class extends Date { static now() { return now; } },
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); }
+  };
+  const fire = ms => {
+    const pair = [...timers].find(([, delay]) => delay === ms);
+    assert.ok(pair, 'expected timer for '+ms+'ms');
+    timers.delete(pair[0]);
+    now += ms;
+    pair[0]();
+  };
+  const row = {...status(true), name:'A', expires_at:new Date(now+1000).toISOString()};
+  const soon = {...status(true), id:22, name:'B', expires_at:new Date(now+3*86400000+500).toISOString()};
+  let denied = false;
+  const ui = await page(() => denied ? new Response(null, {status:401})
+    : Response.json({accounts:[row, soon], updated_at:new Date(now).toISOString()}), new Map(), clock);
+  await ui.fold('normal');
+  assert.deepEqual(visible(ui), ['A','B']);
+  assert.equal(ui.element('expiring').textContent, 1);
+  fire(500);
+  assert.equal(ui.element('expiring').textContent, 2);
+  fire(500);
+  assert.equal(ui.element('expired').textContent, 1);
+  assert.deepEqual(visible(ui), ['B']);
+  await ui.fold('expired');
+  assert.deepEqual(visible(ui), ['B','A']);
+  assert.equal(ui.requests.length, 1);
+  row.expires_at = new Date(now+2000).toISOString();
+  await ui.refresh();
+  assert.deepEqual(sections(ui), ['normal']);
+  ui.setHidden(true);
+  fire(2000);
+  ui.setHidden(false);
+  assert.deepEqual(sections(ui), ['normal','expired']);
+  assert.deepEqual(visible(ui), ['B','A']);
+  assert.equal(ui.requests.length, 2);
+  row.expires_at = new Date(now+1500).toISOString();
+  await ui.refresh();
+  denied = true;
+  await ui.refresh();
+  assert.equal(ui.element('expired').textContent, '—');
+  assert.equal(timers.size, 0);
+  assert.doesNotMatch(ui.html(), /data-fold|class="identity"/);
+});
+
+test('expired accounts with uncertain dispatch stay in the expired section with a review badge', async () => {
+  const ui = await page(() => Response.json({updated_at:new Date().toISOString(), scheduling_enabled:true,
+    accounts:[{...status(false), name:'Pending', expires_at:'2020-01-01T00:00:00Z', schedule_operation_id:'b'.repeat(32)}]}));
+  assert.deepEqual(sections(ui), ['expired']);
+  assert.match(ui.html(), /data-fold="expired" aria-expanded="false".*1 个待核对/);
+  await ui.fold('expired');
   assert.match(ui.html(), /核对调度/);
   assert.equal(ui.requests.length, 1);
 });
