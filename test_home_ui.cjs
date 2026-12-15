@@ -102,7 +102,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   let statusRequests = 0;
   const refreshed = {
     ready:true, account_stats:{scheduling_on:2,total:5,scheduling_unknown:1,
-      priorities:[{priority:0,count:1},{priority:3,count:3},{priority:null,count:1}]},
+      priorities:[{priority:0,count:1},{priority:null,count:1}]},
     sources:{accounts:{state:'error',updated_at:new Date(now).toISOString()}, logs:{state:'error'}}
   };
   context.document.querySelector = selector => selector.startsWith('meta') ? {content:'fixture'} : null;
@@ -123,7 +123,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(get('production-note').textContent, /状态未知 1 个.*账号清单沿用缓存/);
   const priorityRows = () => [...get('priorities').innerHTML.matchAll(/<span>(.*?)<\/span>/g)]
     .map(([, row]) => row.replace(/<\/?b>/g, ''));
-  assert.deepEqual(priorityRows(), ['优先级0：1 个号', '优先级3：3 个号', '优先级未知：1 个号']);
+  assert.deepEqual(priorityRows(), ['优先级0：1 个号', '优先级未知：1 个号']);
   const priorities = get('priorities').innerHTML;
   logData = {...logData, source:'request'};
   await vm.runInContext('readLogPage(1)', context);
@@ -142,12 +142,15 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(logRow(3, 2, {kind:'restore'}), /回滚 · 优先级升级/);
   assert.match(logRow(3, 2, {reviewed_at:1}), /未确认写入.*人工已结案/);
   assert.match(logRow(3, 2, {verified_at:1,review_reason:'观察超时'}), /回读确认.*观察超时/);
-  vm.runInContext('renderProductionAccounts({priorities:[{priority:1,count:39},{priority:2,count:16}]})', context);
-  assert.deepEqual(priorityRows(), ['优先级0：0 个号', '优先级1：39 个号', '优先级2：16 个号']);
+  assert.match(html, /优先级分布 · 已开启调度/);
+  vm.runInContext('renderProductionAccounts({scheduling_on:18,total:55,priorities:[{priority:1,count:12},{priority:2,count:6}]})', context);
+  assert.equal(get('production-count').textContent, '18 / 55');
+  assert.deepEqual(priorityRows(), ['优先级0：0 个号', '优先级1：12 个号', '优先级2：6 个号']);
   vm.runInContext('renderProductionAccounts({priorities:[{priority:0,count:5},{priority:1,count:3}]})', context);
   assert.deepEqual(priorityRows(), ['优先级0：5 个号', '优先级1：3 个号']);
-  vm.runInContext('renderProductionAccounts({priorities:[]})', context);
-  assert.equal(get('priorities').innerHTML, '暂无账号');
+  vm.runInContext('renderProductionAccounts({scheduling_on:0,total:55,priorities:[]})', context);
+  assert.equal(get('priorities').innerHTML, '暂无开启调度的账号');
+  assert.equal(get('production-count').textContent, '0 / 55');
   vm.runInContext('renderProductionAccounts({priorities:Array.from({length:10},(_,priority)=>({priority,count:2}))})',context);
   assert.match(get('priorities').innerHTML, /优先级3：.*<details>.*其余 6 档.*优先级9：/);
   assert.equal(get('tuning-toggle').disabled,true);
@@ -176,6 +179,11 @@ test('all three pages share a keyboard-accessible theme toggle, even with storag
     const html = readFileSync(join(__dirname, page), 'utf8');
     assert.match(html, /<button [^>]*class="hub-theme-toggle"[^>]*aria-pressed="false"/);
     assert.match(html, /<script src="\/monitor-shell.js"><\/script>/);
+    const nav = html.match(/<nav aria-label="监控模式">([\s\S]*?)<\/nav>/)[1];
+    const paths = ['/accounts', '/', '/usage'];
+    assert.deepEqual([...nav.matchAll(/href="([^"]+)"/g)].map(m => m[1]), paths);
+    const active = { 'accounts.html':'/accounts', 'index.html':'/', 'usage.html':'/usage' };
+    assert.ok(nav.includes('href="'+active[page]+'" aria-current="page"'));
     if (page !== 'accounts.html') assert.match(html, /href="\/accounts" __ACCOUNT_NAV_HIDDEN__/);
   }
   const listeners = {}, register = (event, fn) => { listeners[event] = fn; };

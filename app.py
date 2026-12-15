@@ -126,6 +126,8 @@ def can_schedule_accounts(actor: str) -> bool:
 def priority_distribution(accounts):
     counts = Counter()
     for account in accounts:
+        if account.get("schedulable") is not True:
+            continue
         priority = account.get("priority")
         counts[priority if type(priority) is int and priority >= 0 else None] += 1
     return [{"priority": level, "count": counts[level]}
@@ -1934,10 +1936,15 @@ class Store:
             self.rotation.enrich(self.account_names, self.group_names)
             rotation = self.rotation.snapshot()
             quarantined = {str(item["account_id"]) for item in rotation["active"]} & account_map.keys()
-            known = [row["schedulable"] for row in account_map.values() if type(row.get("schedulable")) is bool]
-            account_stats = {"scheduling_on": sum(known), "scheduling_unknown": len(account_map) - len(known),
-                             "priorities": priority_distribution(account_map.values()),
-                             "production": len(account_map) - len(quarantined), "total": len(account_map), "quarantined": len(quarantined)}
+            priorities = priority_distribution(account_map.values())
+            account_stats = {
+                "scheduling_on": sum(level["count"] for level in priorities),
+                "scheduling_unknown": sum(type(row.get("schedulable")) is not bool for row in account_map.values()),
+                "priorities": priorities,
+                "production": len(account_map) - len(quarantined),
+                "total": len(account_map),
+                "quarantined": len(quarantined),
+            }
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
             try:
                 directory = quality_sampler.directory(

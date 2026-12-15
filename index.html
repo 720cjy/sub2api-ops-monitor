@@ -37,8 +37,8 @@
   <div class="hub-brand"><span class="brand-mark" data-icon="pulse"></span>Sub2API</div>
   <span class="nav-label">工作空间</span>
   <nav aria-label="监控模式">
-    <a href="/" aria-current="page"><span data-icon="grid"></span>运维监控</a>
     <a href="/accounts" __ACCOUNT_NAV_HIDDEN__><span data-icon="users"></span>账号 Monitor</a>
+    <a href="/" aria-current="page"><span data-icon="grid"></span>运维监控</a>
     <a href="/usage"><span data-icon="chart"></span>用量分析</a>
   </nav>
   <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
@@ -47,7 +47,7 @@
   <div><span id="rotation" aria-live="polite">正在读取调参状态</span><span id="tuning-message" role="status"></span></div>
   <button type="button" id="tuning-toggle" disabled aria-describedby="rotation">开启自动调参</button>
 </div>
-<section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 全部账号</div>
+<section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">升降级日志</button></nav><section id="rotation-board" class="panel hidden"><div class="head"><div><h2>并发与优先级</h2><p>连续两个 3 小时窗口各有至少 300 次尝试，才评估试点账号。每次只调整一个账号。</p></div></div>
@@ -153,7 +153,7 @@ function renderErrorTrend(id, rows) {
 function renderProductionAccounts(stats = {}) {
   const priorities = stats.priorities;
   const counts = new Map((priorities || []).map(({priority, count}) => [priority, count]));
-  // Only fill empty levels when every account has a known priority.
+  // Only fill empty levels when every scheduled account has a known priority.
   if (counts.size && !counts.has(null)) {
     for (const level of [0, 1]) if (!counts.has(level)) counts.set(level, 0);
   }
@@ -162,7 +162,7 @@ function renderProductionAccounts(stats = {}) {
   const expanded = document.querySelector('#priorities details')?.open;
   const extra = levels.length > 4 ? '<details'+(expanded ? ' open' : '')+'><summary>其余 '+
     (levels.length-4)+' 档</summary><div class="levels">'+levels.slice(4).join('')+'</div></details>' : '';
-  $('priorities').innerHTML = levels.length ? levels.slice(0, 4).join('')+extra : priorities ? '暂无账号' : '—';
+  $('priorities').innerHTML = levels.length ? levels.slice(0, 4).join('')+extra : priorities ? '暂无开启调度的账号' : '—';
   const known = Number.isInteger(stats.scheduling_on);
   $('production-count').textContent = known ? stats.scheduling_on + ' / ' + stats.total : '—';
   const notes = [];

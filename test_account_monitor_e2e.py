@@ -471,8 +471,9 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             status, _, ops = fetch(base + "/api/status", headers=IDENTITY)
             self.assertEqual(status, 200)
             self.assertTrue(json.loads(ops)["connected"])
-            self.assertEqual(json.loads(ops)["account_stats"]["priorities"],
-                             [{"priority": 0, "count": 1}, {"priority": 1, "count": 1}])
+            stats = json.loads(ops)["account_stats"]
+            self.assertEqual((stats["scheduling_on"], stats["total"]), (1, 2))
+            self.assertEqual(stats["priorities"], [{"priority": 0, "count": 1}])
             self.assertFalse(json.loads(ops)["tuning"]["can_control"])
             for path in ("/api/usage", "/api/usage/catalog"):
                 status, _, raw = fetch(base + path, headers=IDENTITY)
