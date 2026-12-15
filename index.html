@@ -19,8 +19,10 @@
 .tuning-strip button{position:static;transform:none;white-space:nowrap;font-weight:600}
 .tuning-strip button:disabled{opacity:.65;cursor:not-allowed}
 #tuning-message{display:block;color:var(--amber)}
-#priorities,#priorities .levels{display:flex;gap:4px;flex-wrap:wrap;font-size:12px;margin-top:8px;font-variant-numeric:tabular-nums}
-#priorities span{background:var(--hub-subtle);border-radius:5px;padding:3px 4px;overflow-wrap:anywhere}
+.priority-stat{padding-inline:12px}
+.priority-stat .stat-label{text-wrap:balance}
+#priorities,#priorities .levels{display:flex;flex-direction:column;align-items:flex-start;gap:4px;font-size:12px;margin-top:8px;font-variant-numeric:tabular-nums}
+#priorities span{max-width:100%;background:var(--hub-subtle);border-radius:5px;padding:3px 4px;overflow-wrap:anywhere}
 #priorities details{width:100%}
 #priorities summary{cursor:pointer;color:var(--blue)}
 #priorities b{color:var(--blue)}
@@ -43,7 +45,7 @@
   <div><span id="rotation" aria-live="polite">正在读取调参状态</span><span id="tuning-message" role="status"></span></div>
   <button type="button" id="tuning-toggle" disabled aria-describedby="rotation">开启自动调参</button>
 </div>
-<section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">优先级分布 · 全部账号</div>
+<section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 全部账号</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">升降级日志</button></nav><section id="rotation-board" class="panel hidden"><div class="head"><div><h2>并发与优先级</h2><p>连续两个 3 小时窗口各有至少 300 次尝试，才评估试点账号。每次只调整一个账号。</p></div></div>
@@ -126,8 +128,13 @@ function activeRows(active) {
 function pageRows(list,key){const total=Math.max(1,Math.ceil((list||[]).length/pageSize));if(pageState[key]>total)pageState[key]=total;const page=pageState[key];const start=(page-1)*pageSize;const info=$(key+'-page-info');const prev=$(key+'-prev');const next=$(key+'-next');if(info)info.textContent=`第 ${list.length?page:0} / ${total} 页 · 共 ${list.length} 条`;const input=$(key+'-page-input');if(input){input.max=String(total);input.value=String(list.length?page:1)}if(prev)prev.disabled=page<=1;if(next)next.disabled=page>=total;return (list||[]).slice(start,start+pageSize)}function jumpPage(key){if(key==="logs")return readLogPage(Number($('logs-page-input').value));const input=$(key+'-page-input');const value=Math.max(1,Number(input?.value)||1);pageState[key]=Math.floor(value);render()}function logRows(list){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="${x.status==='success'?'good':x.status==='error'?'bad':'warn'}">${text(x.status)}<br><span class="muted">${text(x.status_code)}</span></td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${text(x.account_name)}<br><span class="muted">#${text(x.account_id)}</span></td><td>${text(x.group_name)}<br><span class="muted">#${text(x.group_id)}</span></td><td class="time-duration ${durationClass(x.first_token_ms,'first')}">${x.stream===true?duration(x.first_token_ms):'—'}</td><td class="time-duration ${durationClass(x.duration_ms,'total',x.completion_tokens)}">${duration(x.duration_ms)}</td><td>${x.stream===true?'是':'—'}</td></tr>`).join(''):`<tr><td colspan="8" class="empty">暂无记录</td></tr>`}function changePage(key,delta){if(key==="logs")return readLogPage(logPage+delta);pageState[key]=Math.max(1,(pageState[key]||1)+delta);render()}
 function renderProductionAccounts(stats = {}) {
   const priorities = stats.priorities;
-  const levels = (priorities || []).map(({priority, count}) =>
-    '<span>'+(priority == null ? '未知' : 'P'+esc(priority))+' · <b>'+esc(count)+'</b> 个</span>');
+  const counts = new Map((priorities || []).map(({priority, count}) => [priority, count]));
+  // Only fill empty levels when every account has a known priority.
+  if (counts.size && !counts.has(null)) {
+    for (const level of [0, 1]) if (!counts.has(level)) counts.set(level, 0);
+  }
+  const levels = [...counts].sort(([a], [b]) => (a ?? Infinity) - (b ?? Infinity))
+    .map(([priority, count]) => '<span>优先级'+(priority == null ? '未知' : esc(priority))+'：<b>'+esc(count)+'</b> 个号</span>');
   const expanded = document.querySelector('#priorities details')?.open;
   const extra = levels.length > 4 ? '<details'+(expanded ? ' open' : '')+'><summary>其余 '+
     (levels.length-4)+' 档</summary><div class="levels">'+levels.slice(4).join('')+'</div></details>' : '';

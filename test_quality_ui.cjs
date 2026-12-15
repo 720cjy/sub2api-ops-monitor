@@ -9,28 +9,39 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   const element = () => ({
     classList:{add(){}, remove(){}, contains(){return false;}},
     addEventListener(key, fn){this[key] = fn;},
-    querySelector: get, dataset:{}, value:'', scrollIntoView(){},
+    querySelector: get, querySelectorAll(){return [];},dataset:{}, value:'', scrollIntoView(){},
     replaceChildren(){this.innerHTML='';},
   });
   function get(id) {return elements[id] ||= element();}
   const tabs = {appendChild(){}, parentElement:{appendChild(){}}};
   const rows = Array.from({length:41}, (_,i)=>({
-    account_name:'user-'+i, model:i<25?'a':'b', metrics:{}, reasons:[], state:i<20?'正常':'待观察'
+    id:String(i), name:'user-'+i, action:i<20?'维持':'继续采样', windows:[],daily:{},load:[],
+    groups:[{id:'1',name:'<b>test</b>',conditions:[],windows:[]}]
   }));
-  const data = {rows,states:{},coverage:{},client_requests:{},absolute_tps_floors:[]};
-  let load, expire;
+  const speeds = rows.map((r,i)=>({account_id:r.id,group_id:'1', model:i<25?'a':'b',recent_metrics:{},reasons:[]}));
+  const data = {review:{rows},rows:[...speeds,...speeds]};
+  let load, expire, failed=false;
+  const calls=[];
   const document = {
     querySelector:()=>tabs, createElement:element, head:{appendChild(){}},
     addEventListener(name,handler){expire=handler;},
   };
   vm.runInNewContext(readFileSync(join(__dirname,'quality.js'),'utf8'), {
     document, setInterval(fn){load=fn;}, Option:function(){},
-    fetch:async()=>({ok:true,json:async()=>data}),
+    fetch:async(url,options)=>{calls.push([url,options.method||'GET']);return {ok:!failed,json:async()=>data};},
   });
   const count = () => (get('#quality-rows').innerHTML.match(/<tr>/g)||[]).length;
   const info = () => get('#quality-info').textContent;
   await load();
   assert.equal(count(),20);
+  assert.match(get('#quality-rows').innerHTML,/&lt;b&gt;test/);
+  get('#quality-rows').click({target:{dataset:{account:'0'}}});
+  assert.match(get('#quality-rows').innerHTML,/两个完整窗口/);
+  get('#quality-search').value='user-40';
+  get('#quality-search').input();
+  assert.equal(count(),1);
+  get('#quality-search').value='';
+  get('#quality-search').input();
   assert.equal(get('#quality-prev').disabled,true);
   get('#quality-next').onclick();
   await load();
@@ -46,12 +57,20 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   assert.match(info(),/1 \/ 2 .*25 条/);
   get('#quality-next').onclick();
   assert.equal(count(),5);
-  data.rows = rows.slice(0,20);
+  data.review.rows = rows.slice(0,20);
   await load();
   assert.match(info(),/1 \/ 1 .*20 条/);
-  get('#quality-state').value='待观察';
+  get('#quality-state').value='继续采样';
   get('#quality-state').change();
   assert.match(get('#quality-rows').innerHTML,/没有符合/);
+  failed=true;
+  await load();
+  assert.equal(count(),0);
+  assert.match(get('#quality-message').textContent,/已隐藏/);
+  failed=false;
+  await load();
+  assert.equal(count(),20);
+  assert.ok(calls.every(([url,method])=>url==='/api/quality?view=accounts' && method==='GET'));
   expire();
   assert.equal(count(),0);
   assert.equal(info(),'');

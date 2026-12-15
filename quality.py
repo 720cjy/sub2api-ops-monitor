@@ -57,15 +57,15 @@ def percentile(values: list[float], fraction: float) -> float | None:
     return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
 
 
-def key_for(log: dict[str, Any]) -> tuple[str, str, bool | None, str, str] | None:
+def key_for(log: dict[str, Any]) -> tuple | None:
     account_id = str(log.get("account_id") or "")
-    model = str(log.get("model") or "")
+    model = str(log.get("requested_model") or log.get("model") or "")
     if not account_id or not model:
         return None
     stream = log.get("stream")
     return (account_id, model, stream if isinstance(stream, bool) else None,
             str(log.get("service_tier") or "unknown"),
-            str(log.get("reasoning_effort") or "unknown"))
+            str(log.get("reasoning_effort") or "unknown"), str(log.get("group_id") or ""))
 
 
 def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -93,6 +93,8 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
                         break
         elif log.get("status") == "error":
             code = log.get("status_code")
+            if isinstance(code, str) and code.isdecimal() and len(code) <= 3:
+                code = int(code)
             category = "限流" if code == 429 else "认证或额度" if code in (401, 402, 403) else "上游错误" if isinstance(code, int) and code >= 500 else "其他错误"
             errors[category] += 1
     failures = sum(errors.values())
@@ -199,17 +201,21 @@ def peers_for(key: tuple, summaries: dict[tuple, dict[str, Any]], field: str, co
 
 def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {"speed_ratio": None, "ttft_ratio": None,
-                              "degraded": False, "severe": False, "reasons": []}
+                              "degraded": False, "severe": False, "reasons": [], "signals": set()}
     ratios = []
     for bucket, own in row["tps_by_length"].items():
         peers = [other["tps_by_length"][bucket]["median"] for other_key, other in summaries.items()
                  if other_key != key and other_key[1:] == key[1:] and bucket in other["tps_by_length"]]
         if len(peers) >= MIN_PEERS:
             baseline = statistics.median(peers)
-            ratios.append((own["median"] / baseline, bucket, baseline))
+            ratios.append((own["median"] / baseline, bucket, baseline, len(peers)))
+            if own["median"] / baseline < WATCH_SPEED_RATIO:
+                result["signals"].add(("relative_tps", bucket))
     if ratios:
-        speed_ratio, bucket, baseline = min(ratios)
+        speed_ratio, bucket, baseline, peer_count = min(ratios)
         result.update(speed_ratio=round(speed_ratio, 3), peer_speed_median_tps=round(baseline, 2),
+                      speed_bucket_median_tps=round(row["tps_by_length"][bucket]["median"], 2),
+                      speed_peer_count=peer_count,
                       speed_bucket_min_tokens=bucket)
         if speed_ratio < WATCH_SPEED_RATIO:
             result["degraded"] = True
@@ -222,6 +228,8 @@ def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, A
             result["peer_ttft_p95_ms"] = round(baseline, 1)
             ttft_ratio = row["ttft_p95_ms"] / baseline if baseline > 0 else None
             result["ttft_ratio"] = round(ttft_ratio, 3) if ttft_ratio is not None else None
+            if ttft_ratio is not None and ttft_ratio > WATCH_TTFT_RATIO:
+                result["signals"].add(("ttft", None))
             if ttft_ratio is not None and ttft_ratio > SUSPECT_TTFT_RATIO:
                 result["degraded"] = result["severe"] = True
                 result["reasons"].append("首字耗时 P95 高于同组的 1.5 倍")
@@ -232,7 +240,7 @@ def evidence(key: tuple, row: dict[str, Any], summaries: dict[tuple, dict[str, A
 
 
 def absolute_tps_evidence(logs: list[dict[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {"checked": False, "degraded": False, "severe": False, "reasons": []}
+    result: dict[str, Any] = {"checked": False, "degraded": False, "severe": False, "reasons": [], "signals": set()}
     for lower, upper, floor in TPS_FLOORS:
         values = []
         for log in logs:
@@ -244,6 +252,8 @@ def absolute_tps_evidence(logs: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         result["checked"] = True
         median = statistics.median(values)
+        if median < floor:
+            result["signals"].add(("absolute_tps", lower))
         label = f"{lower}–{upper - 1}" if upper is not None else f"{lower}+"
         if median < floor * SUSPECT_SPEED_RATIO:
             result["degraded"] = result["severe"] = True
@@ -270,8 +280,6 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
                       key=lambda item: (item[0], item[1], -1 if item[2] is None else int(item[2]), item[3], item[4])):
         current_row = recent.get(key, summarize([]))
         weekly_row = weekly.get(key, summarize([]))
-        display = current_row if current_row["requests"] >= MIN_SAMPLES else weekly_row
-        window = "72h" if display is current_row else "7d"
         current_evidence = evidence(key, current_row, recent)
         prior_evidence = evidence(key, previous.get(key, summarize([])), previous)
         absolute_current = absolute_tps_evidence(current_groups.get(key, []))
@@ -279,20 +287,29 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         for combined, absolute in ((current_evidence, absolute_current), (prior_evidence, absolute_prior)):
             combined["degraded"] |= absolute["degraded"]
             combined["severe"] |= absolute["severe"]
+            combined["signals"].update(absolute["signals"])
             combined["reasons"].extend(absolute["reasons"])
         comparable = (current_evidence["speed_ratio"] is not None or
                       current_evidence["ttft_ratio"] is not None or absolute_current["checked"])
-        persistent = current_evidence["degraded"] and prior_evidence["degraded"]
+        persistent = bool(current_evidence["signals"] & prior_evidence["signals"])
+        display = current_row if comparable or current_row["requests"] >= MIN_SAMPLES else weekly_row
+        window = "72h" if display is current_row else "7d"
         state = "数据不足" if not assessment_ready or not comparable else "疑似低质量" if current_evidence["severe"] or persistent else "待观察" if current_evidence["degraded"] else "正常"
         reasons = list(current_evidence["reasons"])
         if state == "疑似低质量":
             reasons.append("最近 72 小时严重退化" if current_evidence["severe"] else "连续两个 72 小时窗口退化")
         rows.append({
-            "account_id": key[0], "account_name": accounts.get(key[0], key[0]),
+            "account_id": key[0], "account_name": accounts.get(key[0], key[0]), "group_id": key[5],
             "model": key[1], "stream": key[2], "service_tier": key[3],
             "reasoning_effort": key[4], "window": window, "metrics": display,
             "state": state, "reasons": reasons if assessment_ready else ["用量尚未完整同步，暂不判定"],
             "speed_bucket_min_tokens": current_evidence.get("speed_bucket_min_tokens"),
+            "speed_bucket_median_tps": current_evidence.get("speed_bucket_median_tps"),
+            "speed_peer_count": current_evidence.get("speed_peer_count"),
+            "persistent": persistent,
+            "recent_metrics": current_row,
+            "week_requests": weekly_row["requests"],
+            "week_speed": weekly_row["speed_median_tps"],
             "speed_ratio": current_evidence["speed_ratio"],
             "ttft_ratio": current_evidence["ttft_ratio"],
             "peer_speed_median_tps": current_evidence.get("peer_speed_median_tps"),
