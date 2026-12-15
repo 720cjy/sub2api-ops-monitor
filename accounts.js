@@ -42,14 +42,12 @@ let verifiedScheduleAccounts = new Set();
 let overloadSampled = '', overloadPending = false, overloadEnabled = false;
 const el = id => document.getElementById(id);
 function esc(value){return String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
-function daysLeft(a){const n=Date.parse(a.expires_at||'');return Number.isFinite(n)?(n-Date.now())/86400000:null;}
 function proxyDaysLeft(a){const n=Date.parse(a.proxy_expires_at||'');return Number.isFinite(n)?(n-Date.now())/86400000:null;}
 function proxyExpiring(account) {
   const days = proxyDaysLeft(account);
   return Boolean(account.proxy_name && days !== null && days <= 3);
 }
 function quotaAlmostUsed(account) { return Number.isFinite(account.used_7d_percent) && account.used_7d_percent >= 90; }
-function expiring(a){const n=daysLeft(a);return n!==null&&n<=3;}
 function remaining(a){const n=proxyDaysLeft(a);return n===null?'IP 剩余时间未知':n<0?'IP 已过期':n<1?'IP 不足 1 天':'IP 剩余 '+Math.ceil(n)+' 天';}
 function expiry(a){const n=Date.parse(a.expires_at||'');return Number.isFinite(n)?new Date(n).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}):'未提供';}
 const sampleFormatter = new Intl.DateTimeFormat('zh-CN', {
@@ -420,32 +418,71 @@ el('rows').addEventListener('click', async event => {
     showCardState(id, state);
     // A receipt can settle after its section was folded, without a new list snapshot.
     if (cardLookups.get(id) === state) {
-      const key = accounts.find(row => row.id === id)?.status_category;
+      const key = sectionFor(accounts.find(row => row.id === id));
       if (foldLabels.has(key)) {
         const badge = el('rows').querySelector('[data-fold="'+key+'"] .section-pending');
-        if (badge) badge.textContent = pendingLabel(accounts.filter(row => row.status_category === key));
+        if (badge) badge.textContent = pendingLabel(accounts.filter(row => sectionFor(row) === key));
       }
     }
   }
 });
 
 const monitorRefreshInterval = 60 * 60 * 1000;
-const problemLabels = { error: '异常', limited: '限流', stopped: '调度停止' };
 const problemOrder = ['error', 'limited', 'stopped'];
 const statusFilter = el('status-filter');
 const statuses = new Map(Array.from(statusFilter.options, option => [option.value, option.text]));
 const statusLinks = document.querySelectorAll('[data-status-jump]');
 const quickFilters = document.querySelectorAll('[data-quick-filter]');
 
+// Take one time snapshot per render, independent of the hourly directory refresh.
+const expiryStates = new Map();
+const threeDays = 3 * 86400000;
+let accountBoundaryTimer;
+let nextBoundary = Infinity;
+
+function updateExpiryStates() {
+  const now = Date.now();
+  clearTimeout(accountBoundaryTimer);
+  expiryStates.clear();
+  nextBoundary = Infinity;
+  for (const row of accounts) {
+    const end = Date.parse(row.expires_at || '');
+    if (!Number.isFinite(end)) continue;
+    if (end <= now) {
+      expiryStates.set(row.id, 'expired');
+    } else if (end - now <= threeDays) {
+      expiryStates.set(row.id, 'expiring');
+      nextBoundary = Math.min(nextBoundary, end);
+    } else {
+      nextBoundary = Math.min(nextBoundary, end - threeDays);
+    }
+  }
+  // The snapshot is discarded after 24 h. Never schedule a distant, overflowing timer.
+  if (nextBoundary < expiresAt) {
+    accountBoundaryTimer = setTimeout(() => {
+      expireSnapshot();
+      if (!document.hidden) render();
+    }, Math.max(0, nextBoundary - Date.now()));
+  }
+}
+
+function sectionFor(row) {
+  if (!row) return;
+  if (expiryStates.get(row.id) === 'expired') return 'expired';
+  if (row.status_category === 'normal' || row.status_category === 'stopped') return row.status_category;
+  return 'error'; // Keep rate limits and unconfirmed states visible as issues.
+}
+
 function priority(account) {
+  if (expiryStates.get(account.id) === 'expired') return -1;
   const index = problemOrder.indexOf(account.status_category);
   if (index >= 0) return index;
-  return expiring(account) ? 3 : 4;
+  return expiryStates.has(account.id) ? 3 : 4;
 }
 
 function byPriority(a, b) {
   return priority(a) - priority(b)
-    || Number(expiring(b)) - Number(expiring(a))
+    || Number(expiryStates.has(b.id)) - Number(expiryStates.has(a.id))
     || a.name.localeCompare(b.name, 'zh-CN');
 }
 
@@ -453,7 +490,8 @@ function matchesStatus(account, status) {
   if (!status) return true;
   if (status === 'problem') return priority(account) < 4;
   if (status === 'stopped') return account.schedulable === false;
-  if (status === 'expiring') return expiring(account);
+  if (status === 'normal') return sectionFor(account) === 'normal';
+  if (status === 'expired' || status === 'expiring') return expiryStates.get(account.id) === status;
   if (status === 'quota-high') return quotaAlmostUsed(account);
   if (status === 'proxy-expiring') return proxyExpiring(account);
   return account.status_category === status;
@@ -461,20 +499,6 @@ function matchesStatus(account, status) {
 
 function statusPill(category, label) {
   return '<span class="pill '+esc(category)+'">'+esc(label)+'</span>';
-}
-
-function renderProblems() {
-  const problems = accounts.filter(a => matchesStatus(a, 'problem')).sort(byPriority);
-  el('problem-count').textContent = problems.length ? problems.length+' 个账号需关注' : '暂无问题账号';
-  const list = el('problem-accounts');
-  list.hidden = !problems.length;
-  list.innerHTML = problems.slice(0, 5).map(account => {
-    const category = account.status_category;
-    const status = problemLabels[category] ? statusPill(category, problemLabels[category]) : '';
-    const expiration = expiring(account)
-      ? statusPill('expiring', daysLeft(account) <= 0 ? '已到期' : '三天内到期') : '';
-    return '<li><strong>'+esc(account.name)+'</strong>'+status+expiration+'</li>';
-  }).join('');
 }
 
 const tokenFormatter = new Intl.NumberFormat('zh-CN');
@@ -642,7 +666,7 @@ el('rows').addEventListener('click', async event => {
       render();
       let target = el('rows').querySelector('[data-schedule="'+id+'"]');
       if (target?.closest('tr')?.hidden) {
-        const key = accounts.find(row => row.id === id)?.status_category;
+        const key = sectionFor(accounts.find(row => row.id === id));
         if (foldLabels.has(key)) target = el('rows').querySelector('[data-fold="'+key+'"]');
       }
       target?.focus({preventScroll:true});
@@ -728,7 +752,9 @@ el('tuning-review').onclick = async () => {
   } finally { button.disabled = false; }
 };
 
-const foldLabels = new Map([['error', '异常'], ['stopped', '调度停止']]);
+const foldLabels = new Map([
+  ['normal', '正常账号'], ['expired', '过期账号'], ['error', '异常'], ['stopped', '调度停止']
+]);
 const openSections = new Set();
 const foldsKey = 'monitor-account-sections-v1';
 try {
@@ -744,11 +770,13 @@ function pendingLabel(rows) {
 
 function sectionHeader(key, rows) {
   const open = openSections.has(key);
-  const overlap = key === 'error' && rows.filter(row => row.schedulable === false).length;
+  const overlap = key !== 'stopped' && rows.filter(row => row.schedulable === false).length;
+  const limited = key === 'error' && rows.filter(row => row.status_category === 'limited').length;
   return '<tr class="section-header"><td colspan="8"><button type="button" data-fold="'+key+
-    '" aria-expanded="'+open+'"><span class="section-label"><span class="section-chevron" aria-hidden="true"></span>'+
+    '" aria-expanded="'+open+'"><span class="section-label"><span class="section-toggle" aria-hidden="true"></span>'+
     foldLabels.get(key)+'<span class="section-count">'+rows.length+'</span>'+
     '<span class="section-action">'+(open ? '收起' : '展开')+'</span>'+
+    (limited ? '<span class="section-note">含 '+limited+' 个限流</span>' : '')+
     (overlap ? '<span class="section-note">其中 '+overlap+' 个调度停止</span>' : '')+
     '<span class="section-pending">'+pendingLabel(rows)+'</span></span></button></td></tr>';
 }
@@ -763,12 +791,11 @@ el('rows').addEventListener('click', event => {
 });
 
 function renderAccountRows(shown, filtered) {
-  // The displayed status is exclusive. A stopped account with an error belongs
-  // to the error section only, but still matches the independent stopped filter.
+  // Folds are exclusive. Independent diagnostics can still find an expired, stopped account.
   const sections = new Map([...foldLabels.keys()].map(key => [key, []]));
   const rest = [];
   for (const row of shown) {
-    const section = !filtered && sections.get(row.status_category);
+    const section = !filtered && sections.get(sectionFor(row));
     (section || rest).push(row);
   }
   let hidden = 0;
@@ -789,6 +816,10 @@ function renderAccountRows(shown, filtered) {
 }
 
 function renderRow(account, hidden) {
+  const expired = expiryStates.get(account.id) === 'expired';
+  const showExpiredStatus = expired && account.status_category === 'normal';
+  const status = showExpiredStatus
+    ? statusPill('expired', '已过期') : statusPill(account.status_category||'error', account.status || '未知');
   const noGroup = account.groups_scope === 'full' ? '未分组'
     : account.groups_scope === 'visible' ? '无可见分组' : '分组信息不可见';
   const groups = (account.groups || []).map(group => '<span class="group">'+esc(group)+'</span>').join('')
@@ -798,19 +829,23 @@ function renderRow(account, hidden) {
     ? '<small class="remaining '+(proxyExpiring(account)?'danger':'')+'">'+esc(remaining(account))+'</small>' : '';
   return '<tr'+(hidden?' hidden':'')+'><td class="identity"><strong>'+esc(account.name)+'</strong><small>'+esc(account.email||'邮箱未提供')+
     '</small><small>IP：'+esc(proxyLabel)+'</small>'+proxyTime+tuningSummary(account)+'</td>'+
-    '<td class="schedule-cell">'+scheduleControl(account)+'</td><td class="status-cell">'+statusPill(account.status_category||'error', account.status || '未知')+'</td><td><div class="groups">'+groups+
-    '</div></td><td>'+quotaCell(account)+resetCardControl(account)+'</td><td class="expiry '+(expiring(account)?'danger':'')+'">'+esc(expiry(account))+
+    '<td class="schedule-cell">'+scheduleControl(account)+'</td><td class="status-cell">'+status+'</td><td><div class="groups">'+groups+
+    '</div></td><td>'+quotaCell(account)+resetCardControl(account)+'</td><td class="expiry '+(expiryStates.has(account.id)?'danger':'')+'">'+
+    esc(expiry(account))+(expired && !showExpiredStatus ? '<br>已过期' : '')+
     '</td><td class="rate-column">'+cacheRateCell(account)+'</td><td class="rate-column">'+overloadRateCell(account)+'</td></tr>';
 }
 
 function render() {
   if (!updated) return;
+  updateExpiryStates();
   el('total').textContent = accounts.length;
-  el('healthy').textContent = accounts.filter(a => a.healthy).length;
-  for (const [id, status] of Object.entries({stopped:'stopped', abnormal:'error', limited:'limited', expiring:'expiring'})) {
+  for (const [id, status] of Object.entries({
+    healthy:'normal', stopped:'stopped', abnormal:'error', limited:'limited', expiring:'expiring', expired:'expired'
+  })) {
     el(id).textContent = accounts.filter(account => matchesStatus(account, status)).length;
   }
-  renderProblems();
+  const problems = accounts.filter(account => matchesStatus(account, 'problem')).length;
+  el('problem-count').textContent = problems ? problems+' 个账号需关注' : '暂无问题账号';
 
   const groups = [...new Set(accounts.flatMap(a => a.groups || []))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
   const groupFilter = el('group-filter');
@@ -833,8 +868,10 @@ function render() {
     for (const count of el('rows').querySelectorAll('[data-card-count]')) cardObserver.observe(count);
   }
   el('meta').dataset.warning = String(Boolean(warning));
-  el('meta').textContent = '显示 '+(shown.length-hidden)+' / '+accounts.length+
-    (hidden ? ' · 已折叠 '+hidden+' 个' : '')+' · 更新于 '+
+  const summary = hidden && hidden === accounts.length
+    ? '共 '+accounts.length+' 个账号 · 全部已折叠'
+    : '显示 '+(shown.length-hidden)+' / '+accounts.length+(hidden ? ' · 已折叠 '+hidden+' 个' : '');
+  el('meta').textContent = summary+' · 更新于 '+
     sampleFormatter.format(Date.parse(updated))+' · 每小时自动刷新'+(warning?' · '+warning:'');
 }
 
@@ -1032,6 +1069,9 @@ function discardSnapshot(message, forgetAccess = false) {
     saveScheduleRequests();
   }
   clearTimeout(expiryTimer);
+  clearTimeout(accountBoundaryTimer);
+  nextBoundary = Infinity;
+  expiryStates.clear();
   accounts = [];
   updated = '';
   expiresAt = 0;
@@ -1054,9 +1094,7 @@ function discardSnapshot(message, forgetAccess = false) {
   el('search').value = '';
   el('group-filter').replaceChildren(new Option('全部分组', ''));
   el('problem-count').textContent = '数据不可用';
-  el('problem-accounts').replaceChildren();
-  el('problem-accounts').hidden = true;
-  for (const id of ['total', 'healthy', 'stopped', 'abnormal', 'limited', 'expiring']) el(id).textContent = '—';
+  for (const id of ['total', 'healthy', 'stopped', 'abnormal', 'limited', 'expiring', 'expired']) el(id).textContent = '—';
   el('rows').innerHTML = '<tr><td class="empty" colspan="8">暂时无法读取账号</td></tr>';
   el('meta').textContent = message;
   el('meta').dataset.warning = 'true';
@@ -1124,6 +1162,7 @@ el('search').oninput = render;
 el('group-filter').onchange = render;
 document.addEventListener('visibilitychange', () => {
   scheduleRefresh();
+  if (!document.hidden && updated && Date.now() >= nextBoundary) render();
   updateVisibleCardCounts();
 });
 window.addEventListener('pagehide', event => {

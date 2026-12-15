@@ -42,7 +42,7 @@ button:disabled { opacity: .6; cursor: wait; }
 .filters select { text-overflow: ellipsis; }
 table { width: 100%; border-collapse: collapse; }
 #account-table { min-width: 1200px; }
-.scroll { position: relative; max-width: 100%; overflow-x: auto; }
+.scroll { position: relative; max-width: 100%; overflow-x: auto; container-type: inline-size; }
 .scroll:focus-visible { outline: 2px solid var(--hub-focus); outline-offset: -2px; }
 .quick-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 9px; }
 #account-list .quick-filter {
@@ -63,7 +63,11 @@ tbody tr:hover { background: #edf3f9; }
 #account-list .section-header td { padding: 0; background: var(--hub-surface); }
 .section-header button {
   display: block;
+  position: sticky;
+  left: 0;
   width: 100%;
+  max-width: calc(100vw - var(--hub-width) - 32px);
+  max-width: 100cqw;
   padding: 0;
   text-align: left;
   border: 0;
@@ -76,23 +80,31 @@ tbody tr:hover { background: #edf3f9; }
 .section-label {
   display: inline-flex;
   align-items: center;
-  position: sticky;
-  left: 0;
   flex-wrap: wrap;
-  max-width: min(100%, 100vw - var(--hub-width) - 32px);
+  max-width: 100%;
   padding: 10px 13px;
   gap: 9px;
   min-height: 42px;
 }
-.section-chevron {
-  width: 7px;
-  height: 7px;
-  border: solid var(--hub-muted);
-  border-width: 0 2px 2px 0;
-  transform: rotate(-45deg);
-  margin-right: 3px;
+/* This switch only expands the section. Account dispatch uses its own control. */
+.section-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  width: 28px;
+  height: 16px;
+  border-radius: 12px;
+  background: var(--hub-muted);
 }
-[aria-expanded="true"] .section-chevron { transform: rotate(45deg); margin-bottom: 3px; }
+.section-toggle::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--hub-surface);
+}
+[aria-expanded="true"] .section-toggle { background: var(--hub-accent); justify-content: flex-end; }
+[data-fold="normal"] .section-count { color: var(--hub-success); background: var(--hub-success-bg); }
 .section-count {
   padding: 1px 7px;
   border-radius: 12px;
@@ -143,20 +155,16 @@ tbody tr:hover { background: #edf3f9; }
   .filters input, .filters select { padding-inline: 4px; font-size: 11px; }
 }
 .problem-panel { margin-bottom: 12px; }
-.problem-stats { padding: 0 12px; margin-bottom: 10px; }
+.problem-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 0 12px; margin-bottom: 10px; }
 .problem-link { text-decoration: none; color: inherit; cursor: pointer; }
 .problem-link strong { color: var(--hub-danger); }
 .problem-link[aria-current] { outline: 1px solid var(--hub-focus); background: var(--hub-accent-bg); }
 .problem-link:hover { background: var(--hub-hover); }
 .problem-all { color: var(--hub-accent); text-underline-offset: 3px; }
-.problem-accounts { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 9px 12px; margin: 0; border-top: 1px solid var(--hub-line); list-style: none; }
-.problem-accounts[hidden] { display: none; }
-.problem-accounts li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 5px; min-width: 0; overflow-wrap: anywhere; }
-.problem-accounts strong { font-size: 12px; }
-.pill.expiring { background: var(--hub-warning-bg); color: var(--hub-warning); }
 #account-list { scroll-margin-top: 12px; }
 #account-list-title:focus { outline: none; }
 @media (max-width: 740px) {
+  .problem-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .problem-panel .panel-head { align-items: center; flex-direction: row; }
   .problem-link, .account-overview .stat { display: grid; justify-content: start; }
 }
@@ -213,8 +221,8 @@ tbody tr:hover { background: #edf3f9; }
       <a class="stat problem-link" href="?status=error#account-list" data-status-jump="error"><span>异常</span><strong id="abnormal">—</strong></a>
       <a class="stat problem-link" href="?status=limited#account-list" data-status-jump="limited"><span>限流</span><strong id="limited">—</strong></a>
       <a class="stat problem-link" href="?status=expiring#account-list" data-status-jump="expiring"><span>账号三天内到期</span><strong id="expiring">—</strong></a>
+      <a class="stat problem-link" href="?status=expired#account-list" data-status-jump="expired"><span>过期账号</span><strong id="expired">—</strong></a>
     </div>
-    <ul id="problem-accounts" class="problem-accounts" hidden></ul>
   </section>
   <section class="stats account-overview" aria-label="账号概览">
     <div class="stat"><span>账号总数</span><strong id="total">—</strong></div>
@@ -230,7 +238,7 @@ tbody tr:hover { background: #edf3f9; }
         <select id="group-filter" aria-label="筛选分组"><option value="">全部分组</option></select>
         <select id="status-filter" aria-label="筛选状态">
           <option value="">全部状态</option><option value="problem">问题账号</option><option value="normal">正常</option>
-          <option value="stopped">调度停止</option><option value="error">异常</option>
+          <option value="expired">过期账号</option><option value="error">异常</option><option value="stopped">调度停止</option>
           <option value="limited">限流</option><option value="expiring">三天内到期</option>
           <option value="quota-high">额度即将用完</option><option value="proxy-expiring">代理即将到期</option>
         </select>
