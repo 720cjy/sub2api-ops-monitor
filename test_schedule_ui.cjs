@@ -48,7 +48,11 @@ async function page(onRequest, storage = new Map()) {
     vm.runInContext('render()', context);
   }
   const html = () => element('rows').innerHTML;
-  return {click, cardQuery, html, requests, prompts, element, meta:() => element('meta').textContent,
+  async function fold(key) {
+    const event = {target:{closest:s => s === 'button[data-fold]' ? {dataset:{fold:key}} : null}};
+    for (const listener of listeners) await listener(event);
+  }
+  return {click, fold, cardQuery, html, requests, prompts, element, meta:() => element('meta').textContent,
     nextDelay:() => vm.runInContext('nextRefresh - Date.now()', context),
     refresh:() => vm.runInContext('refreshAccounts()', context)};
 }
@@ -280,4 +284,61 @@ test('an unhealthy account with scheduling off counts as stopped and has an icon
   assert.equal(ui.element('stopped').textContent, 1);
   assert.match(ui.html(), /role="switch"[^>]*aria-checked="false"[^>]*><\/button>/);
   assert.doesNotMatch(ui.html(), /调度已关/);
+});
+
+test('independent account sections preserve session state, count overlaps once and never submit writes', async () => {
+  const rows = [
+    {...status(false), id:1, status:'异常', status_category:'error', name:'Error <one>', groups:['A']},
+    {...status(false), id:2, name:'Stopped two', groups:['B']},
+    {...status(true), id:3, name:'Healthy three'},
+    {...status(true), id:4, name:'Limited four', status_category:'limited', status:'限流', healthy:false}
+  ];
+  const storage = new Map();
+  const snapshot = () => Response.json({accounts:rows, updated_at:new Date().toISOString()});
+  const ui = await page(snapshot, storage);
+  const visible = view => Array.from(view.html().matchAll(/<tr><td class="identity"><strong>(.*?)<\/strong>/g), m => m[1]);
+  assert.deepEqual(visible(ui), ['Limited four', 'Healthy three']);
+  assert.equal(ui.element('stopped').textContent, 2);
+  assert.equal((ui.html().match(/<strong>Error &lt;one&gt;/g) || []).length, 1);
+  assert.match(ui.meta(), /显示 2 \/ 4 · 已折叠 2 个/);
+  await ui.fold('error');
+  assert.match(ui.html(), /data-fold="error" aria-expanded="true"/);
+  assert.match(ui.html(), /data-fold="stopped" aria-expanded="false"/);
+  assert.equal(visible(ui)[0], 'Error &lt;one&gt;');
+  await ui.fold('stopped');
+  assert.equal(visible(ui).length, 4);
+  await ui.fold('error');
+  await ui.refresh();
+  const restored = await page(snapshot, storage);
+  for (const view of [ui, restored]) {
+    assert.deepEqual(visible(view), ['Stopped two','Limited four','Healthy three']);
+    assert.ok(view.requests.every(r => r.method === 'GET' && r.url === '/api/accounts'));
+  }
+  ui.element('search').value = 'error';
+  ui.element('search').oninput();
+  assert.deepEqual(visible(ui), ['Error &lt;one&gt;']);
+  assert.doesNotMatch(ui.html(), /data-fold/);
+  ui.element('search').value = '';
+  ui.element('group-filter').value = 'A';
+  ui.element('group-filter').onchange();
+  assert.deepEqual(visible(ui), ['Error &lt;one&gt;']);
+  ui.element('group-filter').value = '';
+  ui.element('status-filter').value = 'stopped';
+  await ui.refresh();
+  assert.deepEqual(visible(ui), ['Error &lt;one&gt;', 'Stopped two']);
+  ui.element('status-filter').value = '';
+  await ui.refresh();
+  assert.deepEqual(visible(ui), visible(restored));
+  rows.splice(0, 2);
+  await ui.refresh();
+  assert.doesNotMatch(ui.html(), /data-fold|Error &lt;one&gt;|Stopped two/);
+});
+
+test('a pending scheduling operation stays discoverable when the error section is closed', async () => {
+  const ui = await page(() => Response.json({updated_at:new Date().toISOString(), scheduling_enabled:true,
+    accounts:[{...status(false), name:'Pending', schedule_operation_id:'b'.repeat(32)}]}));
+  assert.match(ui.html(), /data-fold="error" aria-expanded="false".*1 个待核对/);
+  await ui.fold('error');
+  assert.match(ui.html(), /核对调度/);
+  assert.equal(ui.requests.length, 1);
 });

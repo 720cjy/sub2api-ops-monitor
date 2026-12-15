@@ -715,7 +715,61 @@ el('tuning-review').onclick = async () => {
   } finally { button.disabled = false; }
 };
 
-function renderRow(account) {
+const foldLabels = new Map([['error', '异常'], ['stopped', '调度停止']]);
+const openSections = new Set();
+const foldsKey = 'monitor-account-sections-v1';
+try {
+  for (const key of JSON.parse(sessionStorage.getItem(foldsKey) || '[]')) {
+    if (foldLabels.has(key)) openSections.add(key);
+  }
+} catch { /* The in-memory state still works when storage is unavailable. */ }
+
+function sectionHeader(key, rows) {
+  const open = openSections.has(key);
+  const pending = rows.filter(row => scheduleUncertain.has(row.id) || cardBlocked(cardLookups.get(row.id))).length;
+  return '<tr class="section-header"><td colspan="8"><button type="button" data-fold="'+key+
+    '" aria-expanded="'+open+'"><span class="section-label"><span class="section-chevron" aria-hidden="true"></span>'+
+    foldLabels.get(key)+'<span class="section-count">'+rows.length+'</span>'+
+    (pending ? '<span class="section-pending">'+pending+' 个待核对</span>' : '')+
+    '<span class="section-action">'+(open ? '收起' : '展开')+'</span></span></button></td></tr>';
+}
+
+el('rows').addEventListener('click', event => {
+  const key = event.target.closest('button[data-fold]')?.dataset.fold;
+  if (!foldLabels.has(key)) return;
+  if (openSections.has(key)) openSections.delete(key);
+  else openSections.add(key);
+  try { sessionStorage.setItem(foldsKey, JSON.stringify([...openSections])); } catch { /* Optional. */ }
+  render();
+});
+
+function renderAccountRows(shown, filtered) {
+  // The displayed status is exclusive. A stopped account with an error belongs
+  // to the error section only, but still matches the independent stopped filter.
+  const sections = new Map([...foldLabels.keys()].map(key => [key, []]));
+  const rest = [];
+  for (const row of shown) {
+    const section = !filtered && sections.get(row.status_category);
+    (section || rest).push(row);
+  }
+  let hidden = 0;
+  const html = [];
+  for (const [key, rows] of sections) {
+    if (!rows.length) continue;
+    const folded = !openSections.has(key);
+    if (folded) hidden += rows.length;
+    html.push(sectionHeader(key, rows));
+    for (const row of rows) html.push(renderRow(row, folded));
+  }
+  for (const row of rest) html.push(renderRow(row, false));
+  const focused = document.activeElement?.dataset?.fold;
+  const body = el('rows');
+  body.innerHTML = html.join('') || '<tr><td colspan="8" class="empty">没有匹配的账号</td></tr>';
+  if (foldLabels.has(focused)) body.querySelector('[data-fold="'+focused+'"]')?.focus({preventScroll:true});
+  return hidden;
+}
+
+function renderRow(account, hidden) {
   const noGroup = account.groups_scope === 'full' ? '未分组'
     : account.groups_scope === 'visible' ? '无可见分组' : '分组信息不可见';
   const groups = (account.groups || []).map(group => '<span class="group">'+esc(group)+'</span>').join('')
@@ -723,7 +777,7 @@ function renderRow(account) {
   const proxyLabel = account.proxy_name || (account.proxy_state === 'not_configured' ? '未配置 IP' : '代理信息不可见');
   const proxyTime = account.proxy_name
     ? '<small class="remaining '+(proxyExpiring(account)?'danger':'')+'">'+esc(remaining(account))+'</small>' : '';
-  return '<tr><td class="identity"><strong>'+esc(account.name)+'</strong><small>'+esc(account.email||'邮箱未提供')+
+  return '<tr'+(hidden?' hidden':'')+'><td class="identity"><strong>'+esc(account.name)+'</strong><small>'+esc(account.email||'邮箱未提供')+
     '</small><small>IP：'+esc(proxyLabel)+'</small>'+proxyTime+tuningSummary(account)+'</td>'+
     '<td class="schedule-cell">'+scheduleControl(account)+'</td><td class="status-cell">'+statusPill(account.status_category||'error', account.status || '未知')+'</td><td><div class="groups">'+groups+
     '</div></td><td>'+quotaCell(account)+resetCardControl(account)+'</td><td class="expiry '+(expiring(account)?'danger':'')+'">'+esc(expiry(account))+
@@ -753,15 +807,15 @@ function render() {
     && (!group || (account.groups || []).includes(group))
     && matchesStatus(account, status)
   )).sort(byPriority);
-  el('rows').innerHTML = shown.map(renderRow).join('')
-    || '<tr><td colspan="8" class="empty">没有匹配的账号</td></tr>';
+  const hidden = renderAccountRows(shown, Boolean(query || group || status));
   if (cardObserver) {
     cardObserver.disconnect();
     visibleCards.clear();
     for (const count of el('rows').querySelectorAll('[data-card-count]')) cardObserver.observe(count);
   }
   el('meta').dataset.warning = String(Boolean(warning));
-  el('meta').textContent = '显示 '+shown.length+' / '+accounts.length+' · 更新于 '+
+  el('meta').textContent = '显示 '+(shown.length-hidden)+' / '+accounts.length+
+    (hidden ? ' · 已折叠 '+hidden+' 个' : '')+' · 更新于 '+
     sampleFormatter.format(Date.parse(updated))+' · 每小时自动刷新'+(warning?' · '+warning:'');
 }
 
