@@ -17,10 +17,7 @@ body { margin: 0; }
 button, input, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { opacity: .6; cursor: wait; }
-.content { max-width: 1500px; margin: auto; padding: 22px clamp(12px, 3vw, 34px) 40px; }
 .heading, .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.heading { margin-bottom: 14px; }
-.heading h1 { font-size: 23px; margin: 0; }
 .refresh, .filters input, .filters select {
   border: 1px solid #d6dfeb;
   border-radius: 6px;
@@ -28,20 +25,13 @@ button:disabled { opacity: .6; cursor: wait; }
   color: #30445e;
   background: #fff;
 }
-.refresh { background: #e9eff7; font-weight: 650; }
-.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
-.stat { display: flex; align-items: center; justify-content: space-between; gap: 6px; border: 1px solid #e0e6ee; border-radius: 8px; padding: 8px 10px; background: #fff; }
-.stat span, .meta, .muted { color: #5d6e83; font-size: 12px; }
-.stat strong { font-size: 18px; font-variant-numeric: tabular-nums; }
-.stat.warn strong { color: #8b4e56; }
+.meta, .muted { color: #5d6e83; font-size: 12px; }
 .panel { background: #fff; border: 1px solid #e0e6ee; border-radius: 9px; }
-.panel-head { padding: 10px 12px; }
 .panel-head h2 { font-size: 14px; margin: 0; }
 .filters { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) minmax(0, 1fr); width: min(100%, 435px); gap: 6px; }
 .filters input, .filters select { width: 100%; min-width: 0; }
 .filters select { text-overflow: ellipsis; }
 table { width: 100%; border-collapse: collapse; }
-#account-table { min-width: 1200px; }
 .scroll { position: relative; max-width: 100%; overflow-x: auto; container-type: inline-size; }
 .scroll:focus-visible { outline: 2px solid var(--hub-focus); outline-offset: -2px; }
 .quick-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 9px; }
@@ -56,10 +46,7 @@ table { width: 100%; border-collapse: collapse; }
 #account-list .quick-filter:hover { background: var(--hub-hover); }
 #account-list .quick-filter[aria-pressed="true"] { background: var(--hub-accent-bg); color: var(--hub-accent); }
 th, td { text-align: left; padding: 7px 12px; border-top: 1px solid #e8edf3; }
-.hub-page--monitor #account-list :is(th, td) { padding: 4px 9px; }
 th { color: #506278; background: #edf2f7; font-size: 12px; font-weight: 650; }
-tbody tr:nth-child(even) { background: #f8fafc; }
-tbody tr:hover { background: #edf3f9; }
 #account-list .section-header td { padding: 0; background: var(--hub-surface); }
 .section-header button {
   display: block;
@@ -78,12 +65,13 @@ tbody tr:hover { background: #edf3f9; }
 .section-header button:hover { background: var(--hub-hover); }
 #account-list .section-header button:focus-visible { outline-offset: -2px; }
 .section-label {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   max-width: 100%;
-  padding: 10px 13px;
-  gap: 9px;
+  padding: 13px 16px;
+  gap: 10px;
+  font-size: 14px;
   min-height: 42px;
 }
 /* This switch only expands the section. Account dispatch uses its own control. */
@@ -94,16 +82,18 @@ tbody tr:hover { background: #edf3f9; }
   width: 28px;
   height: 16px;
   border-radius: 12px;
-  background: var(--hub-muted);
+  background: var(--hub-line);
+  border: 1px solid var(--hub-muted);
 }
 .section-toggle::before {
   content: "";
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
-  background: var(--hub-surface);
+  background: var(--hub-muted);
 }
-[aria-expanded="true"] .section-toggle { background: var(--hub-accent); justify-content: flex-end; }
+[aria-expanded="true"] .section-toggle { background: var(--hub-accent); border-color: var(--hub-accent); justify-content: flex-end; }
+[aria-expanded="true"] .section-toggle::before { background: var(--hub-surface); }
 [data-fold="normal"] .section-count { color: var(--hub-success); background: var(--hub-success-bg); }
 .section-count {
   padding: 1px 7px;
@@ -118,7 +108,7 @@ tbody tr:hover { background: #edf3f9; }
 .section-note { color: var(--hub-muted); }
 .section-pending { color: var(--hub-warning); }
 .section-pending:empty { display: none; }
-.identity { width: 27%; overflow-wrap: anywhere; }
+.identity, .groups { overflow-wrap: anywhere; }
 .identity strong, .identity small { display: block; }
 .identity small { line-height: 1.3; }
 .identity small, .quota-sample { color: #576a81; font-size: 11px; }
@@ -146,30 +136,16 @@ tbody tr:hover { background: #edf3f9; }
 .rate-poor { color: var(--hub-danger, #9d3548); }
 .rate-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .empty { text-align: center; color: #596b81; padding: 32px; }
-@media (max-width: 740px) {
-  .content { padding-top: 14px; }
-  .panel-head { align-items: flex-start; flex-direction: column; }
-}
 @media (max-width: 420px) {
-  .filters { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); gap: 4px; }
-  .filters input, .filters select { padding-inline: 4px; font-size: 11px; }
+  .filters input, .filters select { padding-inline: 6px; }
 }
-.problem-panel { margin-bottom: 12px; }
-.problem-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 0 12px; margin-bottom: 10px; }
 .problem-link { text-decoration: none; color: inherit; cursor: pointer; }
-.problem-link strong { color: var(--hub-danger); }
 .problem-link[aria-current] { outline: 1px solid var(--hub-focus); background: var(--hub-accent-bg); }
-.problem-link:hover { background: var(--hub-hover); }
 .problem-all { color: var(--hub-accent); text-underline-offset: 3px; }
 #account-list { scroll-margin-top: 12px; }
 #account-list-title:focus { outline: none; }
-@media (max-width: 740px) {
-  .problem-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .problem-panel .panel-head { align-items: center; flex-direction: row; }
-  .problem-link, .account-overview .stat { display: grid; justify-content: start; }
-}
 
-#account-list .meta { display: block; }
+#account-list .meta:not([hidden]) { display: block; }
 #action-access { margin: 0 12px 9px; overflow-wrap: anywhere; }
 #account-list .meta[data-warning="true"] { color: var(--hub-warning); }
 
@@ -193,70 +169,210 @@ tbody tr:hover { background: #edf3f9; }
 .reset-cards output { flex-basis: 100%; color: var(--hub-muted); }
 .reset-cards output:empty { display: none; }
 #account-list :focus-visible { outline: 2px solid var(--hub-focus); outline-offset: 2px; }
+/* Account workspace */
+.heading { margin-bottom: 20px; }
+.heading h1 { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.total-badge { display: inline-flex; align-items: baseline; gap: 4px; padding: 4px 10px; border-radius: 20px; background: var(--hub-accent-bg); color: var(--hub-accent); font-size: 13px; white-space: nowrap; }
+.account-overview { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 14px; }
+.account-kpi {
+  --tone: var(--hub-accent);
+  background: var(--hub-surface); color: var(--hub-text); border: 1px solid var(--hub-line);
+  border-radius: 14px; box-shadow: var(--hub-shadow); min-width: 0; padding: 18px;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  text-align: left; font: inherit;
+}
+.account-kpi:not(:disabled):hover { border-color: var(--tone); }
+.account-kpi:disabled { opacity: 1; cursor: default; }
+.account-kpi:first-child { background: var(--hub-feature); color: var(--hub-feature-text); --tone: var(--hub-feature-text); border-color: transparent; }
+.account-kpi:nth-child(2) { --tone: var(--hub-warning); }
+.account-kpi:nth-child(3) { --tone: var(--hub-danger); }
+.account-kpi:last-child { --tone: var(--hub-muted); }
+.kpi-title { display: flex; align-items: center; gap: 7px; font-weight: 550; }
+.kpi-title svg { width: 17px; height: 17px; stroke: var(--tone); fill: none; stroke-width: 1.9; stroke-linejoin: round; stroke-linecap: round; }
+.account-kpi strong { display: block; margin-top: 8px; font-size: 32px; letter-spacing: -.03em; line-height: 1.1; }
+.kpi-ring { flex: none; width: 62px; height: 62px; color: var(--tone); }
+.kpi-ring text { fill: currentColor; font-size: 13px; font-weight: 650; }
+.problem-panel { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 13px 0 16px; }
+.problem-panel h2 { margin: 0; font-size: 14px; }
+.problem-panel .problem-link {
+  display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px;
+  border: 1px solid var(--hub-line); border-radius: 8px; background: var(--hub-surface);
+  font-size: 12px; color: var(--hub-muted);
+}
+.problem-panel .problem-link strong { color: var(--hub-text); }
+.problem-all { margin-left: auto; font-size: 13px; }
+.problem-panel .problem-link:hover, .problem-panel .problem-link[aria-current] { border-color: var(--hub-accent); color: var(--hub-accent); }
+.problem-panel .problem-all { text-decoration: none; }
+.problem-panel .problem-all:hover { text-decoration: underline; }
+.account-workspace { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; align-items: start; }
+#account-list { min-width: 0; overflow: clip; container-type: inline-size; }
+#account-list .panel-head { padding: 16px 17px 9px; align-items: center; }
+#account-list .filters { flex: 0 1 432px; }
+#account-list .filters :is(select,input) { border-radius: 8px; padding-block: 8px; }
+#account-list #account-list-title { font-size: 17px; }
+#account-list #meta { margin-top: 4px; }
+#account-list :is(#action-access, .schedule-notice) { margin: 0 17px 8px; }
+#account-list .quick-filters { padding: 2px 17px 13px; gap: 8px; align-items: center; }
+.tuning-info { margin-left: auto; color: var(--hub-muted); font-size: 13px; overflow-wrap: anywhere; }
+.tuning-info button, .tuning-resume { background: var(--hub-accent-bg); color: var(--hub-accent); border: 1px solid var(--hub-line); border-radius: 5px; padding: 4px 8px; }
+#account-list :is(th,td) { padding: 8px 9px; }
+#account-table { min-width: 992px; }
+#account-list .section-header button { border-left: 3px solid transparent; }
+#account-list .section-header button[aria-expanded=true] { background: var(--hub-accent-bg); border-left-color: var(--hub-accent); }
+.section-action { order: 1; margin-left: auto; }
+#account-list #account-table th { padding-block: 11px; white-space: nowrap; }
+#account-table tbody tr { background: var(--hub-surface); }
+#account-table tbody tr:hover { background: var(--hub-hover); }
+#account-table .identity { width: 23%; }
+#account-table .identity small { line-height: 1.5; margin-left: 39px; }
+#account-list .view-account:focus-visible { outline-offset: 0; }
+.identity .view-account {
+  display: flex; align-items: center; gap: 9px; max-width: 100%; text-align: left;
+  border: none; padding: 0; background: none; color: var(--hub-text); font: inherit; overflow-wrap: anywhere;
+}
+.view-account strong { min-width: 0; }
+.view-account strong::after { content: " ›"; color: var(--hub-accent); }
+.view-account:hover strong, .view-account[aria-expanded=true] strong { color: var(--hub-accent); text-decoration: underline; }
+.avatar { flex: none; width: 30px; height: 30px; display: grid; place-items: center; background: var(--hub-accent-bg); color: var(--hub-accent); border-radius: 50%; font-weight: 700; }
+tr:nth-child(3n) .avatar { color: var(--hub-success); background: var(--hub-success-bg); }
+tr:nth-child(3n+1) .avatar { color: var(--hub-warning); background: var(--hub-warning-bg); }
+#account-table tr:has(.view-account[aria-expanded=true]) { background: var(--hub-accent-bg); }
+#account-table .group, #account-table .pill { padding: 3px 8px; border-radius: 7px; }
+#account-table .quota-meter { height: 6px; }
+#account-table .schedule-control[role=switch]::before { width: 28px; height: 16px; }
+
+#account-detail {
+  color: var(--hub-text); min-width: 0; width: 100%; padding: 0; margin: 0;
+  background: var(--hub-surface); border: 1px solid var(--hub-line); border-radius: 14px; box-shadow: var(--hub-shadow);
+  overflow: auto; overscroll-behavior: contain;
+}
+#account-detail[open]:not(:modal) { position: sticky; top: 16px; max-height: calc(100dvh - 32px); }
+#account-detail:modal { position: fixed; inset: 0; margin: auto; width: min(400px,94vw); max-height: 88dvh; box-shadow: 0 14px 65px #07163245; }
+#account-detail::backdrop { background: #0f1b3859; }
+body:has(#account-detail:modal) { overflow: hidden; }
+.detail-head { position: sticky; top: 0; background: var(--hub-surface); display: flex; align-items: center; justify-content: space-between; padding: 13px 17px 0; }
+.detail-head h2 { font-size: 16px; margin: 0; }
+.detail-head button {
+  width: 32px; height: 32px; border: 1px solid var(--hub-line); border-radius: 9px;
+  color: var(--hub-muted); background: var(--hub-subtle); font-size: 20px; line-height: 1;
+}
+.detail-head button:hover { background: var(--hub-hover); }
+#detail-content { padding: 13px 18px 18px; overflow-wrap: anywhere; }
+.detail-name { display: flex; align-items: center; gap: 10px; margin-bottom: 15px; }
+.detail-name .avatar { width: 39px; height: 39px; font-size: 17px; }
+.detail-name strong { display: block; font-size: 15px; }
+.detail-name small { display: block; color: var(--hub-muted); font-size: 12px; }
+.detail-quota { background: var(--hub-subtle); border-radius: 10px; padding: 13px; }
+.detail-quota .quota-main { margin: 8px 0 5px; flex-wrap: wrap; }
+.detail-quota .quota-meter { flex: 1; min-width: 48px; height: 7px; }
+#detail-content dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 13px 10px; margin: 16px 0 0; }
+#detail-content dt { color: var(--hub-muted); }
+#detail-content dd { margin: 0; text-align: right; font-weight: 550; }
+#detail-content .detail-status { border-bottom: 1px solid var(--hub-line); padding-bottom: 14px; margin: 0 0 14px; }
+@media(min-width: 1081px) {
+  .account-workspace:has(#account-detail[open]) { grid-template-columns: minmax(0,1fr) clamp(284px,22vw,340px); }
+}
+@container (max-width: 850px) {
+  #account-list .panel-head { flex-direction: column; align-items: stretch; }
+  #account-list .filters { width: 100%; flex-basis: auto; }
+  .tuning-info { margin-left: 0; }
+}
+@media(max-width: 1080px) {
+  .account-overview { gap: 9px; }
+  .account-kpi { padding: 13px; }
+  .kpi-ring { width: 48px; height: 48px; }
+  .account-kpi strong { font-size: 26px; }
+}
+@media(max-width: 930px) {
+  .account-overview { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media(max-width: 560px) {
+  .problem-panel { gap: 6px; }
+  .problem-panel h2 { flex-basis: 100%; }
+  .problem-panel .problem-all { margin-left: 0; }
+  .heading h1 { gap: 7px; }
+  .kpi-title { font-size: 12px; gap: 4px; }
+  .kpi-title svg { width: 14px; height: 14px; }
+  .account-kpi { padding: 11px; }
+  .account-kpi strong { font-size: 23px; }
+  .kpi-ring { width: 40px; height: 40px; }
+  .kpi-ring text { font-size: 16px; }
+  #account-list .section-label { font-size: 13px; gap: 7px; padding-inline: 10px; }
+  #account-list :is(.panel-head,.quick-filters) { padding-inline: 12px; }
+  #account-list #action-access { margin-inline: 12px; }
+}
+@media(max-width: 360px) {
+  .kpi-title svg { display: none; }
+  .kpi-ring { width: 34px; height: 34px; }
+}
 </style>
   <link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script>
   <script defer src="/accounts.js"></script>
 </head>
 <body>
 <aside class="hub-nav">
-  <span class="hub-brand">Sub2API 工作台</span>
+  <div class="hub-brand"><span class="brand-mark" data-icon="pulse"></span>Sub2API</div>
+  <span class="nav-label">工作空间</span>
   <nav aria-label="监控模式">
-    <a href="/">运维监控</a>
-    <a href="/accounts" aria-current="page">账号 Monitor</a>
-    <a href="/usage">用量分析</a>
+    <a href="/"><span data-icon="grid"></span>运维监控</a>
+    <a href="/accounts" aria-current="page"><span data-icon="users"></span>账号 Monitor</a>
+    <a href="/usage"><span data-icon="chart"></span>用量分析</a>
   </nav>
-  <button type="button" class="hub-theme-toggle" aria-pressed="false">夜间模式</button>
+  <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
 </aside>
 <main class="content hub-shell">
   <header class="heading hub-page-heading">
-    <h1>账号 Monitor</h1>
-    <button id="refresh" class="refresh hub-action">刷新账号</button>
+    <h1>账号监控 <span class="total-badge"><span id="total">—</span> 个账号</span></h1>
+    <button id="refresh" class="refresh hub-action"><span data-icon="refresh"></span>刷新账号</button>
   </header>
-  <section class="panel problem-panel" aria-labelledby="problem-title">
-    <div class="panel-head">
-      <div><h2 id="problem-title">问题账号</h2><span id="problem-count" class="meta" aria-live="polite">正在同步…</span></div>
-      <a href="?status=problem#account-list" data-status-jump="problem" class="problem-all">查看全部问题账号</a>
-    </div>
-    <div class="stats problem-stats">
-      <a class="stat problem-link" href="?status=error#account-list" data-status-jump="error"><span>异常</span><strong id="abnormal">—</strong></a>
-      <a class="stat problem-link" href="?status=limited#account-list" data-status-jump="limited"><span>限流</span><strong id="limited">—</strong></a>
-      <a class="stat problem-link" href="?status=expiring#account-list" data-status-jump="expiring"><span>账号三天内到期</span><strong id="expiring">—</strong></a>
-      <a class="stat problem-link" href="?status=expired#account-list" data-status-jump="expired"><span>过期账号</span><strong id="expired">—</strong></a>
-    </div>
+  <section class="account-overview" id="account-overview" aria-label="账号分区，点击查看对应分区"></section>
+  <section class="problem-panel" aria-labelledby="problem-title">
+    <h2 id="problem-title">问题账号</h2>
+    <span id="problem-count" class="meta" aria-live="polite">正在同步…</span>
+    <a class="problem-link" href="?status=error#account-list" data-status-jump="error">异常 <strong id="abnormal">—</strong></a>
+    <a class="problem-link" href="?status=limited#account-list" data-status-jump="limited">限流 <strong id="limited">—</strong></a>
+    <a class="problem-link" href="?status=expiring#account-list" data-status-jump="expiring">三天内到期 <strong id="expiring">—</strong></a>
+    <a class="problem-link" href="?status=expired#account-list" data-status-jump="expired">已过期 <strong id="expired">—</strong></a>
+    <a class="problem-link" href="?status=stopped#account-list" data-status-jump="stopped">调度已关 <strong id="stopped">—</strong></a>
+    <a href="?status=problem#account-list" data-status-jump="problem" class="problem-all">查看全部问题账号 →</a>
   </section>
-  <section class="stats account-overview" aria-label="账号概览">
-    <div class="stat"><span>账号总数</span><strong id="total">—</strong></div>
-    <div class="stat"><span>正常</span><strong id="healthy">—</strong></div>
-    <div class="stat warn"><span>调度停止</span><strong id="stopped">—</strong></div>
-  </section>
-  <section id="account-list" class="panel" aria-labelledby="account-list-title">
-    <div class="panel-head">
-      <div><h2 id="account-list-title" tabindex="-1">全部账号</h2><span class="meta" id="meta" role="status">正在读取账号快照…</span></div>
-      <div><small id="tuning-health" role="status"></small> <button type="button" id="tuning-review" hidden></button></div>
-      <div class="filters">
-        <input id="search" placeholder="搜索名称、邮箱或 IP" aria-label="搜索账号">
-        <select id="group-filter" aria-label="筛选分组"><option value="">全部分组</option></select>
-        <select id="status-filter" aria-label="筛选状态">
-          <option value="">全部状态</option><option value="problem">问题账号</option><option value="normal">正常</option>
-          <option value="expired">过期账号</option><option value="error">异常</option><option value="stopped">调度停止</option>
-          <option value="limited">限流</option><option value="expiring">三天内到期</option>
-          <option value="quota-high">额度即将用完</option><option value="proxy-expiring">代理即将到期</option>
-        </select>
+  <div class="account-workspace">
+    <section id="account-list" class="panel" aria-labelledby="account-list-title">
+      <div class="panel-head">
+        <div><h2 id="account-list-title" tabindex="-1">全部账号</h2><span class="meta" id="meta" role="status">正在读取账号快照…</span></div>
+        <div class="filters">
+          <input id="search" placeholder="搜索名称、邮箱或 IP" aria-label="搜索账号">
+          <select id="group-filter" aria-label="筛选分组"><option value="">全部分组</option></select>
+          <select id="status-filter" aria-label="筛选状态">
+            <option value="">全部状态</option><option value="problem">问题账号</option><option value="normal">正常</option>
+            <option value="expired">过期账号</option><option value="error">异常</option><option value="stopped">调度停止</option>
+            <option value="limited">限流</option><option value="expiring">三天内到期</option>
+            <option value="quota-high">额度即将用完</option><option value="proxy-expiring">代理即将到期</option>
+          </select>
+        </div>
       </div>
-    </div>
-    <p id="action-access" class="meta" hidden></p>
-    <p id="schedule-notice" class="schedule-notice" role="status" hidden></p>
-    <div class="quick-filters" aria-label="快捷筛选">
-      <button type="button" class="quick-filter" data-quick-filter="quota-high" aria-pressed="false" title="近 7 天额度已用至少 90%">额度即将用完</button>
-      <button type="button" class="quick-filter" data-quick-filter="proxy-expiring" aria-pressed="false" title="代理将在 3 天内到期或已到期">代理即将到期</button>
-    </div>
-    <div class="scroll" tabindex="0" role="region" aria-label="账号统计表，可横向滚动">
-      <table id="account-table" aria-labelledby="account-list-title">
-        <thead><tr><th>账号 / 邮箱 / 代理</th><th>调度</th><th>状态</th><th>分组</th><th>7d 已使用额度</th><th>账号过期时间</th><th class="rate-column" title="缓存读取 token ÷（未缓存输入 + 缓存写入 + 缓存读取 token）。低于 50% 为红色，50% 至不足 80% 为琥珀色，80% 及以上为绿色。">缓存命中率 · 近 1h</th><th class="rate-column" title="最近 24 小时，带过载标记的上游 503 次数 ÷ 已记录的上游尝试总数（含重试）。低于 1% 为绿色，1% 至不足 5% 为琥珀色，5% 及以上为红色。">503 过载率 · 近 24h</th></tr></thead>
-        <tbody id="rows"><tr><td colspan="8" class="empty">正在加载账号…</td></tr></tbody>
-      </table>
-    </div>
-  </section>
+      <p id="action-access" class="meta" hidden></p>
+      <p id="schedule-notice" class="schedule-notice" role="status" hidden></p>
+      <div class="quick-filters" aria-label="快捷筛选">
+        <button type="button" class="quick-filter" data-quick-filter="quota-high" aria-pressed="false" title="近 7 天额度已用至少 90%">额度即将用完</button>
+        <button type="button" class="quick-filter" data-quick-filter="proxy-expiring" aria-pressed="false" title="代理将在 3 天内到期或已到期">代理即将到期</button>
+        <div class="tuning-info"><small id="tuning-health" role="status"></small> <button type="button" id="tuning-review" hidden></button></div>
+      </div>
+      <div class="scroll" tabindex="0" role="region" aria-label="账号统计表，可横向滚动">
+        <table id="account-table" aria-labelledby="account-list-title">
+          <thead><tr><th>账号 / 邮箱 / 代理</th><th>调度</th><th>状态</th><th>分组</th><th>7d 已使用额度</th><th>账号过期时间</th><th class="rate-column" title="缓存读取 token ÷（未缓存输入 + 缓存写入 + 缓存读取 token）。低于 50% 为红色，50% 至不足 80% 为琥珀色，80% 及以上为绿色。">缓存命中率 · 1h</th><th class="rate-column" title="最近 24 小时，带过载标记的上游 503 次数 ÷ 已记录的上游尝试总数（含重试）。低于 1% 为绿色，1% 至不足 5% 为琥珀色，5% 及以上为红色。">503 过载率 · 24h</th></tr></thead>
+          <tbody id="rows"><tr><td colspan="8" class="empty">正在加载账号…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    <dialog id="account-detail" aria-labelledby="detail-title">
+      <div class="detail-head">
+        <h2 id="detail-title">账号详情</h2>
+        <button type="button" id="close-detail" aria-label="关闭账号详情" autofocus>×</button>
+      </div>
+      <div id="detail-content"></div>
+    </dialog>
+  </div>
 </main>
 </body>
 </html>

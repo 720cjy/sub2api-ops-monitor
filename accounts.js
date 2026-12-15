@@ -763,6 +763,148 @@ try {
   }
 } catch { /* The in-memory state still works when storage is unavailable. */ }
 
+const groupIcons = {
+  normal: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6',
+  expired: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3.5 2',
+  error: 'M10.2 4a2.1 2.1 0 0 1 3.6 0l8 14a2 2 0 0 1-1.8 3H4a2 2 0 0 1-1.8-3zM12 10v4m0 3v.5',
+  stopped: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M10 9v6m4-6v6'
+};
+
+// The four cards count mutually exclusive sections. The diagnostics below can overlap.
+let overviewKey = null;
+function renderOverview() {
+  const counts = new Map([...foldLabels.keys()].map(key => [key, 0]));
+  for (const row of accounts) {
+    const key = sectionFor(row);
+    counts.set(key, counts.get(key) + 1);
+  }
+  const signature = [...counts.values()].join(',');
+  if (overviewKey === signature) return;
+  overviewKey = signature;
+  el('account-overview').innerHTML = [...counts].map(([key, count]) => {
+    const percent = accounts.length ? Math.round(100 * count / accounts.length) : 0;
+    const label = foldLabels.get(key);
+    return '<button type="button" class="account-kpi" data-section="'+key+'" aria-controls="account-list" '+
+      'title="'+(count?'清除筛选并查看分区':'暂无账号')+'" aria-label="'+label+' '+count+' 个，占比 '+percent+'%'+(count?'，查看分区':'')+'"'+(count?'':' disabled')+'>'+
+      '<span><span class="kpi-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+groupIcons[key]+'"/></svg>'+
+      label+'</span><strong>'+count+'</strong></span>'+
+      '<svg class="kpi-ring" viewBox="0 0 64 64" aria-hidden="true">'+
+      '<g stroke="currentColor" stroke-width="5" fill="none"><circle cx="32" cy="32" r="27" opacity=".15"/>'+
+      '<circle cx="32" cy="32" r="27" pathLength="100" stroke-dasharray="'+percent+' 100" transform="rotate(-90 32 32)"/></g>'+
+      '<text text-anchor="middle" x="32" y="37">'+percent+'%</text></svg></button>';
+  }).join('');
+}
+
+function saveSections() {
+  try { sessionStorage.setItem(foldsKey, JSON.stringify([...openSections])); } catch { /* Optional. */ }
+}
+
+el('account-overview').addEventListener('click', event => {
+  const key = event.target.closest('button[data-section]')?.dataset.section;
+  if (!foldLabels.has(key) || !updated) return;
+  openSections.add(key);
+  saveSections();
+  el('search').value = '';
+  el('group-filter').value = '';
+  statusFilter.value = '';
+  statusFilter.onchange();
+  const header = el('rows').querySelector('[data-fold="'+key+'"]');
+  header?.focus({preventScroll:true});
+  header?.scrollIntoView({block:'start', inline:'nearest'});
+});
+
+// Details use the current, visible directory row. Never persist a copy or duplicate write controls.
+const detail = el('account-detail');
+const compactDetail = window.matchMedia?.('(max-width: 1080px)');
+let selectedAccount = null;
+let currentOperator;
+
+function accountAvatar(row) {
+  return '<span class="avatar" aria-hidden="true">'+esc(Array.from(row.name || '?')[0])+'</span>';
+}
+
+function accountName(row) {
+  const name = '<strong>'+esc(row.name)+'</strong>';
+  if (!Number.isSafeInteger(row.id) || row.id <= 0) return name;
+  return '<button class="view-account" type="button" data-view-account="'+row.id+
+    '" aria-label="查看 '+esc(row.name)+' 的账号详情" aria-controls="account-detail" aria-expanded="'+
+    (selectedAccount === row.id)+'">'+accountAvatar(row)+name+'</button>';
+}
+
+function renderDetail(row) {
+  const schedule = typeof row.schedulable === 'boolean' ? (row.schedulable ? '已开启' : '已停止') : '待核对';
+  const field = (name, value) => '<dt>'+name+'</dt><dd>'+esc(value ?? '—')+'</dd>';
+  const groupNames = (row.groups || []).join('、') || groupFallback(row);
+  el('detail-content').innerHTML =
+    '<div class="detail-name">'+accountAvatar(row)+'<div><strong>'+esc(row.name)+'</strong>'+
+      '<small>'+esc(row.email || '邮箱未提供')+'</small></div></div>'+
+    '<dl class="detail-status">'+field('当前状态', accountStatus(row).label)+field('调度', schedule)+
+      field('分组', groupNames)+field('代理', proxyLabel(row))+
+      (row.proxy_name ? field('代理剩余', remaining(row)) : '')+'</dl>'+
+    '<div class="detail-quota"><strong>7 日额度已用</strong>'+quotaCell(row)+'</div>'+
+    '<dl><dt>缓存命中 · 1h</dt><dd>'+cacheRateCell(row)+'</dd>'+
+      '<dt>503 过载 · 24h</dt><dd>'+overloadRateCell(row)+'</dd>'+
+      field('并发', row.concurrency)+field('优先级', row.priority)+
+      field('账号到期', expiry(row)+(sectionFor(row)==='expired' ? ' · 已过期' : ''))+'</dl>';
+}
+
+function detailTrigger() {
+  return el('rows').querySelector('[data-view-account="'+selectedAccount+'"]');
+}
+
+function closeDetail(restoreFocus = false) {
+  if (selectedAccount === null) return;
+  const trigger = detailTrigger();
+  selectedAccount = null;
+  trigger?.setAttribute('aria-expanded','false');
+  if (detail.open) detail.close();
+  el('detail-content').replaceChildren();
+  if (restoreFocus) trigger?.focus({preventScroll:true});
+}
+
+el('rows').addEventListener('click', event => {
+  const trigger = event.target.closest('button[data-view-account]');
+  if (!trigger || trigger.closest('tr')?.hidden) return;
+  const id = Number(trigger.dataset.viewAccount);
+  if (!Number.isSafeInteger(id) || id <= 0) return;
+  const row = accounts.find(item => item.id === id);
+  if (!row) return;
+  if (selectedAccount === id) return closeDetail(true);
+  closeDetail();
+  selectedAccount = id;
+  trigger.setAttribute('aria-expanded','true');
+  renderDetail(row);
+  if (compactDetail?.matches) detail.showModal();
+  else detail.show();
+  detail.scrollTop = 0;
+});
+
+el('close-detail').onclick = () => closeDetail(true);
+detail.addEventListener('cancel', event => {
+  event.preventDefault();
+  closeDetail(true);
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && detail.open && !event.defaultPrevented) {
+    event.preventDefault();
+    closeDetail(true);
+  }
+});
+compactDetail?.addEventListener('change', () => closeDetail(true));
+
+function groupFallback(row) {
+  return row.groups_scope === 'full' ? '未分组' : row.groups_scope === 'visible' ? '无可见分组' : '分组信息不可见';
+}
+
+function proxyLabel(row) {
+  return row.proxy_name || (row.proxy_state === 'not_configured' ? '未配置 IP' : '代理信息不可见');
+}
+
+function accountStatus(row) {
+  if (sectionFor(row) === 'expired' && row.status_category === 'normal') return {category:'expired', label:'已过期'};
+  return {category:row.status_category || 'error', label:row.status || '未知'};
+}
+
 function pendingLabel(rows) {
   const count = rows.filter(row => scheduleUncertain.has(row.id) || cardBlocked(cardLookups.get(row.id))).length;
   return count ? count+' 个待核对' : '';
@@ -786,7 +928,7 @@ el('rows').addEventListener('click', event => {
   if (!foldLabels.has(key)) return;
   if (openSections.has(key)) openSections.delete(key);
   else openSections.add(key);
-  try { sessionStorage.setItem(foldsKey, JSON.stringify([...openSections])); } catch { /* Optional. */ }
+  saveSections();
   render();
 });
 
@@ -808,30 +950,29 @@ function renderAccountRows(shown, filtered) {
     for (const row of rows) html.push(renderRow(row, folded));
   }
   for (const row of rest) html.push(renderRow(row, false));
-  const focused = document.activeElement?.dataset?.fold;
+  const focused = document.activeElement?.dataset;
   const body = el('rows');
   body.innerHTML = html.join('') || '<tr><td colspan="8" class="empty">没有匹配的账号</td></tr>';
-  if (foldLabels.has(focused)) body.querySelector('[data-fold="'+focused+'"]')?.focus({preventScroll:true});
+  if (foldLabels.has(focused?.fold)) body.querySelector('[data-fold="'+focused.fold+'"]')?.focus({preventScroll:true});
+  if (focused?.viewAccount && /^\d+$/.test(focused.viewAccount)) {
+    body.querySelector('[data-view-account="'+focused.viewAccount+'"]')?.focus({preventScroll:true});
+  }
   return hidden;
 }
 
 function renderRow(account, hidden) {
   const expired = expiryStates.get(account.id) === 'expired';
-  const showExpiredStatus = expired && account.status_category === 'normal';
-  const status = showExpiredStatus
-    ? statusPill('expired', '已过期') : statusPill(account.status_category||'error', account.status || '未知');
-  const noGroup = account.groups_scope === 'full' ? '未分组'
-    : account.groups_scope === 'visible' ? '无可见分组' : '分组信息不可见';
+  const {category, label} = accountStatus(account);
+  const status = statusPill(category, label);
   const groups = (account.groups || []).map(group => '<span class="group">'+esc(group)+'</span>').join('')
-    || '<span class="muted">'+noGroup+'</span>';
-  const proxyLabel = account.proxy_name || (account.proxy_state === 'not_configured' ? '未配置 IP' : '代理信息不可见');
+    || '<span class="muted">'+groupFallback(account)+'</span>';
   const proxyTime = account.proxy_name
     ? '<small class="remaining '+(proxyExpiring(account)?'danger':'')+'">'+esc(remaining(account))+'</small>' : '';
-  return '<tr'+(hidden?' hidden':'')+'><td class="identity"><strong>'+esc(account.name)+'</strong><small>'+esc(account.email||'邮箱未提供')+
-    '</small><small>IP：'+esc(proxyLabel)+'</small>'+proxyTime+tuningSummary(account)+'</td>'+
+  return '<tr'+(hidden?' hidden':'')+'><td class="identity">'+accountName(account)+'<small>'+esc(account.email||'邮箱未提供')+
+    '</small><small>IP：'+esc(proxyLabel(account))+'</small>'+proxyTime+tuningSummary(account)+'</td>'+
     '<td class="schedule-cell">'+scheduleControl(account)+'</td><td class="status-cell">'+status+'</td><td><div class="groups">'+groups+
     '</div></td><td>'+quotaCell(account)+resetCardControl(account)+'</td><td class="expiry '+(expiryStates.has(account.id)?'danger':'')+'">'+
-    esc(expiry(account))+(expired && !showExpiredStatus ? '<br>已过期' : '')+
+    esc(expiry(account))+(expired && category !== 'expired' ? '<br>已过期' : '')+
     '</td><td class="rate-column">'+cacheRateCell(account)+'</td><td class="rate-column">'+overloadRateCell(account)+'</td></tr>';
 }
 
@@ -839,8 +980,9 @@ function render() {
   if (!updated) return;
   updateExpiryStates();
   el('total').textContent = accounts.length;
+  renderOverview();
   for (const [id, status] of Object.entries({
-    healthy:'normal', stopped:'stopped', abnormal:'error', limited:'limited', expiring:'expiring', expired:'expired'
+    stopped:'stopped', abnormal:'error', limited:'limited', expiring:'expiring', expired:'expired'
   })) {
     el(id).textContent = accounts.filter(account => matchesStatus(account, status)).length;
   }
@@ -861,7 +1003,13 @@ function render() {
     && (!group || (account.groups || []).includes(group))
     && matchesStatus(account, status)
   )).sort(byPriority);
-  const hidden = renderAccountRows(shown, Boolean(query || group || status));
+  const filtered = Boolean(query || group || status);
+  if (selectedAccount !== null) {
+    const row = shown.find(item => item.id === selectedAccount);
+    if (!row || (!filtered && !openSections.has(sectionFor(row)))) closeDetail();
+    else renderDetail(row);
+  }
+  const hidden = renderAccountRows(shown, filtered);
   if (cardObserver) {
     cardObserver.disconnect();
     visibleCards.clear();
@@ -954,6 +1102,8 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   expiresAt = now + maxSnapshotAge - age;
   clearTimeout(expiryTimer);
   expiryTimer = setTimeout(expireSnapshot, expiresAt - now);
+  if (currentOperator !== snapshot.current_operator) closeDetail();
+  currentOperator = snapshot.current_operator;
   schedulingEnabled = snapshot.scheduling_enabled === true;
   scheduleReadonlyReason = snapshot.scheduling_readonly_reason || snapshot.schedule_store_error || '';
   showTuningControls(snapshot.tuning_health, snapshot.tuning_review);
@@ -1059,6 +1209,9 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
 }
 
 function discardSnapshot(message, forgetAccess = false) {
+  closeDetail();
+  overviewKey = null;
+  el('account-overview').replaceChildren();
   showTuningControls(null, null);
   if (forgetAccess) {
     loginRequired = true;
@@ -1094,7 +1247,7 @@ function discardSnapshot(message, forgetAccess = false) {
   el('search').value = '';
   el('group-filter').replaceChildren(new Option('全部分组', ''));
   el('problem-count').textContent = '数据不可用';
-  for (const id of ['total', 'healthy', 'stopped', 'abnormal', 'limited', 'expiring', 'expired']) el(id).textContent = '—';
+  for (const id of ['total', 'stopped', 'abnormal', 'limited', 'expiring', 'expired']) el(id).textContent = '—';
   el('rows').innerHTML = '<tr><td class="empty" colspan="8">暂时无法读取账号</td></tr>';
   el('meta').textContent = message;
   el('meta').dataset.warning = 'true';

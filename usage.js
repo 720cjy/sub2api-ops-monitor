@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
-const fmt = n => n.toLocaleString('en-US');
+const fmt = n => Number.isFinite(n) ? n.toLocaleString('en-US') : '—';
 const money = n => n == null ? '—' : '$' + n.toFixed(4);
 const compact = n => {
   for (const [divisor, suffix] of [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']]) {
@@ -259,8 +259,9 @@ function renderMetrics(data) {
   $('tokens').textContent = data ? compact(data.total_tokens) : '—';
   $('tokens').title = data ? fmt(data.total_tokens) : '';
   $('io').textContent = data ? '输入 ' + compact(data.input_tokens) + ' / 输出 ' + compact(data.output_tokens) : '输入 — / 输出 —';
-  $('cache').textContent = data ? '缓存 ' + compact(data.cache_creation_tokens + data.cache_read_tokens) : '缓存 —';
-  $('cache').title = data ? '缓存写入 ' + fmt(data.cache_creation_tokens) + ' · 缓存读取 ' + fmt(data.cache_read_tokens) : '';
+  const hasCache = Number.isFinite(data?.cache_creation_tokens) && Number.isFinite(data?.cache_read_tokens);
+  $('cache').textContent = hasCache ? '缓存 ' + compact(data.cache_creation_tokens + data.cache_read_tokens) : '缓存 —';
+  $('cache').title = hasCache ? '缓存写入 ' + fmt(data.cache_creation_tokens) + ' · 缓存读取 ' + fmt(data.cache_read_tokens) : '';
   $('actual').textContent = money(data?.actual_cost);
   $('cost').textContent = '成本 ' + money(data?.account_cost);
   $('standard').textContent = '标准 ' + money(data?.cost);

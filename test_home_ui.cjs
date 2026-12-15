@@ -62,6 +62,17 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(urls[0], '/api/request-logs?start='+Date.parse('2026-12-09T00:00:00+08:00')+'&end='+now+'&page=1');
   assertTab('logs');
 
+  // Include the first and last bins, skip invalid timestamps and out-of-range records.
+  context.samples = ['2026-12-09T00:00:00+08:00', '2026-12-08T23:59:59+08:00',
+    'not a timestamp', new Date(now).toISOString(), new Date(now).toISOString(),
+    new Date(now+1).toISOString()].map(created_at => ({created_at}));
+  vm.runInContext("renderErrorTrend('request-trend', samples)", context);
+  const chart = get('request-trend');
+  assert.match(chart.innerHTML, /单段最高 2 次/);
+  assert.match(chart.innerHTML, /<polyline points="0,16 .*150,3"/);
+  vm.runInContext("renderErrorTrend('request-trend', samples.slice(1,3))", context);
+  assert.equal(chart.innerHTML, '');
+
   tabs.find(b => b.dataset.tab === 'rotation-board').onclick();
   assertTab('rotation-board');
   assert.doesNotMatch(html, /api\/rotation\/(settings|toggle)/);
@@ -145,6 +156,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   context.fetch = async url => url.startsWith('/api/request-logs')
     ? {ok:true, json:() => pendingPage} : {ok:false, status:403};
   assert.match(get('logs-body').innerHTML, /current/);
+  vm.runInContext("renderErrorTrend('request-trend', samples)", context);
+  assert.match(chart.innerHTML, /<polyline/);
   const oldPage = vm.runInContext('readLogPage(2)', context);
   await vm.runInContext('loadData()', context);
   finishPage(logs('expired-session-log'));
@@ -153,6 +166,34 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('production-count').textContent, '—');
   assert.equal(get('priorities').innerHTML, '—');
   assert.equal(get('logs-body').innerHTML, '');
+  assert.equal(chart.innerHTML, '');
   assert.deepEqual(events, ['ops-access-expired']);
 
+});
+
+test('all three pages share a keyboard-accessible theme toggle, even with storage blocked', () => {
+  for (const page of ['index.html','accounts.html','usage.html']) {
+    const html = readFileSync(join(__dirname, page), 'utf8');
+    assert.match(html, /<button [^>]*class="hub-theme-toggle"[^>]*aria-pressed="false"/);
+    assert.match(html, /<script src="\/monitor-shell.js"><\/script>/);
+    if (page !== 'accounts.html') assert.match(html, /href="\/accounts" __ACCOUNT_NAV_HIDDEN__/);
+  }
+  const listeners = {}, register = (event, fn) => { listeners[event] = fn; };
+  const toggle = {addEventListener:register, setAttribute(key, value) { this[key] = value; }};
+  const icon = {dataset:{icon:'moon'}};
+  const root = {dataset:{}};
+  const storageDenied = () => { throw Error('storage unavailable'); };
+  vm.runInNewContext(readFileSync(join(__dirname, 'monitor-shell.js'), 'utf8'), {
+    document:{documentElement:root, querySelector:() => toggle, querySelectorAll:() => [icon], addEventListener:register},
+    window:{addEventListener:register}, localStorage:{getItem:storageDenied, setItem:storageDenied}
+  });
+  listeners.DOMContentLoaded();
+  assert.match(icon.innerHTML, /<svg aria-hidden="true"/);
+  assert.equal(root.dataset.hubTheme, 'light');
+  listeners.click();
+  assert.equal(root.dataset.hubTheme, 'dark');
+  assert.equal(toggle['aria-pressed'], 'true');
+  listeners.storage({key:'sub2api-ops-theme', newValue:'light'});
+  assert.equal(root.dataset.hubTheme, 'light');
+  assert.equal(toggle['aria-pressed'], 'false');
 });
