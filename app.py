@@ -33,6 +33,8 @@ from typing import Any
 import account_monitor
 import account_tuning
 import quality
+import quality_review
+import quality_sampler
 
 ROOT = Path(__file__).resolve().parent
 
@@ -1600,6 +1602,8 @@ class Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.poll_lock = threading.Lock()
+        self.quality_sampler = quality_sampler.Sampler()
+        self.quality_lock = threading.Lock()
         self.rotation = RotationStore()
         self.account_names: dict[str, Any] = {}
         self.group_names: dict[str, Any] = {}
@@ -1648,24 +1652,99 @@ class Store:
         out["tuning"] = {"enabled": TUNING_ENABLED, **(tuning_status if TUNING_ENABLED else {})}
         return tag, sanitize(out)
 
-    def quality_snapshot(self) -> dict[str, Any]:
+    def quality_snapshot(self, *, review=False) -> dict[str, Any]:
+        with self.quality_lock:
+            return self._quality_snapshot(review)
+
+    def _quality_snapshot(self, review):
+        stamp = time.time()
         with self.lock:
-            usage_logs = list(self.value["usage_logs"])
-            requests = list(self.value["request_logs"])
-            upstream = list(self.value["upstream_errors"])
-            upstream_ok = self.value["sources"]["upstream"]["state"] == "ok"
-            names = dict(self.account_names)
+            # Merges replace the lists atomically. Do not copy full history under the poll lock.
+            usage_logs = self.value["usage_logs"]
+            requests = self.value["request_logs"]
+            upstream = self.value["upstream_errors"]
+            directory_source = self.value["sources"]["accounts"]
+            connected = self.value["connected"]
+            upstream_source = self.value["sources"]["upstream"]
+            upstream_ok = upstream_source["state"] == "ok"
+            names = {key: quality_sampler.readable(value) or f"账号 #{key}" for key, value in self.account_names.items()}
             source = dict(self.value["sources"]["usage"])
             history = dict(self.value["usage_history"])
             ops_source = dict(self.value["sources"]["logs"])
             ops_history = dict(self.value["history"])
-        result = quality.evaluate(quality.account_attempts(usage_logs, requests, upstream), names, assessment_ready=(
+        # Share directory visibility with the legacy speed view after the first poll.
+        # Only the account view starts additional background reads.
+        if review or directory_source["state"] != "waiting":
+            if (directory_source["state"] != "ok" or
+                    stamp - (parse_time(directory_source.get("updated_at")) or 0) > max(3*POLL_SECONDS, 180)):
+                return {"error": "账号目录未同步，已隐藏旧建议"}
+            enabled = review and os.getenv("OPS_ACCOUNT_OVERLOAD_ENABLED", "true").strip().lower() == "true"
+            accounts, loads, windows, message, load_note = self.quality_sampler.snapshot(stamp, normalize_log, enabled)
+            names = {key: row["name"] for key, row in accounts.items()}
+            if not accounts and self.account_names:
+                return {"error": "账号字段不完整，暂停建议"}
+
+            def visible(items):
+                output = []
+                for item in items:
+                    aid = str(item.get("account_id"))
+                    if aid not in accounts:
+                        continue
+                    group = str(item.get("group_id") or "")
+                    if group and group not in accounts[aid]["groups"]:
+                        continue
+                    output.append(item)
+                return output
+
+            usage_logs, requests, upstream = map(visible, (usage_logs, requests, upstream))
+        attempts = quality.account_attempts(usage_logs, requests, upstream)
+        result = quality.evaluate(attempts, names, now_ts=stamp, assessment_ready=(
             source.get("state") == "ok" and history.get("state") == "ok"))
         result["retention_hours"] = DATA_RETENTION_HOURS
-        result["client_requests"] = quality.request_outcomes(usage_logs, requests, time.time() - quality.WEEK_SECONDS)
+        result["client_requests"] = quality.request_outcomes(usage_logs, requests, stamp - quality.WEEK_SECONDS)
         result["stability_complete"] = (result["assessment_ready"] and upstream_ok and
                                         ops_source.get("state") == "ok" and ops_history.get("state") == "ok"
                                         and DATA_RETENTION_HOURS >= 168)
+        for row in result["rows"]:
+            for field in ("model", "reasoning_effort", "service_tier"):
+                row[field] = quality_sampler.readable(row.get(field)) or "—"
+        with self.lock:
+            if self.value["sources"]["accounts"] is not directory_source:
+                return {"error": "账号目录正在刷新，请稍后重试"}
+        if review:
+            daily_ready = True
+            if not connected or not upstream_ok or ops_source.get("state") != "ok" or ops_history.get("state") != "ok":
+                message = "请求或上游日志未完整同步，暂停建议"
+                if ops_history.get("state") == "partial":
+                    message = "历史回填未完整覆盖，暂停建议，请核对日志接口和历史采样页数上限"
+                daily_ready = False
+            elif not result["assessment_ready"]:
+                message = "用量数据未完整同步，暂停建议"
+                daily_ready = False
+            elif load_note:
+                message = load_note
+            if any(stamp - (parse_time(s.get("updated_at")) or 0) > max(3*POLL_SECONDS, 180)
+                   for s in (directory_source, source, ops_source, upstream_source)):
+                message = "采样已过期，已隐藏建议"
+                daily_ready = False
+            try:
+                blocked, changes = quality_sampler.ledger_status(reset_card_actions)
+                with self.rotation.lock:
+                    blocked.update(str(e["account_id"]) for e in self.rotation.entries.values()
+                                   if e["status"] != "ready")
+                    if self.rotation.storage_error:
+                        message = "操作状态待核实，暂停建议"
+            except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError, AttributeError):
+                blocked, changes, message = set(), {}, "操作记录不可核实，暂停建议"
+            info = quality_review.review(accounts, loads, windows, result["rows"], attempts, stamp, blocked, changes,
+                                         max(2, MIN_GROUP_MODEL_CAPACITY, MIN_GROUP_CAPACITY), message)
+            info["daily_ready"] = daily_ready
+            info["load_note"] = load_note if load_note != message else ""
+            with self.lock:
+                if self.value["sources"]["accounts"] is not directory_source:
+                    return {"error": "账号目录正在刷新，请稍后重试"}
+            return sanitize(dict(generated_at=stamp, review=info, rows=result["rows"],
+                                 retention_hours=DATA_RETENTION_HOURS, client_requests=result["client_requests"]))
         result["source"] = source
         result["history"] = history
         result["ops_source"] = ops_source
@@ -1840,7 +1919,14 @@ class Store:
                              "priorities": priority_distribution(account_map.values()),
                              "production": len(account_map) - len(quarantined), "total": len(account_map), "quarantined": len(quarantined)}
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
+            try:
+                directory = quality_sampler.directory(
+                    account_map, self.group_names, complete=bool(API_KEY and not API_KEY.startswith("adm_sc_")),
+                    available=candidate_available, groups=group_ids_for, models=explicit_models, now=time.time())
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                directory = {}
             with self.lock:
+                self.quality_sampler.update(directory, poll_started.timestamp())
                 for name, source in sources.items():
                     last_success = self.value["sources"][name].get("updated_at")
                     if last_success:
@@ -2021,6 +2107,12 @@ def poll_loop() -> None:
             next_at = time.monotonic() + POLL_SECONDS
             delay = POLL_SECONDS
         time.sleep(delay)
+
+
+def quality_load_loop():
+    while True:
+        store.quality_sampler.sample_load()
+        time.sleep(10)
 
 
 def is_pilot_overload(error):
@@ -2908,7 +3000,8 @@ class Handler(BaseHTTPRequestHandler):
                     row.update(kind="hidden", at=stamp)
             return self.send_json(200, sanitize(result))
         if parsed.path == "/api/quality":
-            return self.send_json(200, store.quality_snapshot())
+            result = store.quality_snapshot(review=query.get("view") == ["accounts"])
+            return self.send_json(503 if "error" in result else 200, result)
         self.send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
 
     def do_POST(self) -> None:
@@ -3107,6 +3200,8 @@ if __name__ == "__main__":
         with Server((BIND_HOST, PORT), Handler) as server:
             threading.Thread(target=recovery_loop, daemon=True, name="rotation-recovery").start()
             threading.Thread(target=poll_loop, daemon=True).start()
+            if os.getenv("OPS_ACCOUNT_OVERLOAD_ENABLED", "true").strip().lower() == "true":
+                threading.Thread(target=quality_load_loop, daemon=True, name="quality-load").start()
             if TUNING_ENABLED:
                 threading.Thread(target=tuning_loop, daemon=True, name="account-tuning").start()
             print(f"Sub2API ops monitor listening on {BIND_HOST}:{PORT}", flush=True)
