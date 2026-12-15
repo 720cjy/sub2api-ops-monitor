@@ -13,7 +13,8 @@ class UsageTests(unittest.TestCase):
         self.store = app.Store()
         self.store.account_names = {"1": "Alpha", "2": "private@example.invalid"}
         self.store.group_names = {"4": "Shared"}
-        self.store.value["sources"]["accounts"]["state"] = "ok"
+        self.store.value["sources"]["accounts"].update(state="ok", updated_at=app.now())
+        self.store.value["sources"]["groups"]["state"] = "ok"
         self.store.value["group_stats"]["account_ids_by_group"] = {"4": ["1", "2"]}
         self.stats = dict(total_requests=2, total_input_tokens=7, total_output_tokens=3,
                           total_cache_creation_tokens=4, total_cache_read_tokens=6, total_cache_tokens=10,
@@ -87,7 +88,7 @@ class UsageTests(unittest.TestCase):
         self.store.value["sources"]["accounts"]["state"] = "error"
         with self.assertRaises(usage.Unavailable):
             usage.catalog(self.store)
-        with self.assertRaises(usage.InvalidQuery):
+        with self.assertRaises(usage.Unavailable):
             usage.report({"account_id": ["1"]}, self.store, self.fail)
 
     def test_rolling_window_uses_exact_cutoff_and_includes_zero_usage_accounts(self):
@@ -120,3 +121,66 @@ class UsageTests(unittest.TestCase):
         self.assertEqual([a["requests"] for a in filtered["accounts"]], [2, 0])
         with patch("usage.time.time", return_value=now.timestamp() + 3600), self.assertRaises(usage.Unavailable):
             usage.report(query, self.store, self.fail)
+
+    def test_expired_or_changed_directory_blocks_selected_reports(self):
+        self.store.value["sources"]["accounts"]["updated_at"] = "2000-01-01T00:00:00+00:00"
+        with self.assertRaises(usage.Unavailable):
+            usage.catalog(self.store)
+        self.store.value["sources"]["accounts"]["updated_at"] = app.now()
+
+        def revoke(path, params):
+            self.store.account_names = {}
+            return self.stats
+
+        with self.assertRaises(usage.Unavailable):
+            usage.report({"account_id": ["1"]}, self.store, revoke)
+
+    def test_scoped_rolling_view_excludes_revoked_groups_and_accounts(self):
+        now = datetime.now(usage.BEIJING)
+        self.store.value["sources"]["usage"]["state"] = "ok"
+        self.store.source_cursors["usage"] = now.timestamp()
+        self.store.usage_history_before = now - timedelta(hours=25)
+        self.store.value["usage_logs"] = [
+            app.normalize_usage(dict(id=i, created_at=(now-timedelta(seconds=i)).isoformat(),
+                                model=model, account_id=aid, group_id=gid, input_tokens=1,
+                                output_tokens=2, cache_creation_tokens=0, cache_read_tokens=0,
+                                total_cost=1, actual_cost=1))
+            for i, (aid, gid, model) in enumerate([(1, 4, "allowed"), (1, 7, "private"), (3, 4, "private")], 1)
+        ]
+        result = usage.report({"range": ["24h"]}, self.store, self.fail, scoped=True)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["summary"]["requests"], 1)
+        self.assertEqual(result["summary"]["total_tokens"], 3)
+        self.assertIsNone(result["summary"]["average_duration_ms"])
+        self.store.value["sources"]["accounts"]["state"] = "error"
+        with self.assertRaises(usage.Unavailable):
+            usage.report({"range": ["24h"]}, self.store, self.fail, scoped=True)
+
+    def test_reject_bad_pages_before_accepting_partial_or_empty_data(self):
+        now = datetime.now(usage.BEIJING)
+        client = app.Client("https://example.invalid", "")
+        for page in ({"code": 403, "data": {"items": []}}, {"items": "bad"}, {"items": [None]},
+                     {"items": [{"created_at": "bad"}]}, {"items": [], "page": 2}):
+            with self.subTest(page=page), patch.object(client, "get", return_value=page), self.assertRaises(app.APIError):
+                client.usage_window(now - timedelta(hours=1), now, self.fail)
+
+    def test_unavailable_and_duplicate_trends_keep_cards_without_false_zeros(self):
+        point = dict(date="2028-03-01", total_tokens=20, cost=5.5, requests=2, actual_cost=6,
+                     input_tokens=7, output_tokens=3, cache_read_tokens=6, cache_creation_tokens=4)
+        for rows in ([], [point, point]):
+            response = dict(start_date=str(self.day), end_date=str(self.day), granularity="day", trend=rows)
+            result = usage.calendar_report(Mock(side_effect=[self.stats, response]), self.day, self.day, "day", None)
+            self.assertIn("warning", result)
+            self.assertNotIn("trend", result)
+            self.assertEqual(result["summary"]["total_tokens"], 20)
+        self.assertEqual(usage.display_name({"key": "private"}, "hidden"), "hidden")
+
+    def test_limit_concurrency_and_yield_to_monitor_polling(self):
+        with usage.REPORT_SLOTS, usage.REPORT_SLOTS, self.assertRaises(usage.Busy):
+            usage.report({}, self.store, self.fail)
+        with patch.object(app, "BASE_URL", "https://example.invalid"), patch.object(app, "API_KEY", "fixture"), \
+             patch.object(app.account_monitor, "reserve_admin_read", return_value=app.time.monotonic()+10), \
+             patch.object(app.urllib.request, "build_opener") as opener:
+            with self.assertRaises(usage.Busy):
+                app.Client(app.BASE_URL, app.API_KEY).get(usage.STATS)
+            opener.return_value.open.assert_not_called()

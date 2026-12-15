@@ -87,6 +87,11 @@ class _AdminReadMeter:
 _admin_read_meter = _AdminReadMeter()
 
 
+def reserve_admin_read():
+    """Reserve one optional read or return the monotonic time to retry."""
+    return _admin_read_meter.reserve_background()
+
+
 def note_admin_request():
     """Register a normal read or write without delaying it."""
     _admin_read_meter.note()

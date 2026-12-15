@@ -67,3 +67,30 @@ test('spreadsheet contains numeric cells and treats untrusted names as literal t
   assert.match(bytes.toString(), /inlineStr.*=1\+1 &amp; &lt;test&gt;.*<v>100<\/v>/);
   assert.doesNotMatch(bytes.toString(), /<f>/);
 });
+
+test('rolling reports exclude the exact upper boundary', () => {
+  const rows = run(`trendRows({start:'2026-12-12T00:00:00+08:00',
+    end:'2026-12-13T00:00:00+08:00',trend:[]}, 'hour')`);
+  assert.equal(rows.length, 24);
+  assert.equal(rows.at(-1).date, '2026-12-12 23:00');
+});
+
+test('budget waits are cancellable and retry the same query', async () => {
+  let retry;
+  let calls = 0;
+  context.setTimeout = fn => { retry = fn; };
+  context.clearTimeout = () => { retry = null; };
+  context.document = {getElementById: () => ({})};
+  context.fetch = async () => ++calls === 2 ? {ok:true, json:async () => ({done:true})} :
+    {ok:false, status:429, json:async () => ({retry_after:5})};
+  const result = run("get('/api/usage', new AbortController().signal)");
+  await new Promise(setImmediate);
+  retry();
+  assert.equal((await result).done, true);
+  const cancelled = run("const controller = new AbortController(); get('/api/usage', controller.signal)");
+  await new Promise(setImmediate);
+  run("controller.abort()");
+  await assert.rejects(cancelled, {name:'AbortError'});
+  assert.equal(retry, null);
+  assert.equal(calls, 3);
+});

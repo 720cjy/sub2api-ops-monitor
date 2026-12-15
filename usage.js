@@ -30,11 +30,34 @@ function element(tag, text, className) {
   return node;
 }
 
+function waitForRead(seconds, signal) {
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel);
+      resolve();
+    }, seconds * 1000);
+    signal.addEventListener('abort', cancel, {once: true});
+  });
+}
+
 async function get(url, signal) {
-  const response = await fetch(url, {signal, cache: 'no-store'});
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || '查询失败，请重试');
-  return data;
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(url, {signal, cache: 'no-store'});
+    const data = await response.json();
+    if (response.ok) return data;
+    if (response.status !== 429 || !signal || attempt >= 3 || !Number.isInteger(data.retry_after)) {
+      throw new Error(data.error || '查询失败，请重试');
+    }
+    signal.throwIfAborted();
+    const seconds = Math.min(60, Math.max(1, data.retry_after));
+    $('status').textContent = '查询繁忙，' + seconds + ' 秒后自动重试';
+    await waitForRead(seconds, signal);
+    $('status').textContent = '正在重试…';
+  }
 }
 
 function closeMenus() {
@@ -175,7 +198,7 @@ async function load() {
   const request = new AbortController();
   pending = request;
   const query = new URLSearchParams({...range, granularity: $('unit').value});
-  $('refresh').disabled = true;
+  $('refresh').textContent = '取消查询';
   $('status').textContent = '查询中…';
   $('notice').textContent = '';
   $('content').hidden = true;
@@ -223,7 +246,11 @@ async function load() {
     $('notice').textContent = error.message || '暂时无法查询用量';
     $('status').textContent = '查询失败';
   } finally {
-    if (!request.signal.aborted) $('refresh').disabled = false;
+    if (pending === request) {
+      pending = null;
+      $('refresh').textContent = '刷新数据';
+      if (request.signal.aborted) $('status').textContent = '已取消查询';
+    }
   }
 }
 
@@ -238,7 +265,7 @@ function renderMetrics(data) {
   $('cost').textContent = '成本 ' + money(data?.account_cost);
   $('standard').textContent = '标准 ' + money(data?.cost);
   const ms = data?.average_duration_ms;
-  $('duration').textContent = !data?.requests ? '—' : ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s';
+  $('duration').textContent = !data?.requests || ms == null ? '—' : ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s';
 }
 
 function distribution(section, rows) {
@@ -306,7 +333,11 @@ function trendRows(report, unit) {
   const parse = stamp => Date.parse(stamp.slice(0, hour ? 13 : 10) + (hour && stamp.length > 10 ? ':00Z' : 'T00:00Z'));
   const start = parse(report.start);
   const calendarEnd = report.end === today() ? new Date(Date.now() + 8 * 3600000).toISOString() : report.end;
-  const end = parse(calendarEnd) + (hour && calendarEnd.length === 10 ? 23 * step : 0);
+  // The rolling window ends just before the sync cursor. An exact hour/day
+  // boundary must not add an empty future bucket to the chart or workbook.
+  const exactBoundary = report.end.length > 10 &&
+    (hour ? report.end.slice(13, 19) === ':00:00' : report.end.slice(11, 19) === '00:00:00');
+  const end = parse(calendarEnd) + (hour && calendarEnd.length === 10 ? 23 * step : 0) - (exactBoundary ? step : 0);
   const rows = [];
   for (let stamp = start; stamp <= end; stamp += step) {
     const date = new Date(stamp).toISOString().slice(0, hour ? 16 : 10).replace('T', ' ');
@@ -393,9 +424,10 @@ function render(report) {
   $('period').textContent = (report.start === report.end ? report.start : label(report.start) + ' 至 ' + label(report.end)) + ' · 北京时间';
   renderMetrics(report.summary);
   $('notice').setAttribute('role', 'status');
-  const mismatched = report.trend && report.trend.reduce((sum, row) => sum + row.total_tokens, 0) !== report.summary.total_tokens;
-  $('notice').textContent = report.warning || (mismatched
-    ? '主站趋势和汇总更新时间不同，Token 总量以顶部统计卡为准。' : '');
+  const mismatched = report.trend && ['requests', 'total_tokens'].some(key =>
+    report.trend.reduce((sum, row) => sum + row[key], 0) !== report.summary[key]);
+  report.note = report.warning || (mismatched ? '主站趋势与汇总有差异，请以顶部统计卡为准。' : '');
+  $('notice').textContent = report.note;
   $('distributions').hidden = !report.models;
   if (report.models) {
     distribution('models', report.models);
@@ -437,7 +469,8 @@ function init() {
     closeMenus();
     load();
   };
-  $('unit').onchange = $('refresh').onclick = load;
+  $('unit').onchange = load;
+  $('refresh').onclick = () => pending ? pending.abort() : load();
   $('export').onclick = exportReport;
   load();
 }
@@ -507,6 +540,7 @@ function exportReport() {
     ['账号', ...columns, '账号成本 $', '购买价 ¥', '倍率'],
     ...current.accounts.map((row, i) => entry(row.name + ' #' + row.id, row, priceInputs[i].value)),
     entry('合计', current.summary, $('price').value)];
+  if (current.note) rows.push(['提示', current.note]);
   const sheets = [['汇总', rows]];
   if (current.trend) sheets.push(['用量明细', [['时间', ...columns],
     ...trendRows(current, $('unit').value).map(row => [row.date, ...values(row)])]]);

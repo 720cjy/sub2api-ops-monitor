@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -13,6 +14,16 @@ TOKENS = ("input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_
 COSTS = ("cost", "actual_cost", "account_cost")
 STATS = "/api/v1/admin/usage/stats"
 SNAPSHOT = "/api/v1/admin/dashboard/snapshot-v2"
+
+
+# Do not let simultaneous dashboard loads monopolize the HTTP workers or CPU.
+REPORT_SLOTS = threading.BoundedSemaphore(2)
+
+
+class Busy(RuntimeError):
+    def __init__(self, delay):
+        super().__init__("用量查询繁忙，请稍后重试")
+        self.delay = delay
 
 
 class InvalidQuery(ValueError):
@@ -63,17 +74,28 @@ def parse_query(query, today):
 
 
 def display_name(name, fallback):
-    label = str(name or "").strip()[:120]
-    return label if label and "@" not in label else fallback
+    if not isinstance(name, str) or "@" in name:
+        return fallback
+    return name.strip()[:120] or fallback
 
 
-def catalog(store):
+def directory(store, max_age):
+    """Caller holds store.lock. The poller replaces these maps on each refresh."""
+    sources = store.value["sources"]
+    source = sources["accounts"]
+    try:
+        stamp = datetime.fromisoformat(source["updated_at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        stamp = 0
+    if source["state"] != "ok" or not 0 <= time.time() - stamp <= max_age:
+        raise Unavailable("账号目录尚未同步或已过期，请稍后重试")
+    groups = store.group_names if sources["groups"]["state"] == "ok" else {}
+    return store.account_names, groups, store.value["group_stats"]["account_ids_by_group"] or {}
+
+
+def catalog(store, max_age=180):
     with store.lock:
-        if store.value["sources"]["accounts"]["state"] != "ok":
-            raise Unavailable("账号目录尚未同步，请稍后重试")
-        names = store.account_names
-        groups = store.group_names
-        members = store.value["group_stats"]["account_ids_by_group"] or {}
+        names, groups, members = directory(store, max_age)
         return {
             "accounts": [{"id": key, "name": display_name(name, f"账号 #{key}")} for key, name in names.items()],
             "groups": [{"id": key, "name": display_name(groups.get(key), f"分组 #{key}"), "members": ids}
@@ -103,6 +125,7 @@ def charts(data, start, end, unit, account):
     if (data.get("start_date"), data.get("end_date"), data.get("granularity")) != (str(start), str(end), unit):
         raise Unavailable("图表日期与查询不一致")
     result = {}
+    seen = set()
     sections = ("trend",) if account else ("trend", "models", "groups")
     for section in sections:
         result[section] = []
@@ -111,16 +134,18 @@ def charts(data, start, end, unit, account):
             item["actual_cost"] = number(row["actual_cost"])
             if section == "trend":
                 stamp = datetime.strptime(row["date"], "%Y-%m-%d %H:%M" if unit == "hour" else "%Y-%m-%d")
-                if not start <= stamp.date() <= end:
-                    raise Unavailable("趋势日期超出查询范围")
-                item["date"] = row["date"]
+                if not start <= stamp.date() <= end or stamp.minute or stamp in seen:
+                    raise Unavailable("趋势日期重复或超出查询范围")
+                seen.add(stamp)
+                item["date"] = stamp.strftime("%Y-%m-%d %H:00" if unit == "hour" else "%Y-%m-%d")
                 item.update({key: number(row[key], count=True) for key in TOKENS})
                 item["cost"] = number(row["cost"])
             elif section == "models":
                 item["name"] = display_name(row["model"], "未知模型")
             else:
                 group = row.get("group_id")
-                item["name"] = display_name(row.get("group_name"), f"分组 #{group}" if group else "未分组")
+                fallback = f"分组 #{group}" if type(group) is int and group > 0 else "未分组"
+                item["name"] = display_name(row.get("group_name"), fallback)
             result[section].append(item)
     return result
 
@@ -135,23 +160,30 @@ def calendar_report(read, start, end, unit, account):
         data = read(SNAPSHOT, dict(params, granularity=unit, include_stats="false", include_users_trend="false",
                                    include_trend="true", include_group_stats="false" if account else "true",
                                    include_model_stats="false" if account else "true"))
-        result.update(charts(data, start, end, unit, account))
+        breakdown = charts(data, start, end, unit, account)
+        if summary["requests"] and not breakdown["trend"]:
+            raise Unavailable("主站趋势缺失")
+        result.update(breakdown)
     except (Unavailable, KeyError, ValueError, TypeError, AttributeError):
         # The dashboard endpoint may be unavailable to an otherwise valid usage reader.
         result["warning"] = "主站图表暂不可用，汇总数据仍可查看"
     return result
 
 
-def rolling_report(store, unit, selected, max_age):
+def rolling_report(store, unit, selected, max_age, scoped):
     # The upstream stats API accepts inclusive calendar dates only. Use one
     # snapshot for all accounts so a poll cannot split the trailing window.
     with store.lock:
         logs = store.value["usage_logs"]  # replaced, never modified, by the sync worker
         end = store.source_cursors.get("usage")
         before = store.usage_history_before
-        groups = store.group_names
+        groups = store.group_names if store.value["sources"]["groups"]["state"] == "ok" else {}
+        if scoped:
+            names, groups, memberships = directory(store, max_age)
+            visible = {gid: set(ids) for gid, ids in memberships.items()}
         ready = store.value["sources"]["usage"]["state"] == "ok"
-    if not ready or end is None or time.time() - end > max_age or before is None or before.timestamp() > end - 86400:
+    if (not ready or end is None or not 0 <= time.time() - end <= max_age
+            or before is None or before.timestamp() > end - 86400):
         raise Unavailable("近 24 小时用量尚未完整同步，请稍后重试")
     start = end - 86400
 
@@ -173,6 +205,9 @@ def rolling_report(store, unit, selected, max_age):
         aid = str(row["account_id"])
         if selected and aid not in selected:
             continue
+        group = str(row["group_id"] or "")
+        if scoped and (aid not in names or (group and aid not in visible.get(group, ()))):
+            continue
         tokens = {key: number(row.get(key), count=True) for key in TOKENS}
         cost = number(row.get("total_cost"))
         actual = number(row.get("actual_cost"))
@@ -192,32 +227,46 @@ def rolling_report(store, unit, selected, max_age):
             for key, value in tokens.items():
                 bucket[key] += value
         if not selected:
-            detail.extend((models[row["requested_model"]], by_group[str(row["group_id"])]))
+            detail.extend((models[display_name(row["requested_model"], "未知模型")], by_group[group]))
         for bucket in detail:
             bucket["requests"] += 1
             bucket["total_tokens"] += sum(tokens.values())
             bucket["actual_cost"] += actual
-    summary["average_duration_ms"] = elapsed / timed if timed else 0
+    summary["average_duration_ms"] = elapsed / timed if timed else None
     result = dict(start=datetime.fromtimestamp(start, BEIJING).isoformat(timespec="seconds"),
                   end=datetime.fromtimestamp(end, BEIJING).isoformat(timespec="seconds"),
                   summary=summary, trend=[dict(values, date=k) for k, values in sorted(trend.items())])
     if selected:
         result["accounts"] = [dict(values, id=k, name=selected[k]) for k, values in accounts.items()]
     else:
-        result["models"] = [dict(values, name=display_name(k, "未知模型")) for k, values in models.items()]
+        result["models"] = [dict(values, name=k) for k, values in models.items()]
         result["groups"] = [dict(values, name=display_name(groups.get(k), f"分组 #{k}" if k not in ("0", "") else "未分组"))
                             for k, values in by_group.items()]
     return result
 
 
-def report(query, store, read, max_age=180):
+def report(query, store, read, max_age=180, scoped=False):
     preset, start, end, unit, accounts = parse_query(query, datetime.now(BEIJING).date())
     selected = {}
-    if accounts:
+    check_directory = accounts or (scoped and preset == "24h")
+    if check_directory:
         with store.lock:
-            if store.value["sources"]["accounts"]["state"] != "ok" or not set(accounts) <= store.account_names.keys():
+            names, _, memberships = directory(store, max_age)
+            if not set(accounts) <= names.keys():
                 raise InvalidQuery("账号不可用，请刷新账号目录")
-            selected = {key: display_name(store.account_names[key], f"账号 #{key}") for key in accounts}
-    if preset == "24h":
-        return rolling_report(store, unit, selected, max_age)
-    return calendar_report(read, start, end, unit, accounts[0] if accounts else None)
+            selected = {key: display_name(names[key], f"账号 #{key}") for key in accounts}
+    if not REPORT_SLOTS.acquire(blocking=False):
+        raise Busy(2)
+    try:
+        if preset == "24h":
+            result = rolling_report(store, unit, selected, max_age, scoped)
+        else:
+            result = calendar_report(read, start, end, unit, accounts[0] if accounts else None)
+        if check_directory:
+            with store.lock:
+                latest, _, current = directory(store, max_age)
+                if not set(accounts) <= latest.keys() or (scoped and (names.keys() != latest.keys() or memberships != current)):
+                    raise Unavailable("账号可见范围已变更，请刷新后重试")
+        return result
+    finally:
+        REPORT_SLOTS.release()

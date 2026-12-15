@@ -389,7 +389,12 @@ class Client:
         for attempt in range(2):
             try:
                 if self.api_key and self.base_url == BASE_URL and self.api_key == API_KEY:
-                    account_monitor.note_admin_request()
+                    if urllib.parse.urlsplit(request.full_url).path in (usage.STATS, usage.SNAPSHOT):
+                        resume = account_monitor.reserve_admin_read()
+                        if resume is not None:
+                            raise usage.Busy(max(1, math.ceil(resume - time.monotonic())))
+                    else:
+                        account_monitor.note_admin_request()
                 timeout = TIMEOUT if deadline is None else min(TIMEOUT, deadline - time.monotonic())
                 if timeout <= 0:
                     raise CapacityDeferred("容量核对超时")
@@ -698,10 +703,23 @@ class Client:
         }
         for number in range(1, MAX_API_PAGES + 1):
             raw = self.get(path, dict(query, page=str(number)))
-            batch, meta = rows(raw), page_meta(raw)
-            selected = [item for item in batch
-                        if (ts := parse_time(pick(item, "created_at"))) is not None
-                        and start.timestamp() <= ts < end.timestamp()]
+            data = unwrap(raw)
+            batch = data
+            if isinstance(data, dict):
+                batch = next((data[key] for key in ("items", "results", "records", "data")
+                              if isinstance(data.get(key), list)), None)
+            meta = page_meta(raw)
+            if ((isinstance(raw, dict) and raw.get("code") not in (None, 0, 200))
+                    or not isinstance(batch, list) or meta.get("page", number) != number
+                    or meta.get("page_size", 1000) <= 0):
+                raise APIError("用量分页响应无效")
+            selected = []
+            for item in batch:
+                ts = parse_time(item.get("created_at")) if isinstance(item, dict) else None
+                if ts is None:
+                    raise APIError("用量记录时间无效")
+                if start.timestamp() <= ts < end.timestamp():
+                    selected.append(item)
             if selected:
                 on_page(selected)
             # created_at desc, including all pages tied at the inclusive lower bound.
@@ -2793,7 +2811,10 @@ class Handler(BaseHTTPRequestHandler):
     def send_usage(self, path, query):
         def read(endpoint, params):
             try:
-                payload = unwrap(Client(BASE_URL, API_KEY).get(endpoint, params))
+                response = Client(BASE_URL, API_KEY).get(endpoint, params)
+                if isinstance(response, dict) and response.get("code") not in (None, 0, 200):
+                    raise usage.Unavailable("主站拒绝用量查询")
+                payload = unwrap(response)
             except APIError as exc:
                 if str(exc).startswith("HTTP 429 "):
                     raise usage.Unavailable("主站用量查询频繁，请稍后重试") from None
@@ -2802,11 +2823,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise usage.Unavailable("主站用量响应无效")
             return payload
 
+        max_age = max(3 * POLL_SECONDS, 180)
         try:
             if path == "/api/usage/catalog":
-                result = usage.catalog(store)
+                result = usage.catalog(store, max_age)
             else:
-                result = usage.report(query, store, read, max_age=max(3 * POLL_SECONDS, 180))
+                result = usage.report(query, store, read, max_age, scoped=API_KEY.startswith("adm_sc_"))
+        except usage.Busy as exc:
+            return self.send_json(429, {"error": str(exc), "retry_after": exc.delay}, {"Retry-After": str(exc.delay)})
         except usage.InvalidQuery as exc:
             return self.send_json(400, {"error": str(exc)})
         except usage.Unavailable as exc:
