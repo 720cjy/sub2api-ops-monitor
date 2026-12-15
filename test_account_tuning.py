@@ -61,10 +61,12 @@ class TuningTests(unittest.TestCase):
         self.assertEqual(change["verified_at"], self.end + 120)
         self.assertEqual(revert["verified_at"], self.clock)
 
-    def test_priority_distribution_includes_paused_zero_unknown_and_numeric_order(self):
-        result = app.priority_distribution([{"priority": 10}, {"priority": 2}, {"priority": 0},
-                                            {"priority": 2, "schedulable": False}, {"priority": True},
-                                            {"priority": -5}, {}, {"priority": "3"}])
+    def test_priority_distribution_counts_only_enabled_accounts_in_numeric_order(self):
+        rows = [{"schedulable": True, "priority": p} for p in (10, 2, 0, 2, True, -5, "3")]
+        rows.append({"schedulable": True})
+        rows.extend({"priority": 2, "schedulable": state} for state in (False, None, 1, "true"))
+        rows.append({"priority": 10})
+        result = app.priority_distribution(rows)
         self.assertEqual(result, [{"priority": 0, "count": 1}, {"priority": 2, "count": 2},
                                   {"priority": 10, "count": 1}, {"priority": None, "count": 4}])
 

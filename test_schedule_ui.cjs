@@ -16,14 +16,22 @@ async function page(onRequest, storage = new Map(), clock = {}) {
   const row = () => ({...status(true), name:'测试账号', groups:[]});
   const snapshot = () => ({accounts:[row()], updated_at:new Date().toISOString(), scheduling_enabled:true});
   function element(id) {
-    if (!elements.has(id)) elements.set(id, {value:'', options:[], dataset:{}, replaceChildren() {}, querySelector:() => null,
-      addEventListener(type, fn) { if (id === 'rows' && type === 'click') listeners.push(fn); }});
+    if (!elements.has(id)) elements.set(id, {value:'', options:[], dataset:{}, replaceChildren() { this.innerHTML = ''; }, querySelector:() => null,
+      show() { this.open = true; this.modal = false; },
+      showModal() { this.open = true; this.modal = true; },
+      close() { this.open = false; },
+      addEventListener(type, fn) {
+        if (id === 'rows' && type === 'click') listeners.push(fn);
+        if (id === 'account-overview' && type === 'click') this.click = fn;
+      }});
     return elements.get(id);
   }
   const context = vm.createContext({
     document:{getElementById:element, querySelectorAll:() => [], querySelector:() => ({content:'page-token'}),
       addEventListener(type, fn) { if (type === 'visibilitychange') clock.onVisibility = fn; },
-      hidden:clock.hidden ?? true}, window:{addEventListener() {}}, location:{href:'https://test.invalid/accounts'},
+      hidden:clock.hidden ?? true}, window:{addEventListener() {},
+      matchMedia:() => ({matches:clock.compact || false, addEventListener() {}})},
+    history:{replaceState() {}}, location:{href:'https://test.invalid/accounts'},
     crypto:webcrypto, sessionStorage:{getItem:k => storage.get(k), setItem:(k,v) => storage.set(k,v)},
     Option:class {}, URL, AbortSignal, Date:clock.Date || Date,
     setTimeout:clock.setTimeout || (() => {}), clearTimeout:clock.clearTimeout || (() => {}),
@@ -54,7 +62,12 @@ async function page(onRequest, storage = new Map(), clock = {}) {
     const event = {target:{closest:s => s === 'button[data-fold]' ? {dataset:{fold:key}} : null}};
     for (const listener of listeners) await listener(event);
   }
-  return {click, fold, cardQuery, html, requests, prompts, element,
+  async function viewAccount(id) {
+    const trigger = {dataset:{viewAccount:String(id)}, closest:() => ({hidden:false}), setAttribute() {}};
+    const event = {target:{closest:s => s === 'button[data-view-account]' ? trigger : null}};
+    for (const listener of listeners) await listener(event);
+  }
+  return {click, fold, viewAccount, cardQuery, html, requests, prompts, element,
     setHidden(hidden) { context.document.hidden = hidden; clock.onVisibility(); },
     meta:() => element('meta').textContent,
     nextDelay:() => vm.runInContext('nextRefresh - Date.now()', context),
@@ -290,7 +303,7 @@ test('an unhealthy account with scheduling off counts as stopped and has an icon
   assert.doesNotMatch(ui.html(), /调度已关/);
 });
 
-const visible = view => Array.from(view.html().matchAll(/<tr><td class="identity"><strong>(.*?)<\/strong>/g), m => m[1]);
+const visible = view => Array.from(view.html().matchAll(/<tr><td class="identity"><button[^>]*><span[^>]*>.*?<\/span><strong>(.*?)<\/strong>/g), m => m[1]);
 const sections = view => Array.from(view.html().matchAll(/data-fold="(\w+)"/g), m => m[1]);
 
 test('independent account sections preserve session state, count overlaps once and never submit writes', async () => {
@@ -378,7 +391,7 @@ test('expired rows override healthy, error, limited and stopped without losing t
   assert.deepEqual(sections(ui), ['normal', 'expired']);
   assert.equal(ui.element('expired').textContent, 4);
   assert.equal(ui.element('expiring').textContent, 1);
-  assert.equal(ui.element('healthy').textContent, 3);
+  assert.match(ui.element('account-overview').innerHTML, /正常账号 3 个/);
   assert.equal(ui.element('problem-count').textContent, '5 个账号需关注');
   assert.equal(ui.element('stopped').textContent, 2);
   assert.equal((ui.html().match(/class="identity"/g) || []).length, 7);
@@ -455,4 +468,78 @@ test('expired accounts with uncertain dispatch stay in the expired section with 
   await ui.fold('expired');
   assert.match(ui.html(), /核对调度/);
   assert.equal(ui.requests.length, 1);
+});
+
+test('section cards clear a filtered list and open the selected section without losing other folds', async () => {
+  const accounts = [{...status(true), name:'North'}, {...status(false), name:'West', id:22}];
+  const ui = await page(() => Response.json({accounts, updated_at:new Date().toISOString()}));
+  const overview = ui.element('account-overview');
+  assert.match(overview.innerHTML, /正常账号 1 个，占比 50%/);
+  assert.match(overview.innerHTML, /过期账号 0 个，占比 0%" disabled/);
+  await ui.fold('normal');
+  ui.element('status-filter').value = 'normal';
+  ui.element('search').value = 'Nor';
+  ui.element('search').oninput();
+  assert.deepEqual(visible(ui), ['North']);
+  overview.click({target:{closest:() => ({dataset:{section:'stopped'}})}});
+  assert.deepEqual(visible(ui), ['North','West']);
+  assert.equal(ui.element('search').value, '');
+  assert.equal(ui.element('status-filter').value, '');
+  assert.equal(ui.requests.length, 1);
+});
+
+test('desktop detail uses escaped snapshot fields, updates in place and clears on fold or filter', async () => {
+  const row = {...status(true), name:'<img src=x>', email:'<svg>', proxy_name:'<i>', groups:['<b>'],
+    priority:0, concurrency:4, used_7d_percent:22, cache_hit_rate_1h:81, reset_card_shadow:'private-receipt'};
+  const storage = new Map();
+  const ui = await page(() => Response.json({accounts:[row],updated_at:new Date().toISOString()}), storage);
+  await ui.fold('normal');
+  await ui.viewAccount(row.id);
+  const dialog = ui.element('account-detail'), details = ui.element('detail-content');
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.modal, false);
+  assert.match(details.innerHTML, /&lt;img src=x&gt;.*&lt;svg&gt;.*&lt;b&gt;.*&lt;i&gt;/);
+  assert.doesNotMatch(details.innerHTML, /<img|<svg|<button|private-receipt/);
+  assert.match(details.innerHTML, /22%.*81\.0%.*优先级<\/dt><dd>0</);
+  assert.equal(ui.requests.length, 1);
+  assert.doesNotMatch([...storage.values()].join(''), /src=x|private-receipt|svg/);
+  row.used_7d_percent = 66;
+  await ui.refresh();
+  assert.match(details.innerHTML, /66%/);
+  assert.match(ui.html(), /aria-controls="account-detail" aria-expanded="true"/);
+  await ui.fold('normal');
+  assert.equal(dialog.open, false);
+  assert.equal(details.innerHTML, '');
+  await ui.fold('normal');
+  await ui.viewAccount(row.id);
+  ui.element('search').value = 'other';
+  ui.element('search').oninput();
+  assert.equal(dialog.open, false);
+  assert.equal(details.innerHTML, '');
+  assert.deepEqual(ui.requests.map(r => r.method), ['GET','GET']);
+});
+
+test('mobile detail clears on operator change, missing account and expired login', async () => {
+  const row = {...status(true), name:'North'};
+  const snapshot = {accounts:[row],updated_at:new Date().toISOString(),current_operator:'first'};
+  let denied = false;
+  const ui = await page(() => denied ? new Response(null, {status:403}) : Response.json(snapshot),
+    new Map(), {compact:true});
+  const dialog = ui.element('account-detail'), details = ui.element('detail-content');
+  await ui.fold('normal');
+  for (const revoke of [() => snapshot.current_operator = 'next', () => snapshot.accounts = [], () => denied = true]) {
+    await ui.viewAccount(row.id);
+    assert.equal(dialog.open, true);
+    assert.equal(dialog.modal, true);
+    revoke();
+    await ui.refresh();
+    assert.equal(dialog.open, false);
+    assert.equal(details.innerHTML, '');
+    if (!snapshot.accounts.length) {
+      snapshot.accounts = [row];
+      await ui.refresh();
+    }
+  }
+  assert.equal(ui.element('account-overview').innerHTML, '');
+  assert.match(ui.meta(), /重新登录/);
 });

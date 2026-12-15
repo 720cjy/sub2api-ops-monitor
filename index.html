@@ -34,19 +34,20 @@
 #journal-body .event-date{display:block}
 .pager{flex-wrap:wrap}
 </style><link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script></head><body><aside class="hub-nav">
-  <span class="hub-brand">Sub2API 工作台</span>
+  <div class="hub-brand"><span class="brand-mark" data-icon="pulse"></span>Sub2API</div>
+  <span class="nav-label">工作空间</span>
   <nav aria-label="监控模式">
-    <a href="/" aria-current="page">运维监控</a>
-    <a href="/accounts" __ACCOUNT_NAV_HIDDEN__>账号 Monitor</a>
-    <a href="/usage">用量分析</a>
+    <a href="/accounts" __ACCOUNT_NAV_HIDDEN__><span data-icon="users"></span>账号 Monitor</a>
+    <a href="/" aria-current="page"><span data-icon="grid"></span>运维监控</a>
+    <a href="/usage"><span data-icon="chart"></span>用量分析</a>
   </nav>
-  <button type="button" class="hub-theme-toggle" aria-pressed="false">夜间模式</button>
+  <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
 </aside><main class="wrap"><header class="top"><div><div class="eyebrow">SUB2API / OPS MONITOR</div><h1 class="title">运维监控</h1><p class="subtitle">上游错误、请求错误与实时请求日志</p></div><div class="actions"><div class="status"><span id="dot" class="dot"></span><span id="connection">正在连接</span></div><div class="timeline-controls"><span>时间轴</span><select id="timeline-select" onchange="changeTimeline(this.value)"><option value="today" selected>今天</option><option value="yesterday">昨天</option><option value="1">最近 1 小时</option><option value="6">最近 6 小时</option><option value="12">最近 12 小时</option><option value="24">最近 24 小时</option><option value="168">最近一周</option><option value="custom">自定义</option></select><input id="timeline-start" class="timeline-custom" type="datetime-local" onchange="customTimeline()"><span id="timeline-to" class="timeline-custom">至</span><input id="timeline-end" class="timeline-custom" type="datetime-local" onchange="customTimeline()"></div><button class="button" onclick="manualRefresh()">刷新数据</button></div></header><div id="errors"></div><div id="sync-sources" class="sync-sources" aria-label="数据同步状态"></div>
 <div class="rotation tuning-strip">
   <div><span id="rotation" aria-live="polite">正在读取调参状态</span><span id="tuning-message" role="status"></span></div>
   <button type="button" id="tuning-toggle" disabled aria-describedby="rotation">开启自动调参</button>
 </div>
-<section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 全部账号</div>
+<section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">升降级日志</button></nav><section id="rotation-board" class="panel hidden"><div class="head"><div><h2>并发与优先级</h2><p>连续两个 3 小时窗口各有至少 300 次尝试，才评估试点账号。每次只调整一个账号。</p></div></div>
@@ -127,10 +128,32 @@ function activeRows(active) {
   }).join('');
 }
 function pageRows(list,key){const total=Math.max(1,Math.ceil((list||[]).length/pageSize));if(pageState[key]>total)pageState[key]=total;const page=pageState[key];const start=(page-1)*pageSize;const info=$(key+'-page-info');const prev=$(key+'-prev');const next=$(key+'-next');if(info)info.textContent=`第 ${list.length?page:0} / ${total} 页 · 共 ${list.length} 条`;const input=$(key+'-page-input');if(input){input.max=String(total);input.value=String(list.length?page:1)}if(prev)prev.disabled=page<=1;if(next)next.disabled=page>=total;return (list||[]).slice(start,start+pageSize)}function jumpPage(key){if(key==="logs")return readLogPage(Number($('logs-page-input').value));const input=$(key+'-page-input');const value=Math.max(1,Number(input?.value)||1);pageState[key]=Math.floor(value);render()}function logRows(list){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="${x.status==='success'?'good':x.status==='error'?'bad':'warn'}">${text(x.status)}<br><span class="muted">${text(x.status_code)}</span></td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${text(x.account_name)}<br><span class="muted">#${text(x.account_id)}</span></td><td>${text(x.group_name)}<br><span class="muted">#${text(x.group_id)}</span></td><td class="time-duration ${durationClass(x.first_token_ms,'first')}">${x.stream===true?duration(x.first_token_ms):'—'}</td><td class="time-duration ${durationClass(x.duration_ms,'total',x.completion_tokens)}">${duration(x.duration_ms)}</td><td>${x.stream===true?'是':'—'}</td></tr>`).join(''):`<tr><td colspan="8" class="empty">暂无记录</td></tr>`}function changePage(key,delta){if(key==="logs")return readLogPage(logPage+delta);pageState[key]=Math.max(1,(pageState[key]||1)+delta);render()}
+// Summarize only the error rows already loaded for the active time range.
+function renderErrorTrend(id, rows) {
+  const target = $(id);
+  const {start, end} = timelineBounds();
+  target.replaceChildren();
+  if (!rows.length || !Number.isFinite(end - start) || end <= start) return;
+  const bins = Array(16).fill(0);
+  for (const row of rows) {
+    const at = new Date(row.created_at || '').getTime();
+    if (!Number.isFinite(at) || at < start || at > end) continue;
+    const index = Math.floor((at - start) / (end - start) * bins.length);
+    bins[Math.min(bins.length - 1, index)]++;
+  }
+  const peak = Math.max(...bins);
+  if (!peak) return;
+  const points = bins.map((n,i) => (i*10)+','+(29-26*n/peak)).join(' ');
+  const title = '所选时间段已加载的错误，按时间分为 16 段，单段最高 '+peak+' 次';
+  target.innerHTML = '<svg viewBox="0 0 150 32" preserveAspectRatio="none" role="img"><title>'+title+
+    '</title><polygon points="0,32 '+points+' 150,32" fill="currentColor" opacity=".12"/>'+
+    '<polyline points="'+points+'" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
+}
+
 function renderProductionAccounts(stats = {}) {
   const priorities = stats.priorities;
   const counts = new Map((priorities || []).map(({priority, count}) => [priority, count]));
-  // Only fill empty levels when every account has a known priority.
+  // Only fill empty levels when every scheduled account has a known priority.
   if (counts.size && !counts.has(null)) {
     for (const level of [0, 1]) if (!counts.has(level)) counts.set(level, 0);
   }
@@ -139,7 +162,7 @@ function renderProductionAccounts(stats = {}) {
   const expanded = document.querySelector('#priorities details')?.open;
   const extra = levels.length > 4 ? '<details'+(expanded ? ' open' : '')+'><summary>其余 '+
     (levels.length-4)+' 档</summary><div class="levels">'+levels.slice(4).join('')+'</div></details>' : '';
-  $('priorities').innerHTML = levels.length ? levels.slice(0, 4).join('')+extra : priorities ? '暂无账号' : '—';
+  $('priorities').innerHTML = levels.length ? levels.slice(0, 4).join('')+extra : priorities ? '暂无开启调度的账号' : '—';
   const known = Number.isInteger(stats.scheduling_on);
   $('production-count').textContent = known ? stats.scheduling_on + ' / ' + stats.total : '—';
   const notes = [];
@@ -157,10 +180,10 @@ function renderSyncSources() {
     const source = sources[key] || {};
     const cached = source.state === 'error' && source.updated_at ? '，沿用缓存' : '';
     const detail = [source.error, source.updated_at && '最近成功 ' + time(source.updated_at)].filter(Boolean).join(' · ');
-    return `<span class="sync-source" title="${esc(detail)}">${label} · ${titles[source.state] || titles.waiting}${cached}</span>`;
+    return `<span class="sync-source" data-health="${esc(source.state)}" title="${esc(detail)}">${label} · ${titles[source.state] || titles.waiting}${cached}</span>`;
   });
   const historyState = history.state || (history.loading ? 'loading' : 'waiting');
-  items.push(`<span class="sync-source" title="${esc(history.label || '')}">历史回填 · ${titles[historyState]}</span>`);
+  items.push(`<span class="sync-source" data-health="${esc(historyState)}" title="${esc(history.label || '')}">历史回填 · ${titles[historyState]}</span>`);
   const needsHistory = timelineBounds().start < new Date().setHours(0, 0, 0, 0);
   const notes = [];
   if (needsHistory && historyState !== 'ok') notes.push(historyState === 'error'
@@ -281,7 +304,7 @@ async function loadJournal(page = journalPage) {
 }
 $('journal-prev').onclick = () => loadJournal(journalPage - 1);
 $('journal-next').onclick = () => loadJournal(journalPage + 1);
-function render(){const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;renderProductionAccounts(state.account_stats);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};renderTuningStatus(state.tuning, rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request')}async function closeReview(key, reviewId) {
+function render(){const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;renderErrorTrend('upstream-trend', upstreamRows);renderErrorTrend('request-trend', requestRows);renderProductionAccounts(state.account_stats);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};renderTuningStatus(state.tuning, rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request')}async function closeReview(key, reviewId) {
   const note = prompt('请先在主站核对账号分组，填写实际状态和处理结果。此操作仅结案本地记录。');
   if (!note?.trim()) return;
   try {

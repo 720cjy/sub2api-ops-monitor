@@ -1,5 +1,5 @@
 <!doctype html>
-<html class="hub-page" lang="zh-CN">
+<html class="hub-page hub-page--usage" lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -122,13 +122,14 @@
 </head>
 <body>
 <aside class="hub-nav">
-  <span class="hub-brand">Sub2API 工作台</span>
+  <div class="hub-brand"><span class="brand-mark" data-icon="pulse"></span>Sub2API</div>
+  <span class="nav-label">工作空间</span>
   <nav aria-label="监控模式">
-    <a href="/">运维监控</a>
-    <a href="/accounts" __ACCOUNT_NAV_HIDDEN__>账号 Monitor</a>
-    <a href="/usage" aria-current="page">用量分析</a>
+    <a href="/accounts" __ACCOUNT_NAV_HIDDEN__><span data-icon="users"></span>账号 Monitor</a>
+    <a href="/"><span data-icon="grid"></span>运维监控</a>
+    <a href="/usage" aria-current="page"><span data-icon="chart"></span>用量分析</a>
   </nav>
-  <button type="button" class="hub-theme-toggle" aria-pressed="false">夜间模式</button>
+  <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
 </aside>
 <main>
   <header class="between">

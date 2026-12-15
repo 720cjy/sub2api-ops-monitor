@@ -648,6 +648,34 @@ class OpsRegressionTests(unittest.TestCase):
         self.assertNotIn("usage_logs", status)
         self.assertNotIn("private-request-id", json.dumps(result))
 
+    def test_priority_buckets_track_scheduling_on_across_directory_refreshes(self):
+        store = app.Store()
+        # 39 accounts at priority 1 and 16 at priority 2, only 12 + 6 enabled.
+        rows = [dict(self.accounts["1"], id=i+1, priority=1 if i < 39 else 2,
+                     schedulable=i < 12 or 39 <= i < 45) for i in range(55)]
+        del rows[-1]["schedulable"]
+        get = self.client.get
+
+        def read(path, *args, **kwargs):
+            if path.endswith("/accounts"):
+                return {"items": rows}
+            return get(path, *args, **kwargs)
+
+        with (patch.object(app, "Client", return_value=self.client),
+              patch.object(self.client, "get", side_effect=read),
+              patch.object(store, "_ensure_history"), patch.object(store, "_ensure_usage_history")):
+            store.poll()
+            stats = store.value["account_stats"]
+            self.assertEqual((stats["scheduling_on"], stats["total"], stats["scheduling_unknown"]), (18, 55, 1))
+            self.assertEqual(stats["priorities"], [{"priority": 1, "count": 12}, {"priority": 2, "count": 6}])
+            for row in rows:
+                row["schedulable"] = False
+            store.poll()
+            stats = store.value["account_stats"]
+            self.assertEqual((stats["scheduling_on"], stats["total"], stats["scheduling_unknown"]), (0, 55, 0))
+            self.assertEqual(stats["priorities"], [])
+            self.assertFalse(self.client.writes)
+
     def test_usage_failure_blocks_quality_but_not_rotation_connection(self):
         store = app.Store()
         store.history_done = True

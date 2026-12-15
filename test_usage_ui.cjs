@@ -94,3 +94,18 @@ test('budget waits are cancellable and retry the same query', async () => {
   assert.equal(retry, null);
   assert.equal(calls, 3);
 });
+
+test('a missing cache breakdown never shows NaN or prevents costs from rendering', () => {
+  const nodes = {};
+  context.document = {getElementById: id => nodes[id] ??= {}};
+  context.summary = {requests:1, total_tokens:5, input_tokens:3, output_tokens:2,
+    cache_creation_tokens:0, cache_read_tokens:0, actual_cost:0.01};
+  run('renderMetrics(summary)');
+  assert.equal(nodes.cache.textContent, '缓存 0');
+  delete context.summary.cache_read_tokens;
+  run('renderMetrics(summary)');
+  assert.equal(nodes.cache.textContent, '缓存 —');
+  assert.equal(run('fmt(summary.cache_read_tokens)'), '—');
+  assert.equal(nodes.cache.title, '');
+  assert.equal(nodes.actual.textContent, '$0.0100');
+});
