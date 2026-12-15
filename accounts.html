@@ -78,6 +78,8 @@ tbody tr:hover { background: #edf3f9; }
   align-items: center;
   position: sticky;
   left: 0;
+  flex-wrap: wrap;
+  max-width: min(100%, 100vw - var(--hub-width) - 32px);
   padding: 10px 13px;
   gap: 9px;
   min-height: 42px;
@@ -100,8 +102,10 @@ tbody tr:hover { background: #edf3f9; }
   font-size: 12px;
 }
 [data-fold="stopped"] .section-count { color: var(--hub-warning); background: var(--hub-warning-bg); }
-.section-action, .section-pending { color: var(--hub-accent); font-size: 12px; font-weight: 500; }
+.section-action, .section-pending, .section-note { color: var(--hub-accent); font-size: 12px; font-weight: 500; }
+.section-note { color: var(--hub-muted); }
 .section-pending { color: var(--hub-warning); }
+.section-pending:empty { display: none; }
 .identity { width: 27%; overflow-wrap: anywhere; }
 .identity strong, .identity small { display: block; }
 .identity small { line-height: 1.3; }

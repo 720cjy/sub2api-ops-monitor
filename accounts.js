@@ -418,6 +418,14 @@ el('rows').addEventListener('click', async event => {
     state.pending = false;
     state.querying = false;
     showCardState(id, state);
+    // A receipt can settle after its section was folded, without a new list snapshot.
+    if (cardLookups.get(id) === state) {
+      const key = accounts.find(row => row.id === id)?.status_category;
+      if (foldLabels.has(key)) {
+        const badge = el('rows').querySelector('[data-fold="'+key+'"] .section-pending');
+        if (badge) badge.textContent = pendingLabel(accounts.filter(row => row.status_category === key));
+      }
+    }
   }
 });
 
@@ -632,7 +640,12 @@ el('rows').addEventListener('click', async event => {
     schedulePending.delete(id);
     if (updated) {
       render();
-      el('rows').querySelector('[data-schedule="'+id+'"]')?.focus({preventScroll:true});
+      let target = el('rows').querySelector('[data-schedule="'+id+'"]');
+      if (target?.closest('tr')?.hidden) {
+        const key = accounts.find(row => row.id === id)?.status_category;
+        if (foldLabels.has(key)) target = el('rows').querySelector('[data-fold="'+key+'"]');
+      }
+      target?.focus({preventScroll:true});
     }
   }
 });
@@ -724,14 +737,20 @@ try {
   }
 } catch { /* The in-memory state still works when storage is unavailable. */ }
 
+function pendingLabel(rows) {
+  const count = rows.filter(row => scheduleUncertain.has(row.id) || cardBlocked(cardLookups.get(row.id))).length;
+  return count ? count+' 个待核对' : '';
+}
+
 function sectionHeader(key, rows) {
   const open = openSections.has(key);
-  const pending = rows.filter(row => scheduleUncertain.has(row.id) || cardBlocked(cardLookups.get(row.id))).length;
+  const overlap = key === 'error' && rows.filter(row => row.schedulable === false).length;
   return '<tr class="section-header"><td colspan="8"><button type="button" data-fold="'+key+
     '" aria-expanded="'+open+'"><span class="section-label"><span class="section-chevron" aria-hidden="true"></span>'+
     foldLabels.get(key)+'<span class="section-count">'+rows.length+'</span>'+
-    (pending ? '<span class="section-pending">'+pending+' 个待核对</span>' : '')+
-    '<span class="section-action">'+(open ? '收起' : '展开')+'</span></span></button></td></tr>';
+    '<span class="section-action">'+(open ? '收起' : '展开')+'</span>'+
+    (overlap ? '<span class="section-note">其中 '+overlap+' 个调度停止</span>' : '')+
+    '<span class="section-pending">'+pendingLabel(rows)+'</span></span></button></td></tr>';
 }
 
 el('rows').addEventListener('click', event => {

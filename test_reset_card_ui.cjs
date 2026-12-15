@@ -17,10 +17,12 @@ async function page({receipt = null, enabled = true, visibleOperation = null, on
   const elements = new Map();
   const listeners = [];
   const requests = [];
+  const pendingBadge = {textContent:''};
   let mayUse = enabled;
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
-      value: '', options: [], dataset: {}, replaceChildren() {}, querySelector() { return null; },
+      value: '', options: [], dataset: {}, replaceChildren() {},
+      querySelector(selector) { return selector === '[data-fold="stopped"] .section-pending' ? pendingBadge : null; },
       addEventListener(type, fn) { if (id === 'rows' && type === 'click') listeners.push(fn); },
     });
     return elements.get(id);
@@ -74,7 +76,7 @@ async function page({receipt = null, enabled = true, visibleOperation = null, on
     vm.runInContext('render()', context);
   }
   assert.match(html(), /使用重置卡/);
-  return {click, html, requests, access: () => element('action-access').textContent,
+  return {click, html, requests, pendingBadge, access: () => element('action-access').textContent,
     refresh: (force=false) => vm.runInContext(force ? 'refreshAccounts(true)' : 'refreshAccounts()', context)};
 }
 
@@ -246,4 +248,15 @@ test('initial collection, new snapshots and manual refresh read offscreen card c
   assert.equal(reads(), 3);
   assert.match(ui.html(), /重置卡：0 张/);
   assert.ok(!ui.requests.some(([,url]) => url.includes('prepare=') || url.endsWith('/use')));
+});
+
+test('the folded pending count follows lost and confirmed card receipts without a list reload', async () => {
+  const receipt = {id:operationId, seq:1, outcome:'confirmed'};
+  const ui = await page({receipt, countResponse:{source:'live', available_count:0},
+    onList:() => ({accounts:[{...account, status_category:'stopped', schedulable:false}]})});
+  await ui.click('use');
+  assert.equal(ui.pendingBadge.textContent, '1 个待核对');
+  await ui.click('query');
+  assert.equal(ui.pendingBadge.textContent, '');
+  assert.equal(ui.requests.filter(([,url]) => url === '/api/accounts').length, 1);
 });

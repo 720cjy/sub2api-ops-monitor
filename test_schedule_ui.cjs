@@ -300,6 +300,7 @@ test('independent account sections preserve session state, count overlaps once a
   assert.deepEqual(visible(ui), ['Limited four', 'Healthy three']);
   assert.equal(ui.element('stopped').textContent, 2);
   assert.equal((ui.html().match(/<strong>Error &lt;one&gt;/g) || []).length, 1);
+  assert.match(ui.html(), /其中 1 个调度停止/);
   assert.match(ui.meta(), /显示 2 \/ 4 · 已折叠 2 个/);
   await ui.fold('error');
   assert.match(ui.html(), /data-fold="error" aria-expanded="true"/);
