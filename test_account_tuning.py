@@ -250,6 +250,15 @@ class TuningTests(unittest.TestCase):
                 self.assertFalse(app.TuningBackend(writer, {}).full_groups_match(21, row))
         writer.put.assert_not_called()
 
+    def test_partial_configuration_rejects_control_and_reports_configuration_error(self):
+        with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=False, TUNING_ACCOUNTS={21},
+                            tuning_status={"last_evaluated_at": None, "error": "", "waiting": ""}), \
+                patch.object(app, "tuning_cycle") as cycle:
+            app.tuning_loop()
+            self.assertFalse(app.tuning_controls("operator")["can_control"])
+            self.assertIn("受限写入密钥", app.store.health()["tuning"]["error"])
+            cycle.assert_not_called()
+
     def test_sampling_error_retries_then_updates_health(self):
         class StopLoop(Exception):
             pass

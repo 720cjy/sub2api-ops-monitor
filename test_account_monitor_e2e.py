@@ -215,7 +215,8 @@ def running_upstream(key=TEST_KEY):
 @contextmanager
 def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduling_operators=None,
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
-                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None, reset_key=None):
+                    proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None, reset_key=None,
+                    enable_tuning=False):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -238,6 +239,8 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
         if reset_key:
             upstream.reset_key = reset_key
             config["OPS_ACCOUNT_RESET_CARDS_API_KEY"] = reset_key
+        if enable_tuning:
+            config["OPS_ACCOUNT_TUNING_ENABLED"] = "true"
         if tuning_accounts is not None:
             config.update(OPS_ACCOUNT_TUNING_ENABLED="true", OPS_ACCOUNT_TUNING_ACCOUNT_IDS=tuning_accounts,
                           OPS_ACCOUNT_TUNING_GROUP_IDS="19", OPS_ACCOUNT_TUNING_API_KEY="adm_sc_fixture")
@@ -323,6 +326,22 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertEqual(fetch(cards + "/use", headers=headers, data={"use_token": "a" * 43})[0], 403)
                 self.assertEqual(fetch(cards, headers=headers)[0], 200)
                 self.assertFalse(upstream.write_log)
+
+    def test_container_flags_without_scope_or_operators_stay_read_only(self):
+        with running_monitor(scheduling=True, reset_cards=True, enable_tuning=True,
+                             overload=False, key="adm_sc_reader") as (base, upstream):
+            headers = account_write_headers(base)
+            self.assertEqual(fetch(base + "/health")[0], 200)
+            tuning = json.loads(fetch(base + "/api/status", headers=headers)[2])["tuning"]
+            self.assertTrue(tuning["enabled"])
+            self.assertFalse(tuning["can_control"])
+            self.assertIn("未配置试点", tuning["waiting"])
+            view = json.loads(fetch(base + "/api/accounts", headers=headers)[2])
+            self.assertFalse(view["scheduling_enabled"])
+            self.assertFalse(view["reset_cards_enabled"])
+            self.assertEqual(fetch(base + "/api/tuning/control", headers=headers,
+                                   data={"running": True, "version": 0})[0], 403)
+            self.assertFalse(upstream.write_log)
 
     def test_proxy_identity_controls_each_action_on_the_server(self):
         with running_monitor(overload=False, key="adm_sc_reader", scheduling=True, reset_cards=True,

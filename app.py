@@ -2419,7 +2419,12 @@ def change_tuning(running, version, actor):
 def tuning_loop():
     global tuning_status
     if not TUNING_READY:
-        tuning_status = {**tuning_status, "error": "自动调参需要试点账号、分组、受限写入密钥及能读取完整成员关系的独立读取身份"}
+        # An opt-in pilot can be absent on an otherwise healthy monitor.
+        # A partially configured pilot must still surface a configuration error.
+        if not (TUNING_ACCOUNTS or TUNING_GROUPS or TUNING_API_KEY or TUNING_MEMBERSHIP_KEY):
+            tuning_status = {**tuning_status, "waiting": "尚未配置试点，未运行自动调参"}
+            return
+        tuning_status = {**tuning_status, "waiting": "", "error": "自动调参需要试点账号、分组、受限写入密钥及能读取完整成员关系的独立读取身份"}
         return
     while True:
         tuning_wakeup.clear()
