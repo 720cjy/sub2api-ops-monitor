@@ -38,6 +38,7 @@
   <nav aria-label="监控模式">
     <a href="/" aria-current="page">运维监控</a>
     <a href="/accounts" __ACCOUNT_NAV_HIDDEN__>账号 Monitor</a>
+    <a href="/usage">用量分析</a>
   </nav>
   <button type="button" class="hub-theme-toggle" aria-pressed="false">夜间模式</button>
 </aside><main class="wrap"><header class="top"><div><div class="eyebrow">SUB2API / OPS MONITOR</div><h1 class="title">运维监控</h1><p class="subtitle">上游错误、请求错误与实时请求日志</p></div><div class="actions"><div class="status"><span id="dot" class="dot"></span><span id="connection">正在连接</span></div><div class="timeline-controls"><span>时间轴</span><select id="timeline-select" onchange="changeTimeline(this.value)"><option value="today" selected>今天</option><option value="yesterday">昨天</option><option value="1">最近 1 小时</option><option value="6">最近 6 小时</option><option value="12">最近 12 小时</option><option value="24">最近 24 小时</option><option value="168">最近一周</option><option value="custom">自定义</option></select><input id="timeline-start" class="timeline-custom" type="datetime-local" onchange="customTimeline()"><span id="timeline-to" class="timeline-custom">至</span><input id="timeline-end" class="timeline-custom" type="datetime-local" onchange="customTimeline()"></div><button class="button" onclick="manualRefresh()">刷新数据</button></div></header><div id="errors"></div><div id="sync-sources" class="sync-sources" aria-label="数据同步状态"></div>

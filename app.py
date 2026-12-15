@@ -35,6 +35,7 @@ import account_tuning
 import quality
 import quality_review
 import quality_sampler
+import usage
 
 ROOT = Path(__file__).resolve().parent
 
@@ -388,7 +389,12 @@ class Client:
         for attempt in range(2):
             try:
                 if self.api_key and self.base_url == BASE_URL and self.api_key == API_KEY:
-                    account_monitor.note_admin_request()
+                    if urllib.parse.urlsplit(request.full_url).path in (usage.STATS, usage.SNAPSHOT):
+                        resume = account_monitor.reserve_admin_read()
+                        if resume is not None:
+                            raise usage.Busy(max(1, math.ceil(resume - time.monotonic())))
+                    else:
+                        account_monitor.note_admin_request()
                 timeout = TIMEOUT if deadline is None else min(TIMEOUT, deadline - time.monotonic())
                 if timeout <= 0:
                     raise CapacityDeferred("容量核对超时")
@@ -697,10 +703,23 @@ class Client:
         }
         for number in range(1, MAX_API_PAGES + 1):
             raw = self.get(path, dict(query, page=str(number)))
-            batch, meta = rows(raw), page_meta(raw)
-            selected = [item for item in batch
-                        if (ts := parse_time(pick(item, "created_at"))) is not None
-                        and start.timestamp() <= ts < end.timestamp()]
+            data = unwrap(raw)
+            batch = data
+            if isinstance(data, dict):
+                batch = next((data[key] for key in ("items", "results", "records", "data")
+                              if isinstance(data.get(key), list)), None)
+            meta = page_meta(raw)
+            if ((isinstance(raw, dict) and raw.get("code") not in (None, 0, 200))
+                    or not isinstance(batch, list) or meta.get("page", number) != number
+                    or meta.get("page_size", 1000) <= 0):
+                raise APIError("用量分页响应无效")
+            selected = []
+            for item in batch:
+                ts = parse_time(item.get("created_at")) if isinstance(item, dict) else None
+                if ts is None:
+                    raise APIError("用量记录时间无效")
+                if start.timestamp() <= ts < end.timestamp():
+                    selected.append(item)
             if selected:
                 on_page(selected)
             # created_at desc, including all pages tied at the inclusive lower bound.
@@ -837,7 +856,7 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
-    """Keep only fields needed to assess Sub2API's displayed output TPS."""
+    """Keep only the metrics used by quality and rolling usage reports."""
     created = pick(item, "created_at")
     return {
         "id": pick(item, "id"), "request_id": pick(item, "request_id"),
@@ -848,7 +867,8 @@ def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
         "service_tier": pick(item, "service_tier"),
         "reasoning_effort": pick(item, "reasoning_effort"),
         "first_token_ms": pick(item, "first_token_ms"),
-        "output_tokens": pick(item, "output_tokens"),
+        **{key: item.get(key) for key in (*usage.TOKENS, "total_cost", "actual_cost",
+                                          "account_stats_cost", "account_rate_multiplier")},
         "duration_ms": pick(item, "duration_ms"),
     }
 
@@ -2072,8 +2092,8 @@ class Store:
                 self.value["sources"]["usage"] = dict(previous, state="error", error=friendly_error(exc))
                 self.revision += 1
             return
-        self.source_cursors["usage"] = end.timestamp()
         with self.lock:
+            self.source_cursors["usage"] = end.timestamp()
             self.value["sources"]["usage"] = {"state": "ok", "updated_at": now()}
             self.revision += 1
         if self.usage_history_done:
@@ -2788,6 +2808,35 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(304, b"", "application/json; charset=utf-8", {"ETag": tag})
         self.send_json(200, payload, {"ETag": tag})
 
+    def send_usage(self, path, query):
+        def read(endpoint, params):
+            try:
+                response = Client(BASE_URL, API_KEY).get(endpoint, params)
+                if isinstance(response, dict) and response.get("code") not in (None, 0, 200):
+                    raise usage.Unavailable("主站拒绝用量查询")
+                payload = unwrap(response)
+            except APIError as exc:
+                if str(exc).startswith("HTTP 429 "):
+                    raise usage.Unavailable("主站用量查询频繁，请稍后重试") from None
+                raise usage.Unavailable("无法读取主站用量，请检查连接和管理密钥的读取权限") from None
+            if not isinstance(payload, dict):
+                raise usage.Unavailable("主站用量响应无效")
+            return payload
+
+        max_age = max(3 * POLL_SECONDS, 180)
+        try:
+            if path == "/api/usage/catalog":
+                result = usage.catalog(store, max_age)
+            else:
+                result = usage.report(query, store, read, max_age, scoped=API_KEY.startswith("adm_sc_"))
+        except usage.Busy as exc:
+            return self.send_json(429, {"error": str(exc), "retry_after": exc.delay}, {"Retry-After": str(exc.delay)})
+        except usage.InvalidQuery as exc:
+            return self.send_json(400, {"error": str(exc)})
+        except usage.Unavailable as exc:
+            return self.send_json(503, {"error": str(exc)})
+        self.send_json(200, sanitize(result))
+
     def send_accounts(self, actor: str, *, force: bool = False) -> None:
         try:
             snapshot = account_monitor.snapshot(force=force)
@@ -2904,11 +2953,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
         if parsed.path == "/quality.js":
             return self.send_bytes(200, (ROOT / "quality.js").read_bytes(), "application/javascript; charset=utf-8")
-        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
+        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css", "/usage.js"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
             content_type = "text/css" if parsed.path.endswith(".css") else "application/javascript"
             return self.send_bytes(200, (ROOT / parsed.path[1:]).read_bytes(), content_type + "; charset=utf-8")
-        if ACCOUNT_MONITOR_ENABLED and parsed.path in {"/accounts", "/accounts/"}:
-            page = (ROOT / "accounts.html").read_text(encoding="utf-8").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN)
+        if parsed.path in {"/api/usage", "/api/usage/catalog"}:
+            return self.send_usage(parsed.path, urllib.parse.parse_qs(parsed.query, keep_blank_values=True))
+        if parsed.path in {"/usage", "/usage/"} or (ACCOUNT_MONITOR_ENABLED and parsed.path in {"/accounts", "/accounts/"}):
+            if parsed.path.startswith("/usage"):
+                page = (ROOT / "usage.html").read_text(encoding="utf-8").replace(
+                    "__ACCOUNT_NAV_HIDDEN__", "" if ACCOUNT_MONITOR_ENABLED else "hidden")
+            else:
+                page = (ROOT / "accounts.html").read_text(encoding="utf-8").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN)
             policy = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
             return self.send_bytes(200, page.encode(), "text/html; charset=utf-8", {"Content-Security-Policy": policy})
