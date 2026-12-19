@@ -68,6 +68,10 @@ def key_for(log: dict[str, Any]) -> tuple | None:
             str(log.get("reasoning_effort") or "unknown"), str(log.get("group_id") or ""))
 
 
+def high_failure(failed, completed):
+    return completed >= MIN_SAMPLES and failed * 100 >= completed * HIGH_FAILURE_RATE_PERCENT
+
+
 def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
     ttft = []
     speed = []
@@ -106,7 +110,7 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
         "errors": dict(errors),
         "attempts_with_outcome": completed,
         "failure_rate_percent": round(failure_rate, 2) if failure_rate is not None else None,
-        "high_failure_rate": completed >= MIN_SAMPLES and failure_rate >= HIGH_FAILURE_RATE_PERCENT,
+        "high_failure_rate": high_failure(failures, completed),
         "ttft_samples": len(ttft),
         "ttft_median_ms": round(statistics.median(ttft), 1) if ttft else None,
         "ttft_p95_ms": round(percentile(ttft, .95), 1) if ttft else None,
@@ -118,9 +122,69 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def caller_scope(item):
+    for field, prefix in (("api_key_id", "api"), ("user_id", "user")):
+        value = item.get(field)
+        if not isinstance(value, bool) and str(value or "").isascii() and str(value or "").isdecimal() and int(value) > 0:
+            return prefix + ":" + str(int(value))
+    return ""
+
+
+class WindowOutcomes:
+    """Resolve request-list records without retaining raw logs or relying on page order."""
+
+    def __init__(self):
+        self.results = {}
+        self.projections = {}
+        self.failed_accounts = defaultdict(set)
+
+    def latest(self, key):
+        result = self.results.get(key)
+        projection = self.projections.get(key)
+        if projection and (result is None or projection[0] > result[0]):
+            return (projection[0], *projection[2])
+        return result
+
+    def add(self, key, row, *metrics):
+        failed = row["status"] == "error"
+        rank = row["explicit_outcome"], row["ts"], failed
+        account = str(row["account_id"] or "")
+        if failed:
+            self.failed_accounts[key].add(account)
+        if row.get("_billing_projection"):
+            best = self.projections.get(key)
+            if best is None or rank > best[0]:
+                self.projections[key] = rank, account, metrics
+        else:
+            best = self.results.get(key)
+            if best is None or rank > best[0]:
+                self.results[key] = (rank, *metrics)
+
+    def resolve(self):
+        while self.projections:
+            key, (rank, account, metrics) = self.projections.popitem()
+            failed = self.failed_accounts.get(key)
+            # A same-account billing row cannot reverse an explicit failure.
+            # A later success on a different account is retry evidence.
+            if failed and (not account or "" in failed or account in failed):
+                continue
+            previous = self.results.get(key)
+            if previous is None or rank > previous[0]:
+                self.results[key] = (rank, *metrics)
+        return self.results
+
+
 def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> dict:
     """Prefer explicit business outcomes. Use the latest observation when inferring a result."""
     outcomes = {}
+    # A later billed projection from another account is independent retry evidence.
+    billed = defaultdict(list)
+    failed = defaultdict(list)
+    for row in usage:
+        billed[(str(row.get("_quality_scope") or ""), row.get("request_id"))].append(row)
+    for row in requests:
+        if row.get("status") == "error":
+            failed[(str(row.get("_quality_scope") or ""), row.get("request_id"))].append(row)
     unlinked = 0
     for request_log, source in ((False, usage), (True, requests)):
         for row in source:
@@ -130,8 +194,20 @@ def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> 
             if not key:
                 unlinked += 1
                 continue
+            key = (str(row.get("_quality_scope") or ""), key)
+            retry = False
+            if row.get("_billing_projection") and row.get("status") == "success":
+                linked = [b for b in billed[key]
+                          if (b.get("requested_model") or b.get("model")) == (row.get("requested_model") or row.get("model"))
+                          and all(b.get(k) == row.get(k) for k in ("account_id", "group_id", "ts"))]
+                errors = failed[key]
+                retry = (len(linked) == 1 and bool(errors)
+                         and all(row.get("account_id") and e.get("account_id")
+                                 and row["account_id"] != e["account_id"]
+                                 and row.get("group_id") == e.get("group_id")
+                                 and (row.get("ts") or 0) > (e.get("ts") or 0) for e in errors))
             # At equal timestamps, prefer request logs to billing, then a reported failure.
-            rank = (request_log and row.get("explicit_outcome") is True, row.get("ts") or 0,
+            rank = (request_log and row.get("explicit_outcome") is True and (not row.get("_billing_projection") or retry), row.get("ts") or 0,
                     request_log, row["status"] == "error")
             if key not in outcomes or rank > outcomes[key][0]:
                 outcomes[key] = (rank, row["status"])
@@ -141,41 +217,95 @@ def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> 
 
 
 def account_attempts(usage: list[dict], requests: list[dict], upstream: list[dict]) -> list[dict]:
+    """Correlate observations only inside an exact caller/request/account/group."""
+    def scope(row):
+        return tuple(str(row.get(k) or "") for k in
+                     ("_quality_scope", "request_id", "account_id", "group_id"))
+
+    def attempt(row):
+        return str(row.get("attempt_id") or "")
+
+    def compatible(a, b):
+        return (scope(a) == scope(b) and bool(a.get("request_id"))
+                and not ((a.get("requested_model") or a.get("model")) and (b.get("requested_model") or b.get("model"))
+                         and (a.get("requested_model") or a.get("model")) != (b.get("requested_model") or b.get("model")))
+                and not (attempt(a) and attempt(b) and attempt(a) != attempt(b)))
+
     failures = []
-    upstream_by_request: dict[tuple, set[tuple]] = defaultdict(set)
-    identified = set()
-
-    def keys(row: dict) -> tuple[tuple, tuple]:
-        scope = str(row.get("request_id") or ""), str(row.get("account_id") or "")
-        detail = str(row.get("group_id") or ""), str(row.get("attempt_id") or "")
-        return scope, detail
-
-    for row in upstream:
-        if row.get("account_id"):
-            scope, detail = keys(row)
-            if scope[0] and detail[1] and (scope, detail) in identified:
-                continue
-            failures.append(dict(row, status="error"))
-            if scope[0]:
-                upstream_by_request[scope].add(detail)
-                if detail[1]:
-                    identified.add((scope, detail))
-    request_only = set()
+    by_scope = defaultdict(list)
+    by_error = defaultdict(list)
+    by_attempt = {}
+    finals = defaultdict(list)
     for row in requests:
-        if row["status"] != "error" or not row.get("account_id"):
-            continue
-        scope, detail = keys(row)
-        group, attempt = detail
-        if scope[0] and any((not group or not known_group or group == known_group)
-                            and (not attempt or not known_attempt or attempt == known_attempt)
-                            for known_group, known_attempt in upstream_by_request.get(scope, ())):
-            continue
-        if scope[0]:
-            if (scope, detail) in request_only:
+        if row.get("status") == "error" and row.get("account_id"):
+            finals[scope(row)].append(row)
+    for origin, source in (("upstream", upstream), ("request", requests)):
+        for raw in source:
+            if not raw.get("account_id") or (origin == "request" and raw.get("status") != "error"):
                 continue
-            request_only.add((scope, detail))
-        failures.append(row)
-    return usage + failures
+            row = dict(raw, status="error")
+            key = scope(row)
+            error_id = raw.get("error_id") if origin == "request" else raw.get("id")
+            matches = by_error.get((key, str(error_id)), []) if error_id else []
+            known = by_attempt.get((key, attempt(row))) if attempt(row) and key[1] else None
+            if known is not None:
+                matches = [known]
+            # A missing attempt number is not a wildcard over distinct attempts.
+            if not matches and origin == "request" and not error_id and key[1]:
+                candidates = by_scope[key]
+                if len(candidates) == 1 and len(finals[key]) == 1:
+                    old = failures[candidates[0]]
+                    if compatible(old, row):
+                        matches = candidates
+            selected = [i for i in matches if compatible(failures[i], row)]
+            if len(selected) == 1:
+                i = selected[0]
+                failures[i] = {**failures[i], **{k: v for k, v in row.items() if v not in (None, "")}}
+            else:
+                i = len(failures)
+                failures.append(row)
+                by_scope[key].append(i)
+            if error_id:
+                if i not in by_error[(key, str(error_id))]:
+                    by_error[(key, str(error_id))].append(i)
+            if attempt(row) and key[1]:
+                by_attempt[(key, attempt(row))] = i
+
+    bills = defaultdict(list)
+    bill_attempts = defaultdict(int)
+    successes = defaultdict(list)
+    for row in usage:
+        bills[scope(row)].append(row)
+        bill_attempts[scope(row), attempt(row)] += 1
+    for row in requests:
+        if row.get("status") == "success":
+            successes[scope(row)].append(row)
+    output = []
+    for row in usage:
+        key = scope(row)
+        candidates = by_scope[key] if key[1] else []
+        exact = [i for i in candidates if attempt(row) and bill_attempts[key, attempt(row)] == 1
+                 and attempt(failures[i]) == attempt(row)
+                 and compatible(row, failures[i])]
+        unique = []
+        if len(bills[key]) == len(candidates) == len(finals[key]) == 1:
+            failure = failures[candidates[0]]
+            later = any(not x.get("_billing_projection")
+                        and (x.get("ts") or 0) > (failure.get("ts") or 0) for x in successes[key])
+            projection_conflict = any(not x.get("_billing_projection")
+                                      and attempt(x) != attempt(failure) for x in successes[key])
+            if (compatible(row, failure) and not later and not projection_conflict
+                    and not (attempt(row) or attempt(failure))):
+                unique = candidates
+        match = exact or unique
+        if len(match) != 1:
+            output.append(row)
+            continue
+        i = match[0]
+        # Preserve billing dimensions on a quality-only copy, never mutate the ledger.
+        failures[i] = {**row, **{k: v for k, v in failures[i].items() if v not in (None, "")},
+                       "status": "error"}
+    return output + failures
 
 
 def group_logs(logs: list[dict[str, Any]], start: float, end: float) -> dict[tuple, list[dict[str, Any]]]:
@@ -265,12 +395,18 @@ def absolute_tps_evidence(logs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = None,
-             now_ts: float | None = None, assessment_ready: bool = True) -> dict[str, Any]:
+             now_ts: float | None = None, assessment_ready: bool = True,
+             coverage_hours: int = 168) -> dict[str, Any]:
     """Produce explainable 72-hour and 7-day quality observations."""
     current = time.time() if now_ts is None else now_ts
-    current_groups = group_logs(logs, current - WINDOW_SECONDS, current)
-    previous_groups = group_logs(logs, current - 2 * WINDOW_SECONDS, current - WINDOW_SECONDS)
-    weekly_groups = group_logs(logs, current - WEEK_SECONDS, current)
+    hours = min(168, max(0, coverage_hours))
+    recent_hours = min(hours, 72)
+    start = current - hours * 3600
+    current_groups = group_logs(logs, current - recent_hours * 3600, current)
+    previous_groups = (group_logs(logs, current - 2 * WINDOW_SECONDS, current - WINDOW_SECONDS)
+                       if assessment_ready and hours >= 144 else {})
+    weekly_groups = group_logs(logs, start, current)
+    background = "7d" if hours == 168 else f"{hours}h"
     recent = group_summaries(current_groups)
     previous = group_summaries(previous_groups)
     weekly = group_summaries(weekly_groups)
@@ -293,11 +429,11 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
                       current_evidence["ttft_ratio"] is not None or absolute_current["checked"])
         persistent = bool(current_evidence["signals"] & prior_evidence["signals"])
         display = current_row if comparable or current_row["requests"] >= MIN_SAMPLES else weekly_row
-        window = "72h" if display is current_row else "7d"
+        window = (f"{recent_hours}h" if display is current_row else background) if assessment_ready else "partial"
         state = "数据不足" if not assessment_ready or not comparable else "疑似低质量" if current_evidence["severe"] or persistent else "待观察" if current_evidence["degraded"] else "正常"
         reasons = list(current_evidence["reasons"])
         if state == "疑似低质量":
-            reasons.append("最近 72 小时严重退化" if current_evidence["severe"] else "连续两个 72 小时窗口退化")
+            reasons.append(f"最近 {recent_hours} 小时严重退化" if current_evidence["severe"] else "连续两个 72 小时窗口退化")
         rows.append({
             "account_id": key[0], "account_name": accounts.get(key[0], key[0]), "group_id": key[5],
             "model": key[1], "stream": key[2], "service_tier": key[3],
@@ -324,8 +460,8 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         rows.append({
             "account_id": account_id, "account_name": name, "model": "—",
             "stream": None, "service_tier": "unknown", "reasoning_effort": "unknown",
-            "window": "7d", "metrics": summarize([]), "state": "数据不足",
-            "reasons": ["最近 7 天没有可评估请求"], "speed_ratio": None,
+            "window": background if assessment_ready else "partial", "metrics": summarize([]), "state": "数据不足",
+            "reasons": [f"最近 {hours} 小时没有可评估请求" if assessment_ready else "用量尚未完整同步，暂不判定"], "speed_ratio": None,
             "ttft_ratio": None, "peer_speed_median_tps": None,
             "peer_ttft_p95_ms": None, "previous_window_degraded": False,
             "absolute_tps_checked": False,
@@ -338,12 +474,13 @@ def evaluate(logs: list[dict[str, Any]], account_names: dict[str, str] | None = 
         if account_id not in account_states or order[row["state"]] < order[account_states[account_id]]:
             account_states[account_id] = row["state"]
     week = [item for item in logs if isinstance(item.get("ts"), (int, float))
-            and current - WEEK_SECONDS <= item["ts"] < current]
+            and start <= item["ts"] < current]
     coverage = summarize(week)
     return {
         "generated_at": current,
         "mode": "只观察",
         "assessment_ready": assessment_ready,
+        "coverage_hours": hours if assessment_ready else None,
         "minimum_samples": MIN_SAMPLES,
         "minimum_peers": MIN_PEERS,
         "minimum_absolute_samples": MIN_ABSOLUTE_SAMPLES,

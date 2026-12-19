@@ -170,7 +170,15 @@ def calendar_report(read, start, end, unit, account):
     return result
 
 
-def rolling_report(store, unit, selected, max_age, scoped):
+def expanded_usage(row):
+    """Stock restricted usage DTOs contain IDs only. Never retain a related object."""
+    return (type(row.get("id")) is int and row["id"] > 0 and all(
+        type(row.get(field+"_id")) is int and row[field+"_id"] > 0
+        and isinstance(row.get(field), dict) and type(row[field].get("id")) is int
+        and row[field]["id"] == row[field+"_id"] for field in ("account", "group")))
+
+
+def rolling_report(store, unit, selected, max_age, scoped, confirm_history=None):
     # The upstream stats API accepts inclusive calendar dates only. Use one
     # snapshot for all accounts so a poll cannot split the trailing window.
     with store.lock:
@@ -195,6 +203,7 @@ def rolling_report(store, unit, selected, max_age, scoped):
     trend = defaultdict(lambda: defaultdict(int))
     models = defaultdict(lambda: defaultdict(int))
     by_group = defaultdict(lambda: defaultdict(int))
+    moved = []
     elapsed = timed = 0
     for row in logs:
         ts = row["ts"]
@@ -206,8 +215,14 @@ def rolling_report(store, unit, selected, max_age, scoped):
         if selected and aid not in selected:
             continue
         group = str(row["group_id"] or "")
-        if scoped and (aid not in names or (group and aid not in visible.get(group, ()))):
+        if scoped and aid not in names:
             continue
+        if scoped and group and aid not in visible.get(group, ()):
+            # A historical link is not a current membership. Require both original
+            # associations and a fresh same-key confirmation before returning totals.
+            if not confirm_history or row.get("expanded_usage") is not True:
+                continue
+            moved.append(row)
         tokens = {key: number(row.get(key), count=True) for key in TOKENS}
         cost = number(row.get("total_cost"))
         actual = number(row.get("actual_cost"))
@@ -232,9 +247,11 @@ def rolling_report(store, unit, selected, max_age, scoped):
             bucket["requests"] += 1
             bucket["total_tokens"] += sum(tokens.values())
             bucket["actual_cost"] += actual
+    if moved:
+        confirm_history(moved)
     summary["average_duration_ms"] = elapsed / timed if timed else None
-    result = dict(start=datetime.fromtimestamp(start, BEIJING).isoformat(timespec="seconds"),
-                  end=datetime.fromtimestamp(end, BEIJING).isoformat(timespec="seconds"),
+    result = dict(start=datetime.fromtimestamp(start, BEIJING).isoformat(),
+                  end=datetime.fromtimestamp(end, BEIJING).isoformat(),
                   summary=summary, trend=[dict(values, date=k) for k, values in sorted(trend.items())])
     if selected:
         result["accounts"] = [dict(values, id=k, name=selected[k]) for k, values in accounts.items()]
@@ -245,7 +262,7 @@ def rolling_report(store, unit, selected, max_age, scoped):
     return result
 
 
-def report(query, store, read, max_age=180, scoped=False):
+def report(query, store, read, max_age=180, scoped=False, confirm_history=None):
     preset, start, end, unit, accounts = parse_query(query, datetime.now(BEIJING).date())
     selected = {}
     check_directory = accounts or (scoped and preset == "24h")
@@ -259,7 +276,7 @@ def report(query, store, read, max_age=180, scoped=False):
         raise Busy(2)
     try:
         if preset == "24h":
-            result = rolling_report(store, unit, selected, max_age, scoped)
+            result = rolling_report(store, unit, selected, max_age, scoped, confirm_history)
         else:
             result = calendar_report(read, start, end, unit, accounts[0] if accounts else None)
         if check_directory:

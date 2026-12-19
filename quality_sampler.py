@@ -13,6 +13,7 @@ import time
 from urllib.error import HTTPError
 
 import account_monitor
+import quality
 from account_tuning import WINDOW, closed_window, utc
 
 GROUP_LIMIT = 50_000
@@ -105,7 +106,7 @@ def ledger_status(ledger):
     return blocked, changes
 
 
-def directory(accounts, names, *, complete, available, models, groups, now):
+def directory(accounts, names, *, complete, available, models, groups, now, stock_projection=False):
     """Allowlist only the fields needed for capacity and configuration continuity."""
     result = {}
     for aid, row in accounts.items():
@@ -113,13 +114,22 @@ def directory(accounts, names, *, complete, available, models, groups, now):
             continue
         ids = sorted(set(map(str, groups(row))))
         raw = row.get("group_ids", row.get("groups"))
-        verified = complete and bool(ids) and isinstance(raw, list) and len(ids) == len(raw)
+        # Stock v0.2.30 projects restricted accounts to group_ids only. A custom
+        # full reader also receives both expanded relations. Check each row,
+        # never infer grant scope for other accounts or for writes.
+        expanded = (stock_projection and identifier(row.get("id")) == aid
+                    and all(field in row for field in ("group_ids", "groups", "account_groups"))
+                    and isinstance(raw, list) and all(type(i) is int and i > 0 for i in raw))
+        verified = (complete or expanded) and bool(ids) and isinstance(raw, list) and len(ids) == len(raw)
         for attr, key in (("groups", "id"), ("account_groups", "group_id")):
             if attr in row:
                 values = row[attr]
                 if not isinstance(values, list) or any(not isinstance(v, dict) for v in values) or (
                         sorted(identifier(v.get(key)) for v in values) != ids):
                     verified = False
+        if verified and any(identifier(link.get("account_id", aid)) != aid
+                            for link in row.get("account_groups", ())):
+            verified = False
         limit = row.get("concurrency")
         valid = type(limit) is int and limit > 0
         supported = sorted(models(row))
@@ -134,8 +144,8 @@ def directory(accounts, names, *, complete, available, models, groups, now):
                                        row.get("status"), row.get("proxy_id"), row.get("proxy_mode"),
                                        row.get("platform"), row.get("load_factor"), mapping,
                                        row.get("account_groups") and
-                                       [(g.get("group_id"), g.get("priority")) for g in row["account_groups"]
-                                        if isinstance(g, dict)]], sort_keys=True))
+                                       sorted([(g.get("group_id"), g.get("priority")) for g in row["account_groups"]
+                                               if isinstance(g, dict)], key=lambda pair: str(pair[0]))], sort_keys=True))
         result[aid] = dict(name=readable(row.get("name")) or f"账号 #{aid}",
                            groups={g: readable(names.get(g)) or f"分组 #{g}" for g in ids},
                            complete=verified, limit=limit if valid else None, signature=signature,
@@ -263,7 +273,7 @@ def paged(read, path, start, end, *, upstream=False):
             if upstream:
                 key = identifier(row.get("id"))
             else:
-                key = digest((row.get("request_id"), row.get("created_at"), row.get("kind"),
+                key = digest((quality.caller_scope(row), row.get("request_id"), row.get("created_at"), row.get("kind"),
                               row.get("error_id"), row.get("id"), row.get("attempt_id")))
             if not key or key in seen:
                 raise Incomplete("日志分页重复或缺少标识")
@@ -310,7 +320,7 @@ def collect_window(end, read, normalize):
     """Correlate distinct attempts with a single explicit final result, then discard identities."""
     start = end - WINDOW
     out = Window(end)
-    results, attempts = {}, defaultdict(list)
+    outcomes, attempts = quality.WindowOutcomes(), defaultdict(list)
     raw_counts, unique = Counter(), {}
     successes, uncertain_order = set(), set()
     path = "/api/v1/admin/ops/upstream-errors"
@@ -319,10 +329,24 @@ def collect_window(end, read, normalize):
         detail = read(f"{path}/{key}")
         if identifier(detail.get("id")) != key:
             raise Incomplete("错误详情与列表不匹配")
-        request = digest(detail.get("request_id") or detail.get("client_request_id"))
+        rid = detail.get("request_id") or detail.get("client_request_id")
+        request = digest((quality.caller_scope(detail), rid)) if rid else None
         context = scope(detail)
         raw = detail.get("upstream_errors")
         raw = json.loads(raw) if isinstance(raw, str) and raw else raw
+        # A detail at the inclusive end can still contain earlier attempts.
+        # Only in-window events may affect flags, proxies and recovery order.
+        if raw:
+            if not isinstance(raw, list) or len(raw) > 128:
+                raise Incomplete("上游尝试日志格式或数量异常")
+            observed = timestamp(detail["created_at"])
+            raw = [event for event in raw
+                   if start <= (int(event.get("at_unix_ms") or 0)/1000 or observed) < end]
+            if not raw:
+                continue
+            detail = dict(detail, upstream_errors=raw)
+        elif timestamp(detail["created_at"]) == end:
+            continue
         for event in raw or ():
             actor = identifier(event.get("account_id"))
             if event.get("dropped_earlier_attempts") or not actor:
@@ -367,7 +391,7 @@ def collect_window(end, read, normalize):
             raise Incomplete("单组 3 小时超过 5 万条请求")
         if stamp is None or not start <= stamp < end or status not in ("success", "error"):
             raise Incomplete("请求时间或结果不可核实")
-        request = digest(row["request_id"])
+        request = digest((row.get("_quality_scope", ""), row["request_id"])) if row["request_id"] else None
         if not request:
             if not aid:
                 continue
@@ -375,11 +399,10 @@ def collect_window(end, read, normalize):
             out.unlinked[aid, ctx[0]] += 1
             request = ("row", aid, ctx[0], out.unlinked[aid, ctx[0]])
         rank = row["explicit_outcome"], stamp, status == "error"
-        old = results.get(request)
+        old = outcomes.latest(request)
         if old and (old[1][0] != ctx[0] or old[0] == rank and old[2] != aid):
             out.issues.update((aid, old[2]))
-        if not old or rank > old[0]:
-            results[request] = (rank, ctx, aid, status, row["status_code"])
+        outcomes.add(request, row, ctx, aid, status, row["status_code"])
         if status == "success" and aid:
             if request in successes:
                 out.issues.add(aid)
@@ -387,6 +410,7 @@ def collect_window(end, read, normalize):
         if not row["explicit_outcome"] and aid:
             out.issues.add(aid)
 
+    results = outcomes.resolve()
     for request, records in attempts.items():
         outcome = results.get(request)
         last = max(x[0] for x in records)

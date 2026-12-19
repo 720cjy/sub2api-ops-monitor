@@ -235,7 +235,7 @@ def sanitize(value: Any, depth: int = 0) -> Any:
         return {
             name: sanitize(item, depth + 1)
             for name, item in value.items()
-            if str(name).lower() not in SENSITIVE_KEYS and not CREDENTIAL_FIELD.fullmatch(str(name))
+            if name not in {"_quality_scope", "_observation", "_billing_projection"} and str(name).lower() not in SENSITIVE_KEYS and not CREDENTIAL_FIELD.fullmatch(str(name))
         }
     if isinstance(value, list):
         return [sanitize(item, depth + 1) for item in value]
@@ -290,6 +290,11 @@ def page_meta(value: Any) -> dict[str, int]:
 
 class APIError(RuntimeError):
     pass
+
+
+def check_business_result(response, message):
+    if isinstance(response, dict) and response.get("code") not in (None, 0, 200):
+        raise APIError(message)
 
 
 class HistoryPageLimit(APIError):
@@ -641,6 +646,7 @@ class Client:
         accounts: dict[str, dict[str, Any]] = {}
         raw = first_page
         for page in range(1, MAX_API_PAGES + 1):
+            check_business_result(raw, "读取账号目录被主站拒绝")
             batch, meta = rows(raw), page_meta(raw)
             for account in batch:
                 account_id = pick(account, "id")
@@ -692,7 +698,7 @@ class Client:
                 raise HistoryPageLimit(f"{path} 达到后台历史采样页数上限")
         raise APIError(f"{path} 历史分页未读取完整")
 
-    def usage_window(self, start: datetime, end: datetime, on_page: Any) -> None:
+    def usage_window(self, start: datetime, end: datetime, on_page: Any, *, deadline=None) -> None:
         """Read paginated usage rows; the API filters by local dates, so trim times locally."""
         path = "/api/v1/admin/usage"
         local_start = start.astimezone(timezone.utc)
@@ -704,7 +710,8 @@ class Client:
             "page_size": "1000",
         }
         for number in range(1, MAX_API_PAGES + 1):
-            raw = self.get(path, dict(query, page=str(number)))
+            params = dict(query, page=str(number))
+            raw = self.get(path, params) if deadline is None else self.get(path, params, deadline=deadline)
             data = unwrap(raw)
             batch = data
             if isinstance(data, dict):
@@ -726,7 +733,13 @@ class Client:
                 on_page(selected)
             # created_at desc, including all pages tied at the inclusive lower bound.
             last = parse_time(batch[-1].get("created_at")) if batch else None
-            if not batch or len(batch) < (meta.get("page_size") or 1000) or (last is not None and last < start.timestamp()):
+            if last is not None and last < start.timestamp():
+                return
+            if len(batch) < meta.get("page_size", 1000):
+                # exact_total=false allows approximate counts. An advertised
+                # next page within our time range still precludes a clean EOF.
+                if meta.get("pages", number) > number:
+                    raise APIError("用量分页提前结束，未确认完整同步")
                 return
         raise APIError(f"{path} 历史分页未读取完整")
 
@@ -738,10 +751,13 @@ def pick(item: dict[str, Any], *keys: str) -> Any:
     return ""
 
 
+quality_scope = quality.caller_scope
+
+
 def normalize_error(item: dict[str, Any], source: str) -> dict[str, Any]:
     created = pick(item, "created_at", "occurred_at", "timestamp", "time")
     message = pick(item, "message", "error", "detail", "response_body") or ""
-    return {"id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"), "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "upstream_model": pick(item, "upstream_model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
+    return {"_quality_scope": quality_scope(item), "id": pick(item, "id", "error_id"), "created_at": created, "ts": parse_time(created), "source": source, "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"), "phase": pick(item, "phase"), "type": pick(item, "type", "error_type"), "severity": pick(item, "severity"), "status_code": pick(item, "status_code", "code", "http_status"), "platform": pick(item, "platform"), "model": pick(item, "requested_model", "model"), "upstream_model": pick(item, "upstream_model"), "message": redact_text(message), "account_id": pick(item, "account_id"), "account_name": pick(item, "account_name", "account"), "api_key_name": pick(item, "api_key_name", "api_key_label", "key_name", "api_key_id", "key_id"), "group_id": pick(item, "group_id"), "group_name": pick(item, "group_name", "group"), "request_path": pick(item, "request_path", "path", "endpoint"), "request_id": pick(item, "request_id", "trace_id"), "user_email": pick(item, "user_email", "email"), "resolved": item.get("resolved") is True, "resolved_at": pick(item, "resolved_at")}
 
 
 def error_dedup_id(error: dict[str, Any]) -> str:
@@ -832,6 +848,12 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
         "ts": parse_time(created),
         "status": status,
         "explicit_outcome": explicit,
+        "error_id": pick(item, "error_id"),
+        "_quality_scope": quality_scope(item),
+        "_observation": "request",
+        "_billing_projection": (item.get("kind") == "success"
+                                and not any(item.get(k) not in (None, "") for k in ("success", "result", "status"))
+                                and not pick(item, "attempt_id", "upstream_attempt_id")),
         "status_code": code,
         "method": pick(item, "method", "http_method", "request_method"),
         "path": pick(item, "request_path", "path", "endpoint", "url"),
@@ -863,7 +885,11 @@ def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": pick(item, "id"), "request_id": pick(item, "request_id"),
         "created_at": created, "ts": parse_time(created), "status": "success",
+        "_quality_scope": quality_scope(item),
+        "attempt_id": pick(item, "attempt_id", "upstream_attempt_id"),
         "account_id": pick(item, "account_id"), "group_id": pick(item, "group_id"),
+        # Keep only the result of the stock association check, never the nested DTOs.
+        "expanded_usage": usage.expanded_usage(item),
         "requested_model": pick(item, "requested_model", "model"),
         "model": pick(item, "model"), "stream": item.get("stream"),
         "service_tier": pick(item, "service_tier"),
@@ -873,6 +899,25 @@ def normalize_usage(item: dict[str, Any]) -> dict[str, Any]:
                                           "account_stats_cost", "account_rate_multiplier")},
         "duration_ms": pick(item, "duration_ms"),
     }
+
+
+def confirm_usage_history(candidates):
+    """Revalidate only moved rows under the current collector, never the tuning reader."""
+    pending = {row["id"]: row for row in candidates}
+    def confirm(page):
+        for item in page:
+            key = item.get("id")
+            if type(key) is int and key in pending and normalize_usage(item) == pending[key]:
+                del pending[key]
+
+    start = datetime.fromtimestamp(min(row["ts"] for row in candidates), timezone.utc)
+    end = datetime.fromtimestamp(max(row["ts"] for row in candidates), timezone.utc) + timedelta(microseconds=1)
+    try:
+        Client(BASE_URL, API_KEY).usage_window(start, end, confirm, deadline=time.monotonic()+TIMEOUT)
+    except (APIError, CapacityDeferred, HTTPException, OSError, ValueError, TypeError, OverflowError):
+        raise usage.Unavailable("历史用量归属核对失败，请稍后重试") from None
+    if pending:
+        raise usage.Unavailable("历史用量或可见范围发生变化，请刷新后重试")
 
 
 def parse_time(value: Any) -> float | None:
@@ -890,6 +935,14 @@ def parse_time(value: Any) -> float | None:
 
 def record_key(item: dict[str, Any]) -> str:
     """Stable identity of a record so incremental polls never duplicate rows."""
+    if item.get("_observation") == "request":
+        if item.get("error_id"):
+            return "error:" + json.dumps([item["error_id"], item.get("_quality_scope"), item.get("attempt_id")])
+        if item.get("id"):
+            return "request:" + str(item["id"])
+        fields = ("_quality_scope", "request_id", "account_id", "group_id", "created_at",
+                  "status", "model", "attempt_id", "explicit_outcome", "_billing_projection")
+        return json.dumps([item.get(k) for k in fields], separators=(",", ":"))
     record_id = str(item.get("id") or "")
     if record_id:
         return f"id:{record_id}"
@@ -1269,19 +1322,20 @@ class RotationStore:
     def restore_stock_membership(self, client: Client, accounts: dict[str, dict[str, Any]], entry: dict[str, Any],
                      current: float, *, before: dict[str, Any],
                      manual: bool = False, actor: str = "自动轮换") -> None:
-        account_id, group_id = str(entry["account_id"]), entry["group_id"]
+        account_id, group_id = str(entry["account_id"]), int(entry["group_id"])
         groups = group_ids_for(before)
         expected = groups.copy()
         if group_id not in expected:
             expected.append(group_id)
         event = {"account_id": account_id, "group_id": group_id, "actor": actor}
         try:
-            observed = read_account(client, account_id)
+            observed = read_stock_member(client, account_id)
             if set(group_ids_for(observed)) != set(groups):
                 raise APIError("写入前分组已变化")
             if groups != expected:
-                client.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": expected})
-                observed = read_account(client, account_id)
+                result = client.put(f"/api/v1/admin/accounts/{account_id}", {"group_ids": expected})
+                check_business_result(result, "主站未确认恢复分组")
+                observed = read_stock_member(client, account_id)
                 if set(group_ids_for(observed)) != set(expected):
                     raise APIError("写入后分组与预期不一致")
         except APIError as exc:
@@ -1463,17 +1517,18 @@ class RotationStore:
                     or entry.get("remove_command") or entry.get("restore_pending_groups") is not None):
                 raise APIError("恢复归属无法核对，请人工确认")
             self.check_support(client, "restore")
-            account = read_account(client, str(entry["account_id"]))
+            account = read_stock_member(client, str(entry["account_id"]))
             # Persist an intent only when there is a write to make. A restart
             # between the PUT and its readback must never resubmit that intent.
             groups = set(group_ids_for(account))
-            if entry["group_id"] not in groups:
+            group_id = int(entry["group_id"])
+            if group_id not in groups:
                 remaining_groups = entry.get("stock_remaining_groups")
                 if remaining_groups is not None and groups != set(remaining_groups):
                     entry["review_reason"] = "静置后其他分组发生变化，请人工核对"
                     self.save()
                     raise APIError(entry["review_reason"])
-                self.save_pending(entry, restore_pending_groups=sorted(groups | {entry["group_id"]}))
+                self.save_pending(entry, restore_pending_groups=sorted(groups | {group_id}))
             self.restore_stock_membership(client, accounts, entry, current, before=account,
                                           manual=manual, actor=actor)
             return
@@ -1563,7 +1618,9 @@ class RotationStore:
 
 def read_account(client: Client, account_id: str, *, deadline: float | None = None) -> dict[str, Any]:
     path = f"/api/v1/admin/accounts/{account_id}"
-    account = unwrap(client.get(path) if deadline is None else client.get(path, deadline=deadline))
+    raw = client.get(path) if deadline is None else client.get(path, deadline=deadline)
+    check_business_result(raw, "读取账号详情被主站拒绝")
+    account = unwrap(raw)
     if not isinstance(account, dict) or str(account.get("id")) != account_id:
         raise APIError("账号详情返回的 ID 不一致")
     groups = account.get("group_ids")
@@ -1574,6 +1631,13 @@ def read_account(client: Client, account_id: str, *, deadline: float | None = No
         return account
     if not isinstance(groups, list) or len(group_ids_for(account)) != len(groups):
         raise APIError("账号详情缺少完整分组数据")
+    return account
+
+
+def read_stock_member(client, account_id):
+    account = read_account(client, account_id)
+    if not consistent_memberships(account):
+        raise APIError("账号详情分组信息冲突")
     return account
 
 
@@ -1593,6 +1657,38 @@ def group_ids_for(account: dict[str, Any]) -> list[int]:
         if parsed > 0:
             result.append(parsed)
     return result
+
+
+
+def consistent_memberships(account):
+    members = set(group_ids_for(account))
+    for field, key in (("group_ids", None), ("groups", "id"), ("account_groups", "group_id")):
+        values = account.get(field)
+        if values is None:
+            continue
+        if not isinstance(values, list):
+            return False
+        ids = [v.get(key) if isinstance(v, dict) else v for v in values]
+        if (any(type(i) is not int or i <= 0 for i in ids)
+                or len(ids) != len(set(ids)) or set(ids) != members):
+            return False
+        if field == "account_groups" and any(
+                isinstance(v, dict) and "account_id" in v and v["account_id"] != account.get("id") for v in values):
+            return False
+    return True
+
+
+def same_tuning_account(a, b):
+    return (all(a.get(k) == b.get(k) for k in
+                ("id", "platform", "type", "schedulable", "status", "concurrency", "priority"))
+            and consistent_memberships(a) and consistent_memberships(b)
+            and set(group_ids_for(a)) == set(group_ids_for(b))
+            and model_mapping(a) == model_mapping(b))
+
+def model_mapping(account):
+    credentials = account.get("credentials")
+    mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
+    return {m: mapping[m] for m in explicit_models(account)} if isinstance(mapping, dict) else {}
 
 
 def explicit_models(account):
@@ -1692,6 +1788,11 @@ class Store:
             names = {key: quality_sampler.readable(value) or f"账号 #{key}" for key, value in self.account_names.items()}
             source = dict(self.value["sources"]["usage"])
             history = dict(self.value["usage_history"])
+            coverage_hours = DATA_RETENTION_HOURS
+            cursor = self.source_cursors.get("usage")
+            if cursor is not None and self.usage_history_before is not None:
+                covered = max(0, cursor - self.usage_history_before.timestamp())
+                coverage_hours = min(coverage_hours, int(covered // 3600))
             ops_source = dict(self.value["sources"]["logs"])
             ops_history = dict(self.value["history"])
         # Share directory visibility with the legacy speed view after the first poll.
@@ -1720,7 +1821,7 @@ class Store:
 
             usage_logs, requests, upstream = map(visible, (usage_logs, requests, upstream))
         attempts = quality.account_attempts(usage_logs, requests, upstream)
-        result = quality.evaluate(attempts, names, now_ts=stamp, assessment_ready=(
+        result = quality.evaluate(attempts, names, now_ts=stamp, coverage_hours=coverage_hours, assessment_ready=(
             source.get("state") == "ok" and history.get("state") == "ok"))
         result["retention_hours"] = DATA_RETENTION_HOURS
         result["client_requests"] = quality.request_outcomes(usage_logs, requests, stamp - quality.WEEK_SECONDS)
@@ -1766,7 +1867,8 @@ class Store:
                 if self.value["sources"]["accounts"] is not directory_source:
                     return {"error": "账号目录正在刷新，请稍后重试"}
             return sanitize(dict(generated_at=stamp, review=info, rows=result["rows"],
-                                 retention_hours=DATA_RETENTION_HOURS, client_requests=result["client_requests"]))
+                                         retention_hours=DATA_RETENTION_HOURS, coverage_hours=result["coverage_hours"],
+                                         client_requests=result["client_requests"]))
         result["source"] = source
         result["history"] = history
         result["ops_source"] = ops_source
@@ -1901,6 +2003,8 @@ class Store:
                 for name, future in futures.items():
                     try:
                         data[name] = future.result()
+                        if name in ("accounts", "groups"):
+                            check_business_result(data[name], "读取账号或分组目录被主站拒绝")
                         if name in ENDPOINTS:
                             self.source_cursors[name] = poll_started.timestamp()
                         if name == "accounts":
@@ -1949,6 +2053,7 @@ class Store:
             try:
                 directory = quality_sampler.directory(
                     account_map, self.group_names, complete=bool(API_KEY and not API_KEY.startswith("adm_sc_")),
+                    stock_projection=STOCK_ROTATION and API_KEY.startswith("adm_sc_"),
                     available=candidate_available, groups=group_ids_for, models=explicit_models, now=time.time())
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 directory = {}
@@ -2153,29 +2258,25 @@ class TuningBackend:
         self.client = client
         self.metrics = metrics
         self.membership_reader = membership_reader
+        self.capacity_proof = None
 
-    def full_groups_match(self, account_id, scoped):
+    def full_reader(self):
         reader = self.membership_reader
         if reader is None:
             key = TUNING_MEMBERSHIP_KEY or API_KEY
             # The stock restricted DTO omits hidden memberships, even on repeated reads.
             if not key or key.startswith("adm_sc_"):
-                return False
+                raise APIError("完整账号读取身份未就绪")
             reader = Client(BASE_URL, key)
-        full = read_account(reader, str(account_id))
-        members = set(group_ids_for(full))
-        if not members or members != set(group_ids_for(scoped)):
+        return reader
+
+    def full_groups_match(self, account_id, scoped):
+        try:
+            reader = self.full_reader()
+        except APIError:
             return False
-        # Stock full-detail responses may carry several membership representations.
-        for field, id_field in (("group_ids", None), ("groups", "id"), ("account_groups", "group_id")):
-            if field not in full or full[field] is None:
-                continue
-            if not isinstance(full[field], list):
-                return False
-            ids = [item.get(id_field) if isinstance(item, dict) else item for item in full[field]]
-            if any(type(i) is not int or i <= 0 for i in ids) or set(ids) != members:
-                return False
-        return True
+        full = read_account(reader, str(account_id))
+        return bool(group_ids_for(full)) and same_tuning_account(full, scoped)
 
     now = staticmethod(time.time)
     groups = staticmethod(group_ids_for)
@@ -2198,9 +2299,9 @@ class TuningBackend:
         if (not self.in_scope(current, groups) or (not restoring and not candidate_available(current, None, time.time()))
                 or set(group_ids_for(current)) != set(group_ids_for(previous))
                 or account_tuning.parameters(current) != account_tuning.parameters(previous)
-                or explicit_models(current) != explicit_models(previous)):
+                or model_mapping(current) != model_mapping(previous)):
             return False
-        if any(str(entry["account_id"]) == str(account_id) and entry["status"] != "ready"
+        if any(int(entry["account_id"]) == int(account_id) and entry["status"] != "ready"
                for entry in store.rotation.entries.values()):
             return False
         original = account_tuning.parameters(current)
@@ -2211,56 +2312,171 @@ class TuningBackend:
         fresh = self.detail(account_id)
         return (self.in_scope(fresh, groups) and (restoring or candidate_available(fresh, None, time.time()))
                 and set(group_ids_for(current)) == set(group_ids_for(fresh))
-                and explicit_models(current) == explicit_models(fresh)
-                and account_tuning.parameters(fresh) == original and self.full_groups_match(account_id, fresh))
+                and model_mapping(current) == model_mapping(fresh)
+                and account_tuning.parameters(fresh) == original and self.full_groups_match(account_id, fresh)
+                and self.backups_still_available())
+
+    def backups_still_available(self, observed=None):
+        if not self.capacity_proof:
+            return False
+        checked = time.time()
+
+        def eligible(aid, pair, group, model):
+            if not all(eligible_model_backup(r, model, checked) for r in pair):
+                return False
+            # A more recent stock directory can veto an earlier proof, but
+            # never introduces candidates or substitutes for either detail.
+            for row in (observed or {}).get(aid, ()):
+                scoped = pair[0]
+                if any(row.get(k, scoped[k]) != scoped[k] for k in ("platform", "type")):
+                    return False
+                if not consistent_memberships(row) or group not in group_ids_for(row):
+                    return False
+                merged = {**scoped, **row}
+                credentials = row.get("credentials")
+                if credentials is not None and not isinstance(credentials, dict):
+                    return False
+                if not credentials or "model_mapping" not in credentials:
+                    merged["credentials"] = scoped["credentials"]
+                if (not account_tuning.parameters(merged) or not eligible_model_backup(merged, model, checked)
+                        or model_mapping(merged).get(model) != model_mapping(scoped).get(model)):
+                    return False
+            return True
+
+        return all(sum(eligible(aid, pair, group, model) for aid, pair in members.items())
+                   >= MIN_GROUP_MODEL_CAPACITY
+                   for (group, model), members in self.capacity_proof.items())
 
     def backups(self, account_id, target):
+        self.capacity_proof = None
+        self.capacity_reason = "已查完目录，逐模型备用容量不足"
         required = explicit_models(target)
         memberships = set(group_ids_for(target))
         if not required or not memberships:
             return False
-        excluded = schedule_journal.pending_pauses() | {str(account_id)}
-        checks = {(group, model): 0 for group in memberships for model in required}
-        resting = {(str(entry["account_id"]), entry["group_id"]) for entry in store.rotation.entries.values()
-                   if entry["status"] != "ready"}
-        path = "/api/v1/admin/accounts"
+        excluded = {str(int(i)) for i in schedule_journal.pending_pauses()} | {str(int(account_id))}
+        checks = {(g, m): {} for g in memberships for m in required}
+        resting = {(str(int(e["account_id"])), int(e["group_id"])) for e in store.rotation.entries.values()
+                   if e["status"] != "ready"}
         deadline = time.monotonic() + STOCK_SCAN_SECONDS
-        read_budget = STOCK_SCAN_MAX_READS
+        budget = STOCK_SCAN_MAX_READS
         seen = set()
-        for page in range(1, MAX_API_PAGES + 1):
-            if read_budget <= 0:
-                return False
-            response = self.client.get(path, {"page": str(page)}, deadline=deadline)
-            read_budget -= 1
-            entries, meta = rows(response), page_meta(response)
-            for entry in entries:
-                key = str(entry.get("id"))
-                if (not key.isascii() or not key.isdecimal() or key in seen or key in excluded
-                        or not memberships.intersection(group_ids_for(entry)) or entry.get("platform") != target.get("platform")):
+
+        def fetch(client, path, query=None):
+            nonlocal budget
+            if budget <= 0 or time.monotonic() >= deadline:
+                raise CapacityDeferred("备用容量读取预算或时间已用尽")
+            budget -= 1
+            raw = client.get(path, query, deadline=deadline) if query is not None else client.get(path, deadline=deadline)
+            if isinstance(raw, dict) and raw.get("code") not in (None, 0, 200):
+                raise APIError("备用账号读取被主站拒绝")
+            if time.monotonic() >= deadline:
+                raise CapacityDeferred("备用容量核对时间已用尽")
+            return raw
+
+        def gaps(row, *, directory=False):
+            key = str(int(row["id"]))
+            current = time.time()
+            for cell, members in checks.items():
+                for aid, pair in list(members.items()):
+                    if not all(eligible_model_backup(r, cell[1], current) for r in pair):
+                        del members[aid]
+            # Missing directory fields require detail reads. Explicit restrictions do not.
+            projected = dict(row)
+            if directory:
+                projected.setdefault("schedulable", True)
+                projected.setdefault("status", "active")
+                # Missing summary fields are unknown until both details agree.
+                projected.setdefault("type", target.get("type"))
+                projected.setdefault("priority", 0)
+                projected.setdefault("concurrency", 1)
+            if (not candidate_available(projected, None, current)
+                    or not account_tuning.parameters(projected)):
+                return set()
+            if (key in excluded or row.get("platform") != target.get("platform")
+                    or projected.get("type") != target.get("type")
+                    or row.get("schedulable") is False
+                    or row.get("status") not in (None, "active")):
+                return set()
+            found = set()
+            for g in memberships.intersection(group_ids_for(row)):
+                if (key, g) in resting:
                     continue
-                if read_budget <= 0:
-                    return False
-                read_budget -= 1
-                seen.add(key)
-                backup = read_account(self.client, key, deadline=deadline)
-                if backup.get("platform") != target.get("platform") or not account_tuning.parameters(backup):
-                    continue
-                for group in memberships.intersection(group_ids_for(backup)):
-                    if (key, group) in resting:
+                models = explicit_models(row)
+                if directory and not isinstance(row.get("credentials"), dict):
+                    models = required
+                elif directory and "model_mapping" not in row.get("credentials", {}):
+                    models = required
+                for m in models.intersection(required):
+                    if len(checks[g, m]) >= MIN_GROUP_MODEL_CAPACITY:
                         continue
-                    recent = store.rotation.recent_failures
-                    group_scope = json.dumps([target["platform"], str(group), ""])
-                    for model in required:
-                        scope = json.dumps([target["platform"], str(group), model])
-                        stamp = time.time()
-                        if (any(recent.get(item, {}).get(key, 0) >= stamp - ERROR_LOOKBACK_SECONDS for item in (scope, group_scope))
-                                or not eligible_model_backup(backup, model, stamp)):
-                            continue
-                        checks[group, model] += 1
-                if min(checks.values()) >= MIN_GROUP_MODEL_CAPACITY:
-                    return True
-            if not entries or (meta.get("pages") is not None and page >= meta["pages"]):
-                break
+                    if not candidate_available(projected, m, current):
+                        continue
+                    scopes = [json.dumps([target["platform"], str(g), x]) for x in ("", m)]
+                    if any(store.rotation.recent_failures.get(x, {}).get(key, 0)
+                           >= time.time() - ERROR_LOOKBACK_SECONDS for x in scopes):
+                        continue
+                    found.add((g, m))
+            return found
+
+        try:
+            reader = self.full_reader()
+            for page in range(1, MAX_API_PAGES + 1):
+                response = fetch(self.client, "/api/v1/admin/accounts", {"page": str(page)})
+                entries, meta = rows(response), page_meta(response)
+                if meta.get("page", page) != page:
+                    raise APIError("备用目录分页不一致")
+                pool = {str(e.get("id")): e for e in entries
+                        if str(e.get("id")).isascii() and str(e.get("id")).isdecimal()
+                        and int(e["id"]) > 0 and str(e["id"]) not in seen}
+                while pool:
+                    coverage = {key: gaps(row, directory=True) for key, row in pool.items()}
+                    counts = {}
+                    for cells in coverage.values():
+                        for cell in cells:
+                            counts[cell] = counts.get(cell, 0) + 1
+                    key = min(pool, key=lambda k: (-len(coverage[k]),
+                              not bool(explicit_models(pool[k])),
+                              -sum(1 / counts[cell] for cell in coverage[k]), int(k)))
+                    entry = pool.pop(key)
+                    cells = coverage[key]
+                    if not cells:
+                        continue
+                    seen.add(key)
+                    if budget < 2:
+                        raise CapacityDeferred("备用容量读取预算已用尽")
+                    scoped = unwrap(fetch(self.client, "/api/v1/admin/accounts/" + key))
+                    if not isinstance(scoped, dict) or str(scoped.get("id")) != key:
+                        raise APIError("备用账号详情不一致")
+                    if not consistent_memberships(scoped) or not account_tuning.parameters(scoped) or not gaps(scoped):
+                        continue
+                    full = unwrap(fetch(reader, "/api/v1/admin/accounts/" + key))
+                    if any(not isinstance(r, dict) or str(r.get("id")) != key for r in (scoped, full)):
+                        raise APIError("备用账号详情不一致")
+                    if (not account_tuning.parameters(scoped) or not account_tuning.parameters(full)
+                            or any(r.get("platform") != target.get("platform") or r.get("type") != target.get("type")
+                                   for r in (scoped, full))):
+                        continue
+                    if not all(consistent_memberships(r) for r in (scoped, full)):
+                        continue
+                    common = gaps(scoped) & gaps(full) & cells
+                    for g, m in common:
+                        if (model_mapping(scoped).get(m) == model_mapping(full).get(m)
+                                and eligible_model_backup(scoped, m, time.time())
+                                and eligible_model_backup(full, m, time.time())):
+                            checks[g, m][key] = (scoped, full)
+                    gaps(target)  # expire already verified backups at the final decision time
+                    if all(len(v) >= MIN_GROUP_MODEL_CAPACITY for v in checks.values()):
+                        self.capacity_proof = checks
+                        return True
+                size = meta.get("page_size") or PAGE_SIZE
+                if not entries or (meta.get("pages") is not None and page >= meta["pages"]):
+                    break
+                if meta.get("pages") is None and ((meta.get("total") is not None and page*size >= meta["total"])
+                                                 or (meta.get("total") is None and len(entries) < size)):
+                    break
+        except (APIError, CapacityDeferred, OSError) as exc:
+            self.capacity_reason = friendly_error(exc)
         return False
 
     def write(self, account_id, desired):
@@ -2302,7 +2518,7 @@ def tuning_group_sample(end, group, read):
     start = end - account_tuning.WINDOW
     query = {"page_size": TUNING_GROUP_PAGE_SIZE, "group_id": str(group),
              "start_time": account_tuning.utc(start).isoformat(), "end_time": account_tuning.utc(end).isoformat()}
-    events = {}
+    outcomes = quality.WindowOutcomes()
     identities = set()
     pagination = None
     page = 1
@@ -2328,7 +2544,7 @@ def tuning_group_sample(end, group, read):
                     or not request_id or status not in ("error", "success") or stamp is None):
                 raise TuningSampleError("试点分组请求统计无法确认归属、时间或最终结果")
             # Retain bounded identifiers and metrics, without holding full log rows or request IDs.
-            request_key = hashlib.sha256(request_id.encode()).digest()
+            request_key = hashlib.sha256((row["_quality_scope"] + "\0" + request_id).encode()).digest()
             error_id = item.get("error_id")
             if error_id is not None and not (type(error_id) is int or isinstance(error_id, str) and len(error_id) <= 128):
                 raise TuningSampleError("试点分组请求日志错误标识无效")
@@ -2337,12 +2553,9 @@ def tuning_group_sample(end, group, read):
                 raise TuningSampleError("试点分组请求日志重复，分页不完整")
             identities.add(identity)
             if start <= stamp < end:
-                previous = events.get(request_key)
-                rank = (row["explicit_outcome"], stamp, status == "error")
-                if previous is None or rank > previous[0]:
-                    duration = _sample_latency(row["duration_ms"])
-                    queue = _sample_latency(pick(item, "queue_duration_ms", "queue_wait_ms"))
-                    events[request_key] = (rank, duration, queue)
+                duration = _sample_latency(row["duration_ms"])
+                queue = _sample_latency(pick(item, "queue_duration_ms", "queue_wait_ms"))
+                outcomes.add(request_key, row, duration, queue)
         if page == expected_pages:
             break
         page += 1
@@ -2351,6 +2564,7 @@ def tuning_group_sample(end, group, read):
         numbers = [value for value in values if value is not None]
         return quality.percentile(numbers, .95) if len(numbers) >= MIN_GROUP_SAMPLE else None
 
+    events = outcomes.resolve()
     return {"requests": len(events), "failures": sum(rank[2] for rank, _, _ in events.values()),
             "p95": tail(duration for _, duration, _ in events.values()),
             "queue_p95": tail(queue for _, _, queue in events.values())}
@@ -2502,16 +2716,25 @@ def schedule_pending(account_id, operation, observed=None):
     return result
 
 
-def read_pause_backups(client, protected, resting, excluded, platform, deadline):
+def read_pause_backups(client, protected, resting, excluded, platform, deadline, watching):
     backups = {gid: {} for gid in protected}
+    observed = {aid: [] for aid in watching}
     for page in range(1, min(MAX_API_PAGES, STOCK_SCAN_MAX_READS) + 1):
         if time.monotonic() >= deadline:
             raise CapacityDeferred("容量核对超时")
         raw = client.get("/api/v1/admin/accounts", {"page": str(page)}, deadline=deadline)
+        check_business_result(raw, "读取备用账号目录被主站拒绝")
         batch, meta = rows(raw), page_meta(raw)
+        if meta.get("page", page) != page:
+            raise APIError("备用账号目录分页不一致")
         for candidate in batch:
             member = str(candidate.get("id") or "")
-            if (not member.isdecimal() or int(member) <= 0 or member in excluded
+            if not member.isascii() or not member.isdecimal() or int(member) <= 0:
+                continue
+            member = str(int(member))
+            if member in observed:
+                observed[member].append(candidate)
+            if (member in excluded or not consistent_memberships(candidate)
                     or str(candidate.get("platform") or "").lower() != platform):
                 continue
             for gid in protected.intersection(group_ids_for(candidate)):
@@ -2522,12 +2745,24 @@ def read_pause_backups(client, protected, resting, excluded, platform, deadline)
         pages = meta.get("pages")
         if not batch or (page >= pages if pages else len(batch) < (meta.get("page_size") or PAGE_SIZE)):
             break
-    return backups
+    return backups, observed
 
 
-def begin_schedule_change(client, account_id, row, operation_id, desired, membership_version):
+def begin_schedule_change(client, account_id, row, operation_id, desired, membership_version,
+                          pilot=None):
     """Serialize pause intents with stock membership writes, including after restart."""
+    def verify_pilot(observed=None):
+        if pilot is None:
+            return
+        fresh = pilot.detail(account_id)
+        live = read_schedule(client, f"/api/v1/admin/accounts/{account_id}", account_id)
+        if (not same_tuning_account(row, fresh) or not same_tuning_account(fresh, live)
+                or not pilot.full_groups_match(account_id, fresh)
+                or not pilot.backups_still_available(observed)):
+            raise RotationConflict("容量核对期间账号状态已变化，请刷新后重新操作")
+
     if desired or not STOCK_ROTATION:
+        verify_pilot()
         return schedule_journal.begin(account_id, operation_id, desired)
     rotation = store.rotation
 
@@ -2544,10 +2779,13 @@ def begin_schedule_change(client, account_id, row, operation_id, desired, member
         resting = {}
         for entry in rotation.entries.values():
             if entry["status"] in ("quarantined", "quarantine_pending"):
-                resting.setdefault(int(entry["group_id"]), set()).add(str(entry["account_id"]))
+                resting.setdefault(int(entry["group_id"]), set()).add(str(int(entry["account_id"])))
         membership_known = any(isinstance(row.get(key), list) for key in ("group_ids", "groups"))
         protected = set(group_ids_for(row)) & resting.keys() if membership_known else set(resting)
+        if resting and not consistent_memberships(row):
+            raise RotationConflict("账号分组信息冲突，本次未暂停")
         if not protected:
+            verify_pilot()
             return reserve_pause()
         signature = rotation.file_signature, rotation.schedule_revision
         excluded = schedule_journal.pending_pauses() | {str(account_id)}
@@ -2557,22 +2795,28 @@ def begin_schedule_change(client, account_id, row, operation_id, desired, member
             for member, failed_at in failures.items():
                 restored = float(rotation.entries.get(rotation.key(member, str(gid)), {}).get("restored_at") or 0)
                 if failed_at >= time.time() - ERROR_LOOKBACK_SECONDS and failed_at > restored:
-                    resting[gid].add(member)
+                    resting[gid].add(str(int(member)) if str(member).isdecimal() else member)
 
         # A late directory response can only produce a discarded list of backups.
         # The request thread alone owns the intent reservation and any schedule write.
         if not platform:
             raise RotationConflict("无法核对账号平台，本次未暂停")
         deadline = time.monotonic() + STOCK_SCAN_SECONDS
+        watching = {aid for members in pilot.capacity_proof.values() for aid in members} if pilot else set()
         future = rotation.start_capacity_read(
-            ("pause", account_id), lambda: read_pause_backups(client, protected, resting, excluded, platform, deadline))
-    backups = await_capacity_read(future, deadline)
+            ("pause", account_id), lambda: read_pause_backups(client, protected, resting, excluded,
+                                                            platform, deadline, watching))
+    backups, observed = await_capacity_read(future, deadline)
     with rotation.lock:
         rotation.ensure_storage()
         if time.monotonic() >= deadline:
             raise CapacityDeferred("容量核对超时")
         if signature != (rotation.file_signature, rotation.schedule_revision):
             raise RotationConflict("容量核对期间状态发生变化，请重新操作")
+        # Both capacity checks must still hold after the last directory read.
+        verify_pilot(observed)
+        if time.monotonic() >= deadline:
+            raise CapacityDeferred("容量核对超时")
         checked = time.time()
         missing = sorted(gid for gid, members in backups.items()
                          if sum(candidate_available(candidate, None, checked) for candidate in members.values()) < MIN_GROUP_CAPACITY)
@@ -2650,6 +2894,7 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
                              "error": "调度状态已变化，请核对后再操作"}
             if desired == expected:
                 return 200, {**observe(row), "outcome": "verified"}
+            backend = None
             try:
                 if TUNING_ENABLED and desired is False:
                     if TUNING_READY and (account_id in TUNING_ACCOUNTS or TUNING_GROUPS.intersection(group_ids_for(row))):
@@ -2658,9 +2903,12 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
                             tuning_client = Client(BASE_URL, TUNING_API_KEY)
                             authoritative = read_account(tuning_client, str(account_id))
                             backend = TuningBackend(tuning_client, {})
-                            if not backend.full_groups_match(account_id, authoritative) or not backend.backups(account_id, authoritative):
-                                raise RotationConflict("无法确认该账号暂停后的逐模型备用容量")
-                intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired, membership_version)
+                            if (not same_tuning_account(row, authoritative) or not authoritative.get("schedulable")
+                                    or not backend.full_groups_match(account_id, authoritative)
+                                    or not backend.backups(account_id, authoritative)):
+                                raise RotationConflict(getattr(backend, "capacity_reason", "无法确认该账号暂停后的逐模型备用容量"))
+                intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired,
+                                                   membership_version, backend)
             except RotationConflict as exc:
                 audit("capacity_blocked")
                 return 409, {"outcome": "not_sent", "error": str(exc)}
@@ -2840,7 +3088,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/usage/catalog":
                 result = usage.catalog(store, max_age)
             else:
-                result = usage.report(query, store, read, max_age, scoped=API_KEY.startswith("adm_sc_"))
+                result = usage.report(query, store, read, max_age, scoped=API_KEY.startswith("adm_sc_"),
+                                      confirm_history=confirm_usage_history if STOCK_ROTATION else None)
         except usage.Busy as exc:
             return self.send_json(429, {"error": str(exc), "retry_after": exc.delay}, {"Retry-After": str(exc.delay)})
         except usage.InvalidQuery as exc:

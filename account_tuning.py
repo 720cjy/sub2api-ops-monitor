@@ -284,6 +284,19 @@ class Tuning:
             if end - WINDOW < trial["applied_at"]:
                 return
             summary = state["accounts"][str(account_id)]
+            # A restart can skip the observation window without an exception or
+            # pause. Compare aligned boundaries, not the delayed poll time.
+            def stale_observation():
+                latest = closed_window(backend.now())
+                if max(end, latest) <= trial["applied_at"] + TRIAL_TIMEOUT:
+                    return False
+                summary.update(reason="试点观察窗口已过期，待人工核对", pending=True)
+                trial["phase"] = "review"
+                self.save(state)
+                return True
+
+            if stale_observation():
+                return
             live = backend.detail(account_id)
             if (account_id in state["holds"] or account_id not in pilot or parameters(live) != trial["after"]
                     or not backend.in_scope(live, groups) or set(backend.groups(live)) != set(map(int, trial["baseline"]))):
@@ -293,6 +306,8 @@ class Tuning:
                 self.save(state)
                 return
             observed = backend.group_metrics(end, tuple(map(int, trial["baseline"])))
+            if stale_observation():
+                return
             verdicts = [group_regression(before, observed[group]) for group, before in trial["baseline"].items()]
             if True in verdicts:
                 if not backend.safe_change(account_id, live, trial["before"], groups, restoring=True):
@@ -300,8 +315,18 @@ class Tuning:
                     trial["phase"] = "review"
                     self.save(state)
                     return
-                self.dispatch(backend, state, trial, trial["before"], "restored")
+                if not stale_observation():
+                    self.dispatch(backend, state, trial, trial["before"], "restored")
             elif None not in verdicts:
+                # The scoped account can hide a membership added after dispatch.
+                confirmed = backend.full_groups_match(account_id, live)
+                if stale_observation():
+                    return
+                if not confirmed:
+                    summary.update(reason="试点观察结束时无法确认完整账号和分组，待人工核对", pending=True)
+                    trial["phase"] = "review"
+                    self.save(state)
+                    return
                 summary.update(reason="自动调参已通过试点窗口观察", pending=False)
                 state["trial"] = None
                 state["window"] = end

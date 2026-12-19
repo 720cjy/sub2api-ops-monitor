@@ -1,6 +1,7 @@
 """Read-only account and group recommendations. No credentials, clients or mutation callbacks."""
 from __future__ import annotations
 
+import quality
 from collections import defaultdict
 from statistics import median
 import math
@@ -202,10 +203,10 @@ def assess(row, aid, accounts, loads, views, blocked, minimum, start, recent):
         row["target"] = target
         return "建议降并发", "连续两窗明确过载为主，先观察降低并发后的表现"
     if category == "stable":
-        if row["unstable"]:
+        if row["daily"]["failed"] and row["daily"]["failed"]*5 >= row["daily"]["total"]:
             return "排查异常", "近 24 小时失败率偏高，暂停增加并发"
         if any(c["total"] >= MIN_ATTEMPTS and c["failed"]*100 >= c["total"]
-               for g in group_rows for condition in g["conditions"] for c in condition["windows"]):
+               for g in group_rows for level_row in (g, *g["conditions"]) for c in level_row["windows"]):
             return "排查异常", "部分分组或模型失败率偏高，暂停增加并发"
         if current >= 6:
             return "维持", "已达到参考并发上限"
@@ -265,7 +266,7 @@ def review(accounts, loads, windows, speed, attempts, now, blocked, changes, min
                    since=loads.get(aid, {}).get("since"),
                    speed=speed_state, daily=daily[aid].view(), impacted=0, windows=[], load=[],
                    trend=[dict(total=w.total, failed=w.failed) for w in trend[aid]],
-                   unstable=bool(daily[aid].failed and daily[aid].failed*5 >= daily[aid].total))
+                   unstable=quality.high_failure(daily[aid].failed, daily[aid].total))
         if warning:
             action, reason = "继续采样", warning
             row["windows"] = [v.accounts[aid].view() for v in views]
@@ -274,9 +275,7 @@ def review(accounts, loads, windows, speed, attempts, now, blocked, changes, min
                 group.update(review=False, reason="采样未完成，暂不判断")
         else:
             action, reason = assess(row, aid, accounts, loads, views, blocked, minimum, start, recent)
-        risk = [row["daily"], *row["windows"]]
-        row.update(action=action, reason=reason,
-                   unstable=any(x["failed"] and x["failed"]*5 >= x["total"] for x in risk))
+        row.update(action=action, reason=reason)
         rows.append(row)
     rows.sort(key=lambda r: (ORDER.index(r["action"]), -r["impacted"], not r["unstable"], r["id"]))
     unlinked = sum(n for w in windows for (aid, gid), n in w.unlinked.items()

@@ -1038,9 +1038,9 @@ class _AttemptDetailCache:
     def partition(self, site, ids, start):
         hits, missing = [], []
         with self.lock:
-            for key in list(self.entries):
-                if key[0] == site and key[1] not in ids:
-                    self._discard(key)
+            # A short tuning window cannot invalidate the daily window.
+            # Only the current listing authorizes hits. remember() caps both
+            # the number of cached rows and the number of attempts.
             for log_id in sorted(ids, reverse=True):
                 key = (site, log_id)
                 cached = self.entries.get(key)

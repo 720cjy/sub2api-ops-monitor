@@ -111,6 +111,36 @@ class TuningTests(unittest.TestCase):
             self.assertIn("放弃", app.tuning_cycle(self.clock))
             step.assert_not_called()
 
+    def test_restart_after_missed_window_neither_accepts_nor_reverts(self):
+        self.trial()
+        self.clock += 8 * WINDOW
+        restarted = tuning.Tuning(self.ledger)
+        self.backend.group_metrics.reset_mock()
+        for _ in range(2):
+            restarted.step(self.backend, self.end + 8*WINDOW, (), self.pilot, self.groups)
+        self.backend.group_metrics.assert_not_called()
+        self.backend.write.assert_called_once()
+        self.assertEqual(restarted.read()["trial"]["phase"], "review")
+        self.assertTrue(restarted.read()["accounts"]["21"]["pending"])
+
+    def test_late_poll_still_evaluates_first_complete_window(self):
+        self.clock = self.end + 1
+        self.trial()
+        self.clock = self.end + tuning.LAG + 899
+        self.verify_trial(dict(HEALTHY_GROUP, failures=100))
+        self.assertEqual(self.backend.write.call_count, 2)
+        self.assertIsNone(self.tuner.read()["trial"])
+
+    def test_capacity_check_crossing_expiry_does_not_write(self):
+        self.trial()
+        def slow_check(*args, **kwargs):
+            self.clock += WINDOW
+            return True
+        self.backend.safe_change.side_effect = slow_check
+        self.verify_trial(dict(HEALTHY_GROUP, failures=100))
+        self.backend.write.assert_called_once()
+        self.assertEqual(self.tuner.read()["trial"]["phase"], "review")
+
     def test_resume_after_observation_timeout_requires_review_instead_of_stale_rollback(self):
         self.trial()
         self.tuner.set_running(False, 0, "ops")

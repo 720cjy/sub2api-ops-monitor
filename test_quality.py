@@ -151,6 +151,21 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(slow["state"], "疑似低质量")
         self.assertTrue(slow["previous_window_degraded"])
         self.assertIn("连续两个 72 小时", slow["reasons"][-1])
+        for hours in (24, 72, 143, 144, 168):
+            with self.subTest(hours=hours):
+                result = quality.evaluate(logs, now_ts=now, coverage_hours=hours)
+                slow = next(row for row in result["rows"] if row["account_id"] == "slow")
+                self.assertEqual(slow["persistent"], hours >= 144)
+                self.assertEqual(slow["window"], f"{min(hours, 72)}h")
+                self.assertEqual(slow["week_requests"], quality.MIN_SAMPLES * (1 if hours <= 72 else 2))
+
+    def test_short_and_incomplete_coverage_do_not_claim_a_week(self):
+        for ready in (True, False):
+            result = quality.evaluate([], {"1": "empty"}, coverage_hours=24, assessment_ready=ready)
+            self.assertEqual(result["coverage_hours"], 24 if ready else None)
+            row = result["rows"][0]
+            self.assertEqual(row["window"], "24h" if ready else "partial")
+            self.assertIn("24 小时" if ready else "未完整同步", row["reasons"][0])
 
     def test_accounts_without_logs_remain_visible(self):
         result = quality.evaluate([], {"42": "empty account"}, now_ts=200000)
