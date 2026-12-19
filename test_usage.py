@@ -172,7 +172,8 @@ class UsageTests(unittest.TestCase):
                                 confirm_history=app.confirm_usage_history)
         def load(first):
             self.store.value["usage_logs"] = list(map(app.normalize_usage, [current, first]))
-        with patch.object(app.Client, "get") as get:
+        with patch.object(app, "BASE_URL", "https://example.invalid"), \
+                patch.object(app.Client, "get") as get:
             for hidden in (dict(old, group=None), dict(old, account=None), dict(old, group={"id":4})):
                 load(hidden)
                 self.assertEqual(report()["summary"]["actual_cost"], 1)
