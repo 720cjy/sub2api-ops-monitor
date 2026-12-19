@@ -336,9 +336,17 @@ function trendRows(report, unit) {
   const calendarEnd = report.end === today() ? new Date(Date.now() + 8 * 3600000).toISOString() : report.end;
   // The rolling window ends just before the sync cursor. An exact hour/day
   // boundary must not add an empty future bucket to the chart or workbook.
-  const exactBoundary = report.end.length > 10 &&
-    (hour ? report.end.slice(13, 19) === ':00:00' : report.end.slice(11, 19) === '00:00:00');
-  const end = parse(calendarEnd) + (hour && calendarEnd.length === 10 ? 23 * step : 0) - (exactBoundary ? step : 0);
+  const tail = report.end.slice(11);
+  const exactBoundary = report.end.length > 10 && (hour
+    ? /^[0-9]{2}:00:00(?:\.0+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?$/.test(tail)
+    : /^00:00:00(?:\.0+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?$/.test(tail));
+  let end = parse(calendarEnd) + (hour && calendarEnd.length === 10 ? 23 * step : 0) - (exactBoundary ? step : 0);
+  if (hour && report.end.length === 10 && calendarEnd.length > 10) {
+    // The browser can be behind the server across an hour boundary.
+    for (const date of slots.keys()) {
+      if (date.startsWith(report.end + ' ') && Number.isFinite(parse(date))) end = Math.max(end, parse(date));
+    }
+  }
   const rows = [];
   for (let stamp = start; stamp <= end; stamp += step) {
     const date = new Date(stamp).toISOString().slice(0, hour ? 16 : 10).replace('T', ' ');
@@ -425,8 +433,12 @@ function render(report) {
   $('period').textContent = (report.start === report.end ? report.start : label(report.start) + ' 至 ' + label(report.end)) + ' · 北京时间';
   renderMetrics(report.summary);
   $('notice').setAttribute('role', 'status');
-  const mismatched = report.trend && ['requests', 'total_tokens'].some(key =>
-    report.trend.reduce((sum, row) => sum + row[key], 0) !== report.summary[key]);
+  const mismatched = report.trend && ['requests', 'total_tokens', 'cost', 'actual_cost'].some(key => {
+    const expected = report.summary[key];
+    const actual = report.trend.reduce((sum, row) => sum + row[key], 0);
+    if (key === 'requests' || key === 'total_tokens') return actual !== expected;
+    return Number.isFinite(expected) && (!Number.isFinite(actual) || actual.toFixed(4) !== expected.toFixed(4));
+  });
   report.note = report.warning || (mismatched ? '主站趋势与汇总有差异，请以顶部统计卡为准。' : '');
   $('notice').textContent = report.note;
   $('distributions').hidden = !report.models;

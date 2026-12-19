@@ -109,3 +109,39 @@ test('a missing cache breakdown never shows NaN or prevents costs from rendering
   assert.equal(nodes.cache.title, '');
   assert.equal(nodes.actual.textContent, '$0.0100');
 });
+
+test('rolling boundary keeps nonzero microseconds and removes only exact empty endpoint', () => {
+  for (const [fraction,expected] of [['',24],['.000000',24],['.000001',25],['.850000',25]]) {
+    const end='2026-12-19T11:00:00'+fraction+'+08:00';
+    const x=run('trendRows('+JSON.stringify({start:'2026-12-18T11:00:00'+fraction+'+08:00',end,
+      trend:[]})+',"hour")');
+    assert.equal(x.length,expected);
+  }
+});
+
+test('today retains reported hours in chart and Excel and flags an amount-only mismatch', async () => {
+  const nodes={basis:{value:'actual_cost',selectedOptions:[{textContent:'实际扣费'}]},
+      price:{value:''},members:{querySelectorAll(){return [{value:''}]}},unit:{value:'hour'}};
+  const document={getElementById:id=>nodes[id]??={setAttribute(){}},createElement:()=>({click(){}})};
+  const row={requests:1,input_tokens:2,output_tokens:2,total_tokens:4,cache_creation_tokens:0,
+      cache_read_tokens:0,actual_cost:1,cost:1};
+  const report={start:'2026-12-19',end:'2026-12-19',summary:{...row},accounts:[{...row,id:'1',name:'A'}],
+      trend:[{...row,date:'2026-12-19 11:00'}]};
+  let blob;
+  const ctx=vm.createContext({document,report,Blob,TextEncoder,setTimeout:()=>{},URL:{createObjectURL:b=>{blob=b;return 'local'}}});
+  const run=s=>vm.runInContext(s,ctx);
+  run(script.replace(/init\(\);\s*$/, '')+'\nrenderCalculator=()=>{};let actualRows;renderTrend=rows=>actualRows=rows;current=report;');
+  for(const [seconds,amount] of [[0,1],[-1,1],[0,2]]){
+    report.summary.actual_cost=amount;
+    report.accounts[0].actual_cost=amount;
+    ctx.stamp=Date.parse('2026-12-19T11:00:00+08:00')+seconds*1000;
+    run('Date.now=()=>stamp;render(current);exportReport()');
+    const sheets=Buffer.from(await blob.arrayBuffer()).toString().match(/<sheetData>[\s\S]*?<\/sheetData>/g);
+    const count=run('actualRows.reduce((s,r)=>s+r.requests,0)');
+    const present=sheets[1].includes('2026-12-19 11:00');
+    const note=nodes.notice.textContent;
+    assert.equal(count, 1);
+    assert.ok(present);
+    assert.equal(Boolean(note), amount !== 1);
+  }
+});

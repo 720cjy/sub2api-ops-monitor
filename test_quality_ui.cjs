@@ -19,7 +19,7 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
     groups:[{id:'1',name:'<b>test</b>',conditions:[],windows:[]}]
   }));
   const speeds = rows.map((r,i)=>({account_id:r.id,group_id:'1', model:i<25?'a':'b',recent_metrics:{},reasons:[]}));
-  const data = {review:{rows},rows:[...speeds,...speeds]};
+  const data = {review:{rows},rows:[...speeds,...speeds],coverage_hours:24};
   let load, expire, timeout, stall=false, failed=false;
   const calls=[];
   const document = {
@@ -42,6 +42,15 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   assert.match(get('#quality-rows').innerHTML,/&lt;b&gt;test/);
   get('#quality-rows').click({target:{dataset:{account:'0'}}});
   assert.match(get('#quality-rows').innerHTML,/两个完整窗口/);
+  assert.match(get('#quality-rows').innerHTML,/速度依据 · 最近 24 小时/);
+  assert.doesNotMatch(get('#quality-rows').innerHTML,/72 小时|7 天内/);
+  data.coverage_hours=null;
+  await load();
+  assert.match(get('#quality-rows').innerHTML,/用量尚未完整同步/);
+  data.coverage_hours=168;
+  await load();
+  assert.match(get('#quality-rows').innerHTML,/最近 72 小时/);
+  assert.match(get('#quality-rows').innerHTML,/7 天内/);
   get('#quality-search').value='user-40';
   get('#quality-search').input();
   assert.equal(count(),1);

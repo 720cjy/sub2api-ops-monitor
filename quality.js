@@ -113,6 +113,10 @@
   const pair = (windows, format) => windows.map(format).join(' → ');
   const finalImpact = w => w.finals ? fmt(w.impacted)+'/'+fmt(w.finals)+'（'+rate(w.impacted,w.finals)+'）' : '—';
   function details(r) {
+    const hours = data.coverage_hours;
+    const ready = Number.isFinite(hours) && hours > 0;
+    const recent = ready ? '最近 '+fmt(Math.min(72,hours))+' 小时' : '用量尚未完整同步';
+    const background = hours>=168 ? '7 天内' : fmt(hours)+' 小时内';
     const windowBoxes = r.windows.map((w,i)=>{
       const load = r.load[i] || {};
       const errors = Object.entries(w.errors).map(([key,value])=>esc(key)+' '+fmt(value)).join(' · ');
@@ -132,7 +136,7 @@
       const label=r.groups.find(g=>g.id===s.group_id)?.name || '未归属';
       const sample = s.speed_bucket_min_tokens;
       return `<div class="q-evidence"><b>${esc(label)} · ${esc(s.model)}</b> · ${conditions({stream:s.stream,tier:s.service_tier,effort:s.reasoning_effort})} · ${esc(s.state)}
-        <small>72 小时 ${fmt(m.requests)} 次 · 首字 P95 ${fmt(m.ttft_p95_ms)} ms · 全量 TPS ${fmt(m.speed_median_tps,1)} · 7 天内 ${fmt(s.week_requests)} 次，TPS ${fmt(s.week_speed,1)}</small>
+        <small>${fmt(m.requests)} 次 · 首字 P95 ${fmt(m.ttft_p95_ms)} ms · 全量 TPS ${fmt(m.speed_median_tps,1)}${ready && hours>72?' · '+background+' '+fmt(s.week_requests)+' 次，TPS '+fmt(s.week_speed,1):''}</small>
         ${sample!=null?`<small>同长度档（起点 ${fmt(sample)} token）TPS ${fmt(s.speed_bucket_median_tps,1)} / 对照 ${fmt(s.peer_speed_median_tps,1)} · 比值 ${percent(s.speed_ratio)} · ${fmt(s.speed_peer_count)} 个对照号</small>`:''}
         <small>${s.reasons.map(esc).join(' · ')}</small></div>`;
     }).join('');
@@ -143,7 +147,7 @@
       <small>近 24 小时失败率 · 每 6 小时一段，从早到晚　${data.review.daily_ready?pair(r.trend,w=>rate(w.failed,w.total)):'数据未完整同步'}</small>
       <h3>两个完整窗口</h3><div class="q-pair">${windowBoxes || '尚无完整数据'}</div>
       <h3>分组与模型</h3><div class="q-pair">${groups || '分组不可见'}</div>
-      <h3>速度依据 · 最近 72 小时</h3>${speeds || '暂无可测样本'}
+      <h3>速度依据 · ${recent}</h3>${speeds || '暂无可测样本'}
     </td></tr>`;
   }
   function render() {

@@ -156,6 +156,48 @@ class UsageTests(unittest.TestCase):
         with self.assertRaises(usage.Unavailable):
             usage.report({"range": ["24h"]}, self.store, self.fail, scoped=True)
 
+    def test_moved_account_needs_exact_fresh_stock_usage_and_current_directory(self):
+        now = datetime.now(usage.BEIJING)
+        self.store.source_cursors["usage"] = now.timestamp()
+        self.store.usage_history_before = now - timedelta(hours=25)
+        self.store.value["sources"]["usage"]["state"] = "ok"
+        self.store.group_names["7"] = "Previous"
+        old = dict(id=12, account_id=1, group_id=7, account={"id":1, "name":"sensitive"}, group={"id":7},
+                   created_at=(now-timedelta(seconds=2)).isoformat(), input_tokens=1, output_tokens=2,
+                   cache_creation_tokens=0, cache_read_tokens=0, actual_cost=2, total_cost=2, model="before")
+        current = dict(old, id=13, group_id=4, group={"id":4}, actual_cost=1, model="current",
+                       created_at=(now-timedelta(seconds=1)).isoformat())
+        def report(**extra):
+            return usage.report({"range":["24h"], **extra}, self.store, self.fail, scoped=True,
+                                confirm_history=app.confirm_usage_history)
+        def load(first):
+            self.store.value["usage_logs"] = list(map(app.normalize_usage, [current, first]))
+        with patch.object(app, "BASE_URL", "https://example.invalid"), \
+                patch.object(app.Client, "get") as get:
+            for hidden in (dict(old, group=None), dict(old, account=None), dict(old, group={"id":4})):
+                load(hidden)
+                self.assertEqual(report()["summary"]["actual_cost"], 1)
+            get.assert_not_called()
+            load(old)
+            get.return_value = {"items":[current, old]}
+            result = report()
+            self.assertEqual(result["summary"]["requests"], 2)
+            self.assertEqual(result["summary"]["actual_cost"], 3)
+            self.assertEqual(sum(r["actual_cost"] for r in result["groups"]), 3)
+            self.assertEqual(sum(r["actual_cost"] for r in result["trend"]), 3)
+            self.assertNotIn("sensitive", json.dumps(result))
+            self.assertEqual(report(account_id=["1"])["accounts"][0]["actual_cost"], 3)
+            for fresh in ([], [dict(old, account=None)], [dict(old, actual_cost=42)], [dict(old,id=10)]):
+                get.return_value = {"items":fresh}
+                with self.assertRaises(usage.Unavailable):
+                    report()
+            def revoke(*a, **kw):
+                self.store.value["group_stats"]["account_ids_by_group"] = {}
+                return {"items":[old]}
+            get.side_effect = revoke
+            with self.assertRaises(usage.Unavailable):
+                report()
+
     def test_reject_bad_pages_before_accepting_partial_or_empty_data(self):
         now = datetime.now(usage.BEIJING)
         client = app.Client("https://example.invalid", "")

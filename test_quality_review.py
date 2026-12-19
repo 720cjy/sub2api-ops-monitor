@@ -62,6 +62,24 @@ class RecommendationTests(unittest.TestCase):
             w.cells.pop(("1", ("20", *SCOPE[1:])), None)
             w.cells["1", SCOPE] = sample()
 
+    def test_custom_key_needs_consistent_stock_relations_per_account(self):
+        full = dict(id=1, group_ids=[19, 20], groups=[{"id":20},{"id":19}],
+                    account_groups=[{"group_id":19,"account_id":1},{"group_id":20,"account_id":1}])
+        def check(row, stock=True):
+            data = qs.directory({"1":row, "2":{"id":2,"group_ids":[19]}}, {}, complete=False,
+                                stock_projection=stock, now=NOW, available=app.candidate_available,
+                                groups=app.group_ids_for, models=app.explicit_models)
+            self.assertFalse(data["2"]["complete"])
+            return data["1"]["complete"]
+        self.assertTrue(check(full))
+        self.assertFalse(check(full, False))
+        for field in ("group_ids", "account_groups", "groups"):
+            self.assertFalse(check({k:v for k,v in full.items() if k!=field}))
+        for bad in (dict(group_ids=[19,19]), dict(groups=[{"id":20}]),
+                    dict(account_groups=[{"group_id":19},{"group_id":20,"account_id":2}]),
+                    dict(groups=None), dict(group_ids=[])):
+            self.assertFalse(check({**full, **bad}))
+
     def test_only_bad_group_after_two_windows(self):
         r = self.result()
         self.assertEqual(r["action"], "复核移组")
