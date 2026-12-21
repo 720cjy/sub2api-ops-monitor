@@ -1,4 +1,5 @@
 import copy
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -11,9 +12,10 @@ import account_tuning
 import app
 
 H, D = policy.HOUR, policy.DAY
+MESSAGE = "Our servers are currently overloaded. Please try again later."
 
 
-def ev(t, kind="503", ref=None):
+def ev(t, kind=policy.BREAKER_HIT, ref=None):
     return (t, ref or kind+str(t), kind)
 
 
@@ -36,6 +38,11 @@ class Rules(unittest.TestCase):
             self.assertNotIn("rest", n)
         old = dict(policy.fresh(0), deferred=dict(kind="tps", at=10))
         self.assertNotIn("rest", policy.advance(old,4,[],20)[0])
+
+    def test_status_only_event_is_not_a_breaker_hit(self):
+        node, priority, _ = policy.advance(policy.fresh(0), 2, [ev(1, "503")], 2)
+        self.assertNotIn("rest", node)
+        self.assertEqual(priority, 2)
 
     def test_503_wins_even_if_the_same_poll_would_change_priority(self):
         n, p, _ = policy.advance(policy.fresh(0), 1, [ev(4)], 5, dict(behind=2))
@@ -131,10 +138,10 @@ class Collector(unittest.TestCase):
         row = dict(id=1, group_id=19, account_id=8, created_at=self.ts.isoformat())
         self.detail = dict(row, upstream_errors=[
             dict(account_id=7, at_unix_ms=int(1000*self.at), upstream_status_code=503,
-                 message="Our servers are currently overloaded"),
+                 message=MESSAGE),
             dict(account_id=7, at_unix_ms=int(1000*self.at)+2, upstream_status_code=503,
-                 message="server_is_overloaded"),
-            dict(account_id=8, upstream_status_code=503, message="bad gateway"),
+                 message=MESSAGE),
+            dict(account_id=8, upstream_status_code=503, message=MESSAGE),
             dict(account_id=8, upstream_status_code=502, message="server_is_overloaded")])
         self.data = {policy.ERRORS:[row]}
     def read(self,path,params=None):
@@ -145,17 +152,53 @@ class Collector(unittest.TestCase):
     def sample(self):
         return policy.collect(self.read,self.at,self.at+60,{7:self.at,8:self.at},{19})
 
-    def test_count_parent_once_and_any_503_without_usage(self):
+    def test_count_parent_once_per_matching_attempt_account_without_usage(self):
         sample = self.sample()
-        self.assertEqual([x[2] for x in sample[7]],["503"])
-        self.assertEqual([x[2] for x in sample[8]],["503"])
+        self.assertEqual([x[2] for x in sample[7]],[policy.BREAKER_HIT])
+        self.assertEqual([x[2] for x in sample[8]],[policy.BREAKER_HIT])
         self.assertFalse(policy.collect(self.read,self.at,self.at+60,{8:self.at},{20}))
 
-    def test_gateway_code_and_error_words_do_not_trigger(self):
-        self.detail.update(upstream_errors=[], status_code=503, message="overload")
+    def test_status_and_exact_text_must_belong_to_the_same_attempt(self):
+        self.detail.update(status_code=503, upstream_status_code=503, upstream_error_message=MESSAGE,
+                           upstream_errors=[
+                               dict(account_id=7, upstream_status_code=503, message="unavailable"),
+                               dict(account_id=7, upstream_status_code=502, message=MESSAGE),
+                               dict(account_id=8, upstream_status_code=429, message=MESSAGE),
+                               dict(account_id=8, status_code=503, message=MESSAGE)])
         self.assertFalse(self.sample())
-        self.detail.update(upstream_status_code=503)
+        self.detail["upstream_errors"].append(dict(account_id=8, upstream_status_code=503, message=MESSAGE))
         self.assertEqual(list(self.sample()), [8])
+
+    def test_plain_503_code_marker_or_partial_message_is_not_enough(self):
+        for text in (None, "", "server_is_overloaded", "Our servers are currently overloaded",
+                     MESSAGE[:-1], MESSAGE.lower(), "not " + MESSAGE, MESSAGE + " extra",
+                     json.dumps({"metadata":{"message":MESSAGE}}), '{"error":', 503):
+            with self.subTest(text=text):
+                self.detail["upstream_errors"] = [dict(account_id=7, upstream_status_code=503, message=text)]
+                self.assertFalse(self.sample())
+
+    def test_structured_error_and_outer_whitespace(self):
+        for field, value in [("message","  " + MESSAGE + "\n"), ("detail",MESSAGE),
+                             ("upstream_response_body",json.dumps({"error":{"message":MESSAGE}})),
+                             ("detail",json.dumps({"message":MESSAGE})),
+                             ("upstream_response_body",{"error":{"message":MESSAGE}})]:
+            with self.subTest(field=field):
+                event = dict(account_id=7, upstream_status_code="503", **{field:value})
+                self.detail["upstream_errors"] = json.dumps([event])
+                self.assertEqual(list(self.sample()), [7])
+
+    def test_gateway_status_or_message_cannot_replace_upstream_fields(self):
+        self.detail.update(upstream_errors=[], status_code=503, message=MESSAGE, upstream_error_message=MESSAGE)
+        self.assertFalse(self.sample())
+        self.detail.update(upstream_status_code=503, upstream_error_message="bad gateway")
+        self.assertFalse(self.sample())
+        self.detail.update(upstream_error_message=MESSAGE)
+        self.assertEqual(list(self.sample()), [8])
+
+    def test_historical_overload_rate_still_uses_its_existing_markers(self):
+        self.detail["upstream_errors"] = [dict(account_id=7,upstream_status_code=503,message="server_is_overloaded")]
+        self.assertTrue(account_monitor._failed_attempts(self.detail, 0, self.at+1)[0][1])
+        self.assertFalse(self.sample())
 
     def test_invalid_detail_cannot_be_coerced_to_a_write(self):
         for changes in (dict(account_id=True), dict(account_id=7.9),
@@ -399,6 +442,30 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.writes),1)
         self.cycle()
         self.assertEqual(len(self.writes),2)
+
+    def test_unverified_old_503_queue_cannot_remove_after_upgrade(self):
+        state=self.tuner.read()
+        state["event_policy"]["1"]["deferred"]=dict(kind="upstream503",at=self.tm,seconds=72*H,groups=[19])
+        state["accounts"]["1"]=dict(waiting_503=True,reason="503 移组等待复核 · 备用容量不足")
+        self.tuner.save(state)
+        self.cycle()
+        self.assertFalse(self.writes)
+        self.assertNotIn("deferred",self.node())
+        summary=self.tuner.read()["accounts"]["1"]
+        self.assertFalse(summary["waiting_503"])
+        self.assertNotIn("等待复核",summary.get("reason",""))
+        self.cycle(ev(self.tm+1))
+        self.assertEqual(self.writes,[{"group_ids":[]}])
+
+    def test_existing_503_rest_keeps_its_original_return_deadline(self):
+        self.cycle(ev(self.tm+1))
+        state=self.tuner.read()
+        state["event_policy"]["1"]["rest"]["kind"]="upstream503"
+        self.tuner.save(state)
+        self.cycle(wait=72*H-1)
+        self.assertEqual(self.writes,[{"group_ids":[]}])
+        self.cycle(wait=1)
+        self.assertEqual(self.writes[-1],{"group_ids":[19]})
 
     def test_unknown_removal_defers_and_rechecks(self):
         state=self.tuner.read()

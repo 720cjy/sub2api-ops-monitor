@@ -79,10 +79,10 @@
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">优先级调整日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules">
 <div class="head"><div><h2>首字调度与 503 独立熔断</h2>
-<p>仅对核验后选定的账号生效，并发不变。约每 10 秒检查一次，首次上游 503 即尝试移组，多个账号可同时静置。每次移组前逐模型核对备用容量。</p>
+<p>仅对核验后选定的账号生效，并发不变。约每 10 秒检查一次，首次同时命中状态码和完整过载文案即尝试移组，多个账号可同时静置。每次移组前逐模型核对备用容量。</p>
 <p>首字按同模型、服务档位和推理强度分开统计，取一小时内最近 10 条有效流式请求。至少 3 个其他账号共 30 条同类请求才作比较。</p></div></div>
 <div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复或保护</th></tr></thead><tbody>
-<tr><td>首次可归属的上游 503</td><td>立即移组，回读确认后静置 72 小时</td><td>到期自动恢复原组，保留优先级与并发。容量不足等待复核</td></tr>
+<tr><td>同一次上游尝试返回 503，且报错文案为<br><strong id="breaker-message">Our servers are currently overloaded. Please try again later.</strong></td><td>立即移组，回读确认后静置 72 小时</td><td>到期自动恢复原组，保留优先级与并发。容量不足等待复核</td></tr>
 <tr><td>至少两类各有 5/10 条首字超 5 秒</td><td>1 档降至 2 档</td><td>每类慢率须比同类高至少 15 个百分点，单类异常只提醒</td></tr>
 <tr><td>至少两类各有 7/10 条首字超 5 秒</td><td>2 档降至 3 档</td><td>同样要求落后同类，每类需至少 5 条新样本</td></tr>
 <tr><td>样本满 10 条的每类请求均至多 2 条慢，慢率差低于 15 个百分点</td><td>恢复一档，最高 1 档</td><td>每类至少 5 条新样本。无流量不升档</td></tr>
@@ -241,7 +241,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ?
     (tuning.active === false ? '调参任务待命 · 自动写入已暂停' : '自动调参已启用') :
     tuning.running === false ? '自动调参已暂停' : '自动调参未就绪'];
-  status.push('首字调档 · TPS 仅预警 · 503 移组 72 小时 · 并发不变');
+  status.push('首字调档 · TPS 仅预警 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
   if (ready) {
     status.push('分组 '+tuning.group_id+(tuning.pilot_id ? ' · 账号 #'+tuning.pilot_id : ' · 仅选一个账号'));
     status.push(tuning.checking ? '正在核验，留意回组记录' : tuning.verified_at ?
@@ -301,7 +301,7 @@ async function submitPilot(verify) {
   }
   const subject = '分组 '+tuning.group_id+' 的账号 #'+(verify ? account_id : tuning.members.join('、#'));
   const message = verify ? '将锁定'+subject+'，真实移出并立即自动加回原组。短时间内无法接单。不改并发或优先级，核验后保持暂停。确认核验？' :
-    running ? '仅对'+subject+'开启首字调度。TPS 只预警，首次可归属的上游 503 即移组 72 小时，到期自动回组。可能同时静置多个账号，并发不变。确认开启？' :
+    running ? '仅对'+subject+'开启首字调度。TPS 只预警，同一次上游尝试返回 503 且报错文案为“'+$('breaker-message').textContent+'”时，首次即移组 72 小时，到期自动回组。可能同时静置多个账号，并发不变。确认开启？' :
     '暂停'+subject+' 的自动调参也会暂停到期恢复。确认暂停？';
   if (!confirm(message)) return;
   const body = {account_id, version:tuning.version, ...(verify ? {group_id:tuning.group_id} : {running,members:tuning.members})};

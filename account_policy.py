@@ -12,6 +12,8 @@ import account_monitor
 HOUR = 3600
 DAY = 24 * HOUR
 POLICY = "ttft_503"
+# Never reuse v0.1.22's status-only deferred removals as proof of overload.
+BREAKER_HIT = "503_exact_overload"
 POLL = 10
 OVERLAP = 60
 LAG = 0
@@ -53,7 +55,7 @@ def pages(read, path, params):
 
 
 def collect(read, start, end, pilot, groups):
-    """Only an attributable upstream attempt counts. No text match or usage dependency."""
+    """Require both status and the complete overload message on one attributable upstream attempt."""
     result = defaultdict(list)
     lo, hi = [datetime.fromtimestamp(s, timezone.utc) for s in (start, end)]
     params = dict(start_time=lo.isoformat(), end_time=hi.isoformat(), view="all", page_size=500)
@@ -66,12 +68,14 @@ def collect(read, start, end, pilot, groups):
                 or stamp(detail["created_at"]) != logged):
             raise ValueError("upstream detail mismatch")
         hits = {}
-        for (account, at, status, _), _ in account_monitor._failed_attempts(detail, 0, float("inf"), strict=True):
+        attempts = account_monitor._failed_attempts(detail, 0, float("inf"), for_breaker=True)
+        for (account, at, status, _), matched in attempts:
             aid = int(account)
-            if status == 503 and aid in pilot and logged >= pilot[aid] - OVERLAP and at < end:
+            if (status == 503 and matched and aid in pilot
+                    and logged >= pilot[aid] - OVERLAP and at < end):
                 hits[aid] = max(at, hits.get(aid, at))
         for aid, at in hits.items():
-            result[aid].append((at, "e"+str(row["id"]), "503"))
+            result[aid].append((at, "e"+str(row["id"]), BREAKER_HIT))
     return result
 
 
@@ -164,23 +168,27 @@ def priority_step(priority, score):
     return priority, ""
 
 
+def pending_overload(node):
+    return node.get("deferred", {}).get("kind") == BREAKER_HIT
+
+
 def advance(previous, priority, events, end, score=None):
     node = deepcopy(previous)
     if "rest" in node or end <= node["cursor"]:
         return node, priority, ""
     node["cursor"] = end
     node["seen"] = {k: v for k, v in node["seen"].items() if v >= end - OVERLAP}
-    deferred = node.pop("deferred", None)
-    hit = deferred["at"] if deferred and deferred.get("kind") == "upstream503" else None
+    hit = node["deferred"]["at"] if pending_overload(node) else None
+    node.pop("deferred", None)
     for at, ref, kind in events:
-        if kind != "503" or ref in node["seen"] or not node["since"] <= at < end:
+        if kind != BREAKER_HIT or ref in node["seen"] or not node["since"] <= at < end:
             continue
         node["seen"][ref] = end
         hit = at if hit is None else max(at, hit)
     if hit is not None:
-        node["rest"] = dict(kind="upstream503", seconds=72*HOUR, at=hit)
+        node["rest"] = dict(kind=BREAKER_HIT, seconds=72*HOUR, at=hit)
         node.pop("score", None)
-        return node, priority, "首次命中账号上游 503，移组静置 72 小时"
+        return node, priority, "上游 503 与指定过载文案同时命中，移组静置 72 小时"
     if score is not None:
         node["score"] = score
         priority, reason = priority_step(priority, score)
@@ -195,6 +203,8 @@ def active(state):
 def checkpoint(tuner, state, aid, node, reason="", event=None):
     state.setdefault("event_policy", {})[str(aid)] = node
     summary = state["accounts"].setdefault(str(aid), {})
+    if not reason and summary.get("waiting_503") and "deferred" not in node:
+        summary.pop("reason", None)
     if reason:
         summary.update(reason=reason, pending="intent" in node)
         for key in ("decision", "sample", "previous", "target"):
@@ -204,7 +214,7 @@ def checkpoint(tuner, state, aid, node, reason="", event=None):
     summary["rest_until"] = node.get("rest", {}).get("until")
     if node.get("score"):
         summary["score"] = node["score"]
-    summary["waiting_503"] = "deferred" in node
+    summary["waiting_503"] = pending_overload(node)
     tuner.save(state, event=event)
 
 
@@ -259,7 +269,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
     if not verify and not resting and end <= node["cursor"]:
         return ""
     actionable = score and (score["behind"] >= 2 or (score["full"] and score["full"] == score["healthy"]))
-    if not resting and not verify and not events and not node.get("deferred") and not actionable:
+    if not resting and not verify and not events and not pending_overload(node) and not actionable:
         # A clean breaker poll or a warning needs no account-detail reads.
         planned, _, _ = advance(node, 1, (), end, score)
         checkpoint(tuner, state, aid, planned, "")

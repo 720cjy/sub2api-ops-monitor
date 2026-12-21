@@ -978,7 +978,29 @@ def _cache_stats(opener, base, key, end):
     raise RuntimeError('用量日志分页超过上限')
 
 
-def _failed_attempts(detail, start, end, *, strict=False):
+BREAKER_MESSAGE = 'Our servers are currently overloaded. Please try again later.'
+
+
+def _breaker_message(value):
+    """Match only the complete upstream message, never unrelated JSON fields or codes."""
+    if isinstance(value, str):
+        value = value.strip()
+        if value == BREAKER_MESSAGE:
+            return True
+        if not value.startswith('{'):
+            return False
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return False
+    if not isinstance(value, dict):
+        return False
+    error = value.get('error')
+    message = error.get('message') if isinstance(error, dict) else value.get('message')
+    return isinstance(message, str) and message.strip() == BREAKER_MESSAGE
+
+
+def _failed_attempts(detail, start, end, *, for_breaker=False):
     """Extract only attributable attempts; gateway status is not the upstream status."""
     events = detail.get('upstream_errors')
     if isinstance(events, str) and events:
@@ -999,7 +1021,7 @@ def _failed_attempts(detail, start, end, *, strict=False):
     for position, event in enumerate(events):
         if not isinstance(event, dict):
             raise ValueError('上游尝试日志格式无效')
-        if strict:
+        if for_breaker:
             # Never coerce booleans or fractional IDs/status codes into account actions.
             for field in ('account_id', 'upstream_status_code', 'at_unix_ms'):
                 raw = event.get(field)
@@ -1021,11 +1043,15 @@ def _failed_attempts(detail, start, end, *, strict=False):
         if not identity or not event_ms:
             identity = (int(detail['id']), position)
         event_key = (str(account), stamp, status, identity)
-        overload = not strict and status == 503 and any(
-            marker in (event.get(field) or '').lower()
-            for field in ('message', 'detail', 'upstream_response_body')
-            for marker in OVERLOAD_MARKERS
-        )
+        overload = False
+        if status == 503:
+            fields = (event.get(key) for key in ('message', 'detail', 'upstream_response_body'))
+            if for_breaker:
+                overload = any(_breaker_message(value) for value in fields)
+            else:
+                # Keep the existing, broader 24h reference metric separate from account writes.
+                overload = any(marker in value.lower() for value in fields if isinstance(value, str)
+                               for marker in OVERLOAD_MARKERS)
         attempts.append((event_key, overload))
     return attempts
 

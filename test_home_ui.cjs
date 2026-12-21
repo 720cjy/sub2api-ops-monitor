@@ -78,7 +78,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.doesNotMatch(html, /api\/rotation\/(settings|toggle)/);
   assert.doesNotMatch(html, /并发与优先级|并发和优先级|window-rules/);
   vm.runInContext("renderTuningStatus({enabled:true, waiting:'等待完整采样'})", context);
-  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 移组 72 小时.*并发不变.*等待完整采样/);
+  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 \+ 指定过载文案才移组 72 小时.*并发不变.*等待完整采样/);
   get('timeline-select').value = '6';
   const onChange = select.match(/onchange="([^"]+)"/)[1];
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
@@ -138,7 +138,9 @@ test('the home page opens today’s request logs and still switches tabs and dat
   };
   vm.runInContext("renderTuningStatus({enabled:true, policy:'ttft_503'})", context);
   assert.equal(get('tuning-toggle').disabled, true);
-  assert.match(html, /首次可归属的上游 503/);
+  assert.match(html, /同一次上游尝试返回 503，且报错文案为/);
+  assert.ok(html.includes('<strong id="breaker-message">Our servers are currently overloaded. Please try again later.</strong>'));
+  assert.ok(html.includes("$('breaker-message').textContent"));
   assert.match(html, /可能同时静置多个账号，并发不变/);
   assert.doesNotMatch(html, /移组 1 小时|24 小时内再报|最多静置一个/);
   const pilot = {enabled:true, policy:'ttft_503', running:false, can_control:true,
@@ -152,7 +154,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('pilot-verify').disabled, true);
   assert.equal(get('pilot-account').disabled, true);
   assert.equal(get('tuning-toggle').disabled, false);
-  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 移组 72 小时.*分组 19.*#11.*移组恢复已核验/);
+  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 \+ 指定过载文案才移组 72 小时.*分组 19.*#11.*移组恢复已核验/);
   vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1})', context);
   assert.equal(get('pilot-scope').disabled, false);
   assert.equal(vm.runInContext('nextBatch([11],[1,2,3,11]).join()',context),'1,2,11');

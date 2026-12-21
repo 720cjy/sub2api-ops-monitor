@@ -2773,12 +2773,13 @@ def event_cycle(stamp):
         return waiting or ("" if pending else "等待首个完整采样区间")
     events = policy_logs(cursors, end, cancel=tuning_wakeup)
     # Two failing members must never count as each other's backup.
-    excluded_backups.update(str(i) for i in cursors if events.get(i) or nodes[str(i)].get("deferred"))
+    excluded_backups.update(str(i) for i in cursors
+                            if events.get(i) or account_policy.pending_overload(nodes[str(i)]))
     # Prioritize every detected breaker before attempting a single TTFT adjustment.
     regular = {}
     for member in cursors:
         node = nodes[str(member)]
-        if events.get(member) or node.get("deferred"):
+        if events.get(member) or account_policy.pending_overload(node):
             error = evaluate(member, events.get(member, ()))
             waiting = waiting or error
         else:
