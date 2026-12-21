@@ -690,7 +690,7 @@ function tuningSummary(account) {
   const policy = tuning.rest_until ? '静置至 '+sampleFormatter.format(tuning.rest_until*1000) :
     tuning.slow_count != null ? '本轮低速 '+tuning.slow_count+' 笔' : '';
   const watch = tuning.watch_until*1000 > Date.now() ? '503 观察至 '+sampleFormatter.format(tuning.watch_until*1000) : '';
-  const reason = [tuning.reason, tuning.notice, policy, watch].filter(Boolean).join(' · ');
+  const reason = [tuning.selected === false ? '候选 · 未参与' : '', tuning.reason, tuning.notice, policy, watch].filter(Boolean).join(' · ');
   const at = tuning.changed_at ? ' · '+sampleFormatter.format(tuning.changed_at * 1000) : '';
   const status = '<small class="tuning-status">'+esc((current ? '并发 '+current.concurrency+' · 优先级 '+current.priority+source+' · ' : '')+
     (reason || '等待自动调参')+change+at+stats)+'</small>';

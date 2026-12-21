@@ -98,17 +98,19 @@ class TuningTests(unittest.TestCase):
         self.verify_trial(dict(HEALTHY_GROUP, failures=100))
         self.backend.write.assert_called_once()
         self.assertEqual(self.tuner.read()["trial"]["phase"], "observing")
+        self.enterContext(patch.object(app,"policy_control_available",return_value=True))
         def toggle(*_):
             self.assertTrue(self.tuner.set_running(False, 2, "b"))
             self.assertTrue(self.tuner.set_running(True, 3, "b"))
             return {}
         with (patch.object(app, "account_tuner", self.tuner), patch.object(self.tuner, "step") as step,
               patch.object(app, "tuning_group_samples", side_effect=toggle) as collect):
-            self.assertEqual(app.tuning_cycle(self.clock), "已暂停")
+            self.assertIn("已暂停", app.tuning_cycle(self.clock))
             collect.assert_not_called()
             self.assertFalse(self.tuner.set_running(True, 0, "a"))
             self.assertTrue(self.tuner.set_running(True, 1, "a"))
-            self.assertIn("放弃", app.tuning_cycle(self.clock))
+            self.assertIn("已暂停", app.tuning_cycle(self.clock))
+            collect.assert_not_called()
             step.assert_not_called()
 
     def test_resume_after_observation_timeout_requires_review_instead_of_stale_rollback(self):
@@ -264,6 +266,7 @@ class TuningTests(unittest.TestCase):
     def test_sampling_error_retries_then_updates_health(self):
         class StopLoop(Exception):
             pass
+        self.enterContext(patch.object(app,"policy_control_available",return_value=True))
         statuses = []
         def wait(_):
             statuses.append(app.store.health()["tuning"])
@@ -322,7 +325,7 @@ class TuningTests(unittest.TestCase):
              patch.object(account_monitor, "_DailyOverloadReader", side_effect=readers) as make_reader, \
              patch.object(account_monitor, "tuning_attempts", return_value={}):
             with self.assertRaisesRegex(app.TuningSampleError, "超过 50000"):
-                app.tuning_cycle(self.clock)
+                app.tuning_group_samples(self.clock, app.TUNING_GROUPS)
         self.assertEqual(make_reader.call_count, 2)
         tuner.step.assert_not_called()
 
@@ -345,7 +348,7 @@ class TuningTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "分页不完整"):
                 app.tuning_group_samples(self.end, self.groups)
 
-    def test_write_path_only_sends_concurrency_and_priority_and_requires_model_backup(self):
+    def test_old_writes_always_blocked_and_model_backup_required(self):
         def row(account_id, model):
             return {"id": account_id, "type": "oauth", "platform": "openai",
                     "group_ids": [19], "schedulable": True, "status": "active",
@@ -368,14 +371,14 @@ class TuningTests(unittest.TestCase):
         for extra in ({"group_ids": []}, {"schedulable": False}):
             with self.subTest(extra=extra), self.assertRaises(app.APIError):
                 backend.write(21, {**desired, **extra})
-        backend.write(21, desired)
-        client.put.assert_called_once_with("/api/v1/admin/accounts/21", desired)
-        backend.write(21, {"priority": 3})
-        client.put.assert_called_with("/api/v1/admin/accounts/21", {"priority": 3})
+        for change in (desired, {"priority": 3}, {"concurrency": 2}):
+            with self.assertRaises(app.APIError):
+                backend.write(21, change)
+        client.put.assert_not_called()
 
 
 class TuningHttpTests(unittest.TestCase):
-    def test_background_cycle_applies_one_tuning_write_to_synthetic_upstream(self):
+    def test_legacy_windows_cannot_activate_unverified_pilot(self):
         import json
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
@@ -442,7 +445,8 @@ class TuningHttpTests(unittest.TestCase):
             ledger = account_monitor.ResetCardActions(Path(directory) / "state.sqlite3", url)
             tuner = tuning.Tuning(ledger)
             try:
-                with (patch.object(app, "BASE_URL", url), patch.object(app, "API_KEY", "fixture-read-key"),
+                with (patch.object(app, "policy_control_available", return_value=True),
+                      patch.object(app, "BASE_URL", url), patch.object(app, "API_KEY", "fixture-read-key"),
                       patch.object(app, "TUNING_API_KEY", "adm_sc_fixture-write-key"),
                       patch.object(app, "TUNING_ACCOUNTS", frozenset({21})),
                       patch.object(app, "TUNING_GROUPS", frozenset({19})),
@@ -452,7 +456,7 @@ class TuningHttpTests(unittest.TestCase):
                       patch.object(app, "store", app.Store()),
                       patch.object(account_monitor, "_config", return_value=(url, "fixture-read-key"))):
                     app.tuning_cycle(started)
-                    self.assertEqual(writes, [])  # Writer's projection hides group 20.
+                    self.assertEqual(writes, [])
                     all_groups.remove(20)
                     end += WINDOW
                     app.tuning_cycle(started + WINDOW)
@@ -460,6 +464,5 @@ class TuningHttpTests(unittest.TestCase):
             finally:
                 upstream.shutdown()
                 thread.join(timeout=3)
-            self.assertEqual(writes, [("/api/v1/admin/accounts/21",
-                                      {"concurrency": 6}, "adm_sc_fixture-write-key")])
-            self.assertEqual(tuner.read()["trial"]["phase"], "observing")
+            self.assertEqual(writes, [])
+            self.assertIsNone(tuner.read()["trial"])
