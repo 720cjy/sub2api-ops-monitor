@@ -59,11 +59,9 @@ schedule_journal = account_monitor.ScheduleJournal(reset_card_actions)
 account_tuner = account_tuning.Tuning(reset_card_actions)
 tuning_write_lock = threading.Lock()
 tuning_wakeup = threading.Event()
-TUNING_POLICY = os.getenv("OPS_ACCOUNT_TUNING_POLICY", "windows").strip()
-EVENT_POLICY = TUNING_POLICY == "overload_tps"
-MAX_RESTING = int(os.getenv("OPS_ACCOUNT_TUNING_MAX_RESTING", "1")) if EVENT_POLICY else 1
-if not 1 <= MAX_RESTING <= 16:
-    raise ValueError("OPS_ACCOUNT_TUNING_MAX_RESTING 必须在 1 至 16 之间")
+# Single-account pilot. No mode selector or extra deployment grants.
+TUNING_POLICY = "overload_tps"
+MAX_RESTING = 1
 TUNING_ENABLED = ACCOUNT_MONITOR_ENABLED and account_tuning.configured()
 TUNING_ACCOUNTS = account_tuning.ids("OPS_ACCOUNT_TUNING_ACCOUNT_IDS", 16) if TUNING_ENABLED else frozenset()
 TUNING_GROUPS = account_tuning.ids("OPS_ACCOUNT_TUNING_GROUP_IDS", 8) if TUNING_ENABLED else frozenset()
@@ -75,7 +73,7 @@ AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
 membership_key = TUNING_MEMBERSHIP_KEY or API_KEY
-TUNING_READY = bool(TUNING_POLICY in ("windows", "overload_tps") and TUNING_ACCOUNTS and TUNING_GROUPS and TUNING_API_KEY.startswith("adm_sc_")
+TUNING_READY = bool(TUNING_ACCOUNTS and TUNING_GROUPS and TUNING_API_KEY.startswith("adm_sc_")
                     and membership_key and not membership_key.startswith("adm_sc_"))
 POLL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "30")))
 PAGE_SIZE = max(10, min(500, int(os.getenv("OPS_PAGE_SIZE", "500"))))
@@ -131,7 +129,7 @@ def can_schedule_accounts(actor: str) -> bool:
 
 def policy_control_available():
     # A pilot able to remove memberships must also have an authorized stop control.
-    return not EVENT_POLICY or any(can_schedule_accounts(actor) for actor in SCHEDULING_OPERATORS)
+    return any(actor != "@local" and can_schedule_accounts(actor) for actor in SCHEDULING_OPERATORS)
 
 
 def priority_distribution(accounts):
@@ -1682,10 +1680,8 @@ class Store:
             tag = self._tag(start, end)
         out["window"] = {"start": start, "end": end, "retained_after": time.time() - DATA_RETENTION_HOURS * 3600}
         out["rotation"] = self.rotation.snapshot()
-        out["tuning"] = {"enabled": TUNING_ENABLED, "policy": TUNING_POLICY if TUNING_POLICY in ("windows", "overload_tps") else "unknown",
+        out["tuning"] = {"enabled": TUNING_ENABLED, "policy": TUNING_POLICY, "max_resting": MAX_RESTING,
                          **(tuning_status if TUNING_ENABLED else {})}
-        if EVENT_POLICY:
-            out["tuning"]["max_resting"] = MAX_RESTING
         return tag, sanitize(out)
 
     def quality_snapshot(self, *, review=False) -> dict[str, Any]:
@@ -2279,13 +2275,8 @@ class TuningBackend:
         return False
 
     def write(self, account_id, desired):
-        minimum = {"concurrency": 1, "priority": 0}
-        if not desired or any(key not in minimum or type(value) is not int or value < minimum[key]
-                              for key, value in desired.items()):
-            raise APIError("自动调参仅接受有效的并发和优先级")
-        response = self.client.put(account_tuning.ACCOUNT_PATH + str(account_id), desired)
-        if isinstance(response, dict) and response.get("code") not in (None, 0, 200):
-            raise APIError("主站拒绝账号调参")
+        # Historic trial records are available for review only, never auto-rollback.
+        raise APIError("双窗口调参已停用，不允许写入")
 
 
 TUNING_GROUP_LOG_LIMIT = 50_000
@@ -2395,6 +2386,11 @@ class EventBackend(TuningBackend):
                        or r.get("schedulable") is not True for r in (row, full))
                 or not self.full_groups_match(aid, row, full=full, allow_empty=bool(resting) or ungrouped)):
             return None
+        # Sub2API recreates group bindings with one-based ranks. Do not drop custom ranks.
+        links = full.get("account_groups") or []
+        if any(not isinstance(link, dict) or type(link.get("priority")) is not int
+               or link["priority"] != 1 for link in links):
+            return None
         members = sorted(group_ids_for(full))
         if ungrouped:
             if members:
@@ -2415,7 +2411,7 @@ class EventBackend(TuningBackend):
         if before["groups"] and (not after["groups"] or after["priority"] > before["priority"]):
             target = read_account(self.membership_reader, str(aid))
             if sorted(group_ids_for(target)) != before["groups"] or not self.backups(
-                    aid, target, minimum=max(MIN_GROUP_CAPACITY, MIN_GROUP_MODEL_CAPACITY),
+                    aid, target, minimum=max(2, MIN_GROUP_CAPACITY, MIN_GROUP_MODEL_CAPACITY),
                     detail_reader=self.membership_reader):
                 return False
         if not before["groups"]:
@@ -2423,6 +2419,15 @@ class EventBackend(TuningBackend):
         return self.matches(aid, before)
 
     def apply(self, aid, before, after):
+        state = account_tuner.read()
+        pilot = state.get("pilot", {})
+        pending = state.get("event_policy", {}).get(str(aid), {}).get("intent", {})
+        if (not pilot_matches(pilot, aid) or not (pilot.get("checking") or
+                (pilot.get("verified_at") and state.get("paused") is False))
+                or pending.get("expected") != after or pending.get("before") != before
+                or before["concurrency"] != after["concurrency"]
+                or (before["groups"] or after["groups"]) != [pilot["group"]]):
+            raise APIError("写入未绑定单账号试点或操作记录")
         if (aid not in TUNING_ACCOUNTS or not TUNING_API_KEY.startswith("adm_sc_")
                 or not account_policy.positive(after["priority"]) or after["priority"] > 4):
             raise APIError("无效策略范围")
@@ -2442,106 +2447,157 @@ class EventBackend(TuningBackend):
             raise APIError("主站拒绝策略写入")
 
 
+def writer_ref():
+    # Only the opaque public record ID is used for the operator's scope check.
+    match = re.fullmatch(r"adm_sc_([0-9a-f]{24})_[0-9a-f]{64}", TUNING_API_KEY)
+    return hashlib.sha256(match[1].encode()).hexdigest()[:12] if match else ""
+
+
+def pilot_matches(pilot, aid):
+    return (account_policy.positive(aid) and aid in TUNING_ACCOUNTS and pilot.get("id") == aid
+            and TUNING_GROUPS == {pilot.get("group")} and bool(writer_ref())
+            and pilot.get("writer") == writer_ref())
+
+
+def pilot_logs(aid, start, end, *, cancel=None):
+    base, key = account_monitor._config()
+    reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key, cancel=cancel)
+    cursor = max(start, end - account_policy.DAY)
+    return account_policy.collect(reader.get, cursor - account_policy.OVERLAP, end,
+                                  {aid: cursor}, TUNING_GROUPS).get(aid, ())
+
+
+def finish_probe(state, backend, aid):
+    # Recovery is part of the explicitly requested round trip, not automatic tuning.
+    for _ in range(2):
+        if not state["pilot"]["checking"]:
+            return "" if state["pilot"].get("verified_at") else "核验未通过，请核对主站参数"
+        node = state["event_policy"][str(aid)]
+        if not ("rest" in node or "intent" in node):
+            return "缺少核验记录，已停止"
+        error = account_policy.process(account_tuner, state, backend, aid, (), 0, TUNING_GROUPS)
+        if error:
+            return error
+    return "" if state["pilot"].get("verified_at") else "核验待回读，请核对日志"
+
+
+def verify_pilot(aid, group, version, actor):
+    if not writer_ref() or aid not in TUNING_ACCOUNTS or TUNING_GROUPS != {group}:
+        return "仅可核验已登记的单个分组和账号"
+
+    def blocked(state):
+        pilot = state.get("pilot", {})
+        return (version != state.get("control_version", 0) or state["trial"] or account_policy.active(state)
+                or pilot.get("checking") or (pilot and not state.get("paused")) or aid in state["holds"]
+                or (pilot and pilot.get("id") != aid)
+                or (pilot.get("verified_at") and pilot_matches(pilot, aid)))
+
+    with tuning_write_lock:
+        if blocked(account_tuner.read()):
+            return "请先暂停并处理在途记录，刷新后再核验"
+    end = int(time.time()) - account_policy.LAG
+    pilot_logs(aid, end-60, end)
+    with account_tuner.ledger._account_lock("event-policy", wait=True), tuning_write_lock, store.rotation.lock:
+        state = account_tuner.read()
+        if blocked(state):
+            return "状态已变化，未核验"
+        backend = EventBackend()
+        store.rotation.ensure_storage()
+        before = backend.inspect(aid, TUNING_GROUPS)
+        if not before or before["groups"] != [group]:
+            return "账号须可调度且仅属于指定分组，检查完整成员关系和优先级"
+        row = read_account(backend.membership_reader, str(aid))
+        if (not candidate_available(row, None, backend.now()) or not explicit_models(row)
+                or any(not candidate_available(row, m, backend.now()) for m in explicit_models(row))):
+            return "账号或模型暂不可用，未执行移组"
+        # process() atomically checkpoints selection, prior membership and intent before PUT.
+        state.update(paused=True, control_version=version+1,
+                     pilot=dict(id=aid, group=group, writer=writer_ref(), original=before,
+                                operator=redact_text(actor), checking=True))
+        state.setdefault("event_policy", {}).setdefault(str(aid), account_policy.fresh(backend.now()))
+        try:
+            error = account_policy.process(account_tuner, state, backend, aid, (), 0, TUNING_GROUPS, verify=True)
+            if error:
+                return error
+            return finish_probe(state, backend, aid)
+        finally:
+            tuning_wakeup.set()
+
+
+def change_tuning(running, version, actor, aid):
+    global tuning_status
+    with tuning_write_lock:
+        state = account_tuner.read()
+        pilot = state.get("pilot", {})
+        if (pilot.get("id") != aid or not pilot.get("verified_at") or pilot.get("checking")
+                or version != state.get("control_version", 0)):
+            return "核验未通过、试点不匹配或开关版本已变化"
+        if running:
+            if (not pilot_matches(pilot, aid) or state["trial"] or aid in state["holds"]
+                    or any(k != str(aid) and ("intent" in v or "rest" in v)
+                           for k, v in state.get("event_policy", {}).items())):
+                return "试点授权已变化或仍有待核对记录"
+            node = state["event_policy"][str(aid)]
+            if "intent" in node:
+                return "请先核对未确认操作"
+            if "rest" not in node:
+                with store.rotation.lock:
+                    before = EventBackend().inspect(aid, TUNING_GROUPS)
+                if not before or before["groups"] != [pilot["group"]]:
+                    return "试点账号状态或分组已变化"
+        if not account_tuner.set_running(running, version, redact_text(actor), reset_events=True):
+            return "开关状态已变化，请刷新后核对"
+        tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样" if running else "已暂停"}
+        tuning_wakeup.set()
+        return ""
+
+
 def event_cycle(stamp):
-    # Recover first. A failed usage/error scan must not strand a previously removed account.
     if not policy_control_available():
         return "503 / TPS 策略缺少可暂停调参的授权操作员，未运行"
     end = int(stamp) - account_policy.LAG
     with tuning_write_lock:
         state = account_tuner.read()
-        if state.get("paused"):
-            return "已暂停，静置到期恢复也暂停"
+        pilot = state.get("pilot", {})
+        aid = pilot.get("id")
+        if not pilot_matches(pilot, aid):
+            return "已暂停，等待单账号移组恢复核验" if not pilot else "试点授权变化，停止写入"
         if state["trial"]:
-            return "请先用原策略完成在途试调"
-        version = state.get("control_version")
-        nodes = state.setdefault("event_policy", {})
-        for aid in TUNING_ACCOUNTS:
-            node = nodes.setdefault(str(aid), account_policy.fresh(stamp))
-            if "intent" not in node and "rest" not in node and node["cursor"] < end - account_policy.DAY:
-                # Data outside the scan budget is not evidence of good performance.
-                node.update(account_policy.fresh(end - account_policy.DAY, strike=node["strike"], watch=node["watch"]))
-        account_tuner.save(state)
-    backend = EventBackend()
-    blocked = []
-    watching = {}
-    for key, node in nodes.items():
-        aid = int(key)
-        if aid not in TUNING_ACCOUNTS:
-            if "rest" in node or "intent" in node:
-                blocked.append("移出试点的账号仍有未结记录")
-        elif "rest" not in node and "intent" not in node and aid not in state["holds"]:
-            if node["cursor"] < end:
-                watching[aid] = node["cursor"]
-
-    def step(aid, events):
-        with tuning_write_lock, store.rotation.lock:
-            live = account_tuner.read()
-            if live.get("paused") or live.get("control_version") != version or live["trial"]:
-                return "开关已变化，本轮停止"
-            if live["event_policy"].get(str(aid)) != nodes[str(aid)]:
-                return "记录已变化，下轮复核"
-            store.rotation.ensure_storage()
-            return account_policy.process(account_tuner, live, backend, aid, events, end, TUNING_GROUPS, MAX_RESTING)
-
-    def run(aid, events):
+            return "旧试调记录待核对，禁止自动回滚"
+        if pilot.get("checking"):
+            with store.rotation.lock:
+                store.rotation.ensure_storage()
+                return finish_probe(state, EventBackend(), aid) or "核验通过，自动调参已暂停"
+        if not pilot.get("verified_at") or state.get("paused") is not False:
+            return "已暂停，静置到期恢复也暂停"
+        if aid in state["holds"]:
+            return "试点账号人工暂挂"
+        version = state["control_version"]
+        node = state["event_policy"][str(aid)]
+        recovering = "rest" in node or "intent" in node
+        if not recovering and node["cursor"] >= end:
+            return "等待首个完整采样区间"
+        if not recovering and node["cursor"] < end-account_policy.DAY:
+            node.update(account_policy.fresh(end-account_policy.DAY, strike=node["strike"], watch=node["watch"]))
+            account_tuner.save(state)
+    # Waiting for logs must not delay an outstanding recovery or block the pause control.
+    events = () if recovering else pilot_logs(aid, node["cursor"], end, cancel=tuning_wakeup)
+    with tuning_write_lock, store.rotation.lock:
+        live = account_tuner.read()
+        if (live.get("paused") or live.get("control_version") != version or live["trial"]
+                or live.get("pilot") != pilot or live["event_policy"].get(str(aid)) != node):
+            return "开关或记录已变化，本轮停止"
+        store.rotation.ensure_storage()
         try:
-            reason = step(aid, events)
+            return account_policy.process(account_tuner, live, EventBackend(), aid, events,
+                                          end, TUNING_GROUPS, MAX_RESTING)
         except (APIError, CapacityDeferred):
-            reason = "账号读写未确认，检查权限及待核对记录"
-        if reason:
-            blocked.append(reason)
-
-    for aid in sorted(TUNING_ACCOUNTS):
-        node = nodes[str(aid)]
-        if "rest" in node or "intent" in node:
-            run(aid, ())
-    if watching:
-        base, key = account_monitor._config()
-        reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key, cancel=tuning_wakeup)
-        start = max(min(watching.values()), end-account_policy.DAY) - account_policy.OVERLAP
-        events = account_policy.collect(reader.get, start, end, watching, TUNING_GROUPS)
-        for aid in sorted(watching):
-            if tuning_wakeup.is_set():
-                return "开关已变化，本轮停止"
-            run(aid, events.get(aid, ()))
-    return " · ".join(dict.fromkeys(blocked))
+            return "账号读写未确认，检查权限及待核对记录"
 
 
 def tuning_cycle(stamp):
-    if EVENT_POLICY:
-        with account_tuner.ledger._account_lock("event-policy"):
-            return event_cycle(stamp)
-    end = account_tuning.closed_window(stamp)
-    with tuning_write_lock:
-        state = account_tuner.read()
-    if state.get("paused"):
-        return "已暂停"
-    if account_policy.active(state):
-        return "503 / TPS 模式还有静置或待核对记录，请先恢复原模式处理"
-    trial = state["trial"]
-    if trial:
-        if trial["phase"] != "observing":
-            return "待人工核对试调记录"
-        if end - account_tuning.WINDOW < trial["applied_at"]:
-            return "等待写入后的完整观察窗口"
-        samples = ()
-    else:
-        if state["window"] == end:
-            return "等待下一统计窗口"
-        samples = tuple(account_monitor.tuning_attempts(account_tuning.utc(window), TUNING_ACCOUNTS, cancel=tuning_wakeup)
-                        for window in (end - account_tuning.WINDOW, end))
-    metrics = tuning_group_samples(end, TUNING_GROUPS)
-    with tuning_write_lock, store.rotation.lock:
-        # An operator may have taken over a trial while data was being collected.
-        current = account_tuner.read()
-        if current.get("paused") or current.get("control_version") != state.get("control_version"):
-            return "调参开关已变化，放弃本轮采样"
-        if current["trial"] == trial:
-            store.rotation.ensure_storage()
-            backend = TuningBackend(Client(BASE_URL, TUNING_API_KEY), metrics)
-            account_tuner.step(backend, end, samples, TUNING_ACCOUNTS, TUNING_GROUPS)
-            return ""
-        return "试调记录已变化，等待重新评估"
+    with account_tuner.ledger._account_lock("event-policy"):
+        return event_cycle(stamp)
 
 
 def tuning_display(row, state, snapshot):
@@ -2552,7 +2608,11 @@ def tuning_display(row, state, snapshot):
         summary.update(current=account_tuning.parameters(row), verified_at=sampled, source="目录快照")
     else:
         summary.update(verified_at=verified, source="主站回读")
-    return {**summary, "hold": row["id"] in state["holds"]}
+    if not state.get("paused") and state.get("pilot", {}).get("id") == row["id"] and (
+            summary.get("reason", "").startswith("移组核验通过")):
+        summary["reason"] = "503 + TPS 试点已开启"
+    return {**summary, "hold": row["id"] in state["holds"],
+            "selected": row["id"] == state.get("pilot", {}).get("id")}
 
 
 def tuning_controls(actor):
@@ -2560,32 +2620,28 @@ def tuning_controls(actor):
         return {"can_control": False, "readonly": "服务端未启用自动调参"}
     if not policy_control_available():
         return {"can_control": False, "readonly": "503 / TPS 策略需要可暂停调参的授权操作员"}
-    if not TUNING_READY:
-        return {"can_control": False, "readonly": "试点范围或调参密钥未配置完整"}
+    if not TUNING_READY or len(TUNING_GROUPS) != 1 or not writer_ref():
+        return {"can_control": False, "readonly": "需登记单个分组、候选账号和有效的受限调参密钥"}
     try:
         state = account_tuner.read()
     except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
         return {"can_control": False, "readonly": "调参记录暂不可读"}
     allowed = can_schedule_accounts(actor)
-    return {"running": not state.get("paused", False), "version": state.get("control_version", 0),
+    pilot = state.get("pilot", {})
+    running = bool(pilot.get("verified_at") and state.get("paused") is False)
+    info = {"running": running, "version": state.get("control_version", 0),
             "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
-
-
-def change_tuning(running, version, actor):
-    global tuning_status
-    with tuning_write_lock:
-        if not account_tuner.set_running(running, version, redact_text(actor), reset_events=EVENT_POLICY):
-            return False
-        tuning_status = {**tuning_status, "error": "", "waiting": "等待完整采样" if running else "已暂停"}
-        tuning_wakeup.set()
-        return True
+    if allowed:
+        valid = pilot_matches(pilot, pilot.get("id"))
+        info.update(pilot_id=pilot.get("id"), group_id=next(iter(TUNING_GROUPS)),
+                    candidates=[pilot["id"]] if pilot else sorted(TUNING_ACCOUNTS), checking=bool(pilot.get("checking")),
+                    verified_at=pilot.get("verified_at") if valid else None,
+                    key_ref=writer_ref(), pending=account_policy.active(state) or bool(state["trial"]))
+    return info
 
 
 def tuning_loop():
     global tuning_status
-    if TUNING_POLICY not in ("windows", "overload_tps"):
-        tuning_status = {**tuning_status, "error": "自动调参策略未识别，未运行"}
-        return
     if TUNING_READY and not policy_control_available():
         tuning_status = {**tuning_status, "waiting": "", "error": "503 / TPS 策略缺少可暂停调参的授权操作员，未运行"}
         return
@@ -2619,7 +2675,7 @@ def tuning_loop():
                     account_tuner.expire_unobserved_trial(time.time())
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, KeyError, TypeError):
                 pass
-        tuning_wakeup.wait(60 if EVENT_POLICY else 900)
+        tuning_wakeup.wait(60)
 
 
 def recovery_loop() -> None:
@@ -3087,7 +3143,7 @@ class Handler(BaseHTTPRequestHandler):
                 tuning = account_tuner.read()
                 if can_schedule:
                     review = account_tuner.review_ticket(tuning)
-                    if not review and EVENT_POLICY:
+                    if not review:
                         review = account_policy.ticket(tuning, TUNING_ACCOUNTS)
                 rows = [{**row, "tuning": tuning_display(row, tuning, snapshot)} if row["id"] in TUNING_ACCOUNTS
                         else row for row in rows]
@@ -3303,18 +3359,27 @@ class Handler(BaseHTTPRequestHandler):
             print(json.dumps({**audit, "at": now(), "outcome": result["outcome"],
                               "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
-        if parsed.path == "/api/tuning/control":
-            if not TUNING_ENABLED or not TUNING_READY or not can_schedule_accounts(actor):
+        if parsed.path in ("/api/tuning/control", "/api/tuning/verify"):
+            if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
                 return self.send_json(403, {"error": "服务端未就绪或当前操作员无调参权限"})
             payload = self.read_write_payload()
-            if (set(payload) != {"running", "version"} or type(payload["running"]) is not bool
-                    or type(payload["version"]) is not int or payload["version"] < 0):
-                return self.send_json(400, {"error": "请提供有效的调参开关和版本"})
+            verify = parsed.path.endswith("/verify")
+            fields = {"account_id", "version", "group_id"} if verify else {"account_id", "version", "running"}
+            if (set(payload) != fields or not account_policy.positive(payload.get("account_id"))
+                    or type(payload["version"]) is not int or payload["version"] < 0
+                    or (verify and not account_policy.positive(payload["group_id"]))
+                    or (not verify and type(payload["running"]) is not bool)):
+                return self.send_json(400, {"error": "请指定一个试点账号并刷新当前开关版本"})
             try:
-                if not change_tuning(payload["running"], payload["version"], actor):
-                    return self.send_json(409, {"error": "开关状态已变化，请刷新后核对"})
-            except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
-                return self.send_json(503, {"error": "调参开关保存失败，请刷新核对"})
+                aid, version = payload["account_id"], payload["version"]
+                if verify:
+                    error = verify_pilot(aid, payload["group_id"], version, actor)
+                else:
+                    error = change_tuning(payload["running"], version, actor, aid)
+                if error:
+                    return self.send_json(409, {"error": error})
+            except (RuntimeError, *account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError, HTTPException):
+                return self.send_json(503, {"error": "核验或写入未确认，请核对账号、调参权限和操作日志，勿重复提交"})
             return self.send_json(200, tuning_controls(actor))
         if TUNING_ENABLED and parsed.path == "/api/tuning/close-review":
             if not can_schedule_accounts(actor):
@@ -3325,7 +3390,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "无效调参核对记录"})
             try:
                 with tuning_write_lock:
-                    if EVENT_POLICY and TUNING_READY and payload["account_id"] in TUNING_ACCOUNTS and not account_tuner.read()["trial"]:
+                    if TUNING_READY and payload["account_id"] in TUNING_ACCOUNTS and not account_tuner.read()["trial"]:
                         with store.rotation.lock:
                             closed = account_policy.reconcile(account_tuner, EventBackend(), payload["account_id"],
                                                               payload["operation_id"], redact_text(actor))
