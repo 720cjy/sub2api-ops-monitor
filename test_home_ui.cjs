@@ -123,7 +123,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(get('production-note').textContent, /状态未知 1 个.*账号清单沿用缓存/);
   const priorityRows = () => [...get('priorities').innerHTML.matchAll(/<span>(.*?)<\/span>/g)]
     .map(([, row]) => row.replace(/<\/?b>/g, ''));
-  assert.deepEqual(priorityRows(), ['优先级0：1 个号', '优先级未知：1 个号']);
+  assert.deepEqual(priorityRows(), ['优先级未知：1 个号']);
+  assert.match(get('production-note').textContent, /其中 1 个未列入分布/);
   const priorities = get('priorities').innerHTML;
   logData = {...logData, source:'request'};
   await vm.runInContext('readLogPage(1)', context);
@@ -176,14 +177,23 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(html, /优先级分布 · 已开启调度/);
   vm.runInContext('renderProductionAccounts({scheduling_on:18,total:55,priorities:[{priority:1,count:12},{priority:2,count:6}]})', context);
   assert.equal(get('production-count').textContent, '18 / 55');
-  assert.deepEqual(priorityRows(), ['优先级0：0 个号', '优先级1：12 个号', '优先级2：6 个号']);
-  vm.runInContext('renderProductionAccounts({priorities:[{priority:0,count:5},{priority:1,count:3}]})', context);
-  assert.deepEqual(priorityRows(), ['优先级0：5 个号', '优先级1：3 个号']);
+  assert.deepEqual(priorityRows(), ['优先级1：12 个号', '优先级2：6 个号']);
+  assert.doesNotMatch(get('production-note').textContent, /未列入分布/);
+  vm.runInContext('renderProductionAccounts({scheduling_on:8,total:12,priorities:[{priority:0,count:5},{priority:1,count:3}]})', context);
+  assert.deepEqual(priorityRows(), ['优先级1：3 个号']);
+  assert.equal(get('production-count').textContent, '8 / 12');
+  assert.match(get('production-note').textContent, /其中 5 个未列入分布/);
+  vm.runInContext('renderProductionAccounts({scheduling_on:5,total:5,priorities:[{priority:0,count:5}]})', context);
+  assert.equal(get('priorities').innerHTML, '暂无可展示的优先级');
+  assert.equal(get('production-count').textContent, '5 / 5');
+  vm.runInContext('renderProductionAccounts({priorities:[{priority:2,count:3}]})', context);
+  assert.deepEqual(priorityRows(), ['优先级1：0 个号', '优先级2：3 个号']);
   vm.runInContext('renderProductionAccounts({scheduling_on:0,total:55,priorities:[]})', context);
   assert.equal(get('priorities').innerHTML, '暂无开启调度的账号');
   assert.equal(get('production-count').textContent, '0 / 55');
   vm.runInContext('renderProductionAccounts({priorities:Array.from({length:10},(_,priority)=>({priority,count:2}))})',context);
-  assert.match(get('priorities').innerHTML, /优先级3：.*<details>.*其余 6 档.*优先级9：/);
+  assert.match(get('priorities').innerHTML, /优先级4：.*<details>.*其余 5 档.*优先级9：/);
+  assert.doesNotMatch(get('priorities').innerHTML, /优先级0：/);
   assert.equal(get('tuning-toggle').disabled,true);
   let finishPage;
   const pendingPage = new Promise(resolve => { finishPage = resolve; });
