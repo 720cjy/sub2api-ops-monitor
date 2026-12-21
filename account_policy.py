@@ -1,18 +1,20 @@
-"""Opt-in 503 / output TPS policy. Only JSON-safe, non-customer data is checkpointed."""
+"""Opt-in TTFT scheduling and independent upstream 503 breaker. Only JSON-safe, non-customer data is checkpointed."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
+import math
 import secrets
 
 import account_monitor
 
 HOUR = 3600
 DAY = 24 * HOUR
-OVERLAP = 300
-LAG = 60
-USAGE = "/api/v1/admin/usage"
+POLICY = "ttft_503"
+POLL = 10
+OVERLAP = 60
+LAG = 0
 ERRORS = "/api/v1/admin/ops/upstream-errors"
 
 
@@ -27,10 +29,9 @@ def positive(n):
     return type(n) is int and n > 0
 
 
-def pages(read, path, params, start):
-    """Read a closed error range or a descending usage prefix, rejecting incomplete pages."""
+def pages(read, path, params):
+    """Read a closed error range, rejecting incomplete pages."""
     seen = set()
-    last = float("inf")
     for page in range(1, 101):
         data = read(path, dict(params, page=page))
         items, count, total = data["items"], data["pages"], data["total"]
@@ -43,129 +44,148 @@ def pages(read, path, params, start):
                 raise ValueError("unstable policy page")
             seen.add(i)
             at = stamp(item["created_at"])
-            if path == USAGE:
-                if at > last:
-                    raise ValueError("usage not descending")
-                last = at
             yield item, at
         if page >= count:
             if len(seen) != total:
                 raise ValueError("incomplete policy page")
             return
-        if last < start:
-            return
     raise ValueError("policy pagination limit")
 
 
 def collect(read, start, end, pilot, groups):
-    """Count distinct parent logs per account. Never treat a gateway 503 as proof."""
-    def relevant(aid, at):
-        # One stalled pilot may widen the shared query beyond another pilot's dedup buffer.
-        return positive(aid) and aid in pilot and max(start, pilot[aid] - OVERLAP) <= at < end
-
+    """Only an attributable upstream attempt counts. No text match or usage dependency."""
     result = defaultdict(list)
     lo, hi = [datetime.fromtimestamp(s, timezone.utc) for s in (start, end)]
-    params = dict(start_date=lo.date().isoformat(), end_date=hi.date().isoformat(), timezone="UTC",
-                  sort_by="created_at", sort_order="desc", page_size=1000, exact_total="true")
-    for row, at in pages(read, USAGE, params, start):
-        aid = row.get("account_id")
-        if not (relevant(aid, at) and positive(row.get("group_id")) and row["group_id"] in groups):
-            continue
-        tokens, duration = row.get("output_tokens"), row.get("duration_ms")
-        if positive(tokens) and positive(duration):
-            result[aid].append((at, "u"+str(row["id"]), "slow" if tokens*1000 < 20*duration else "ok"))
     params = dict(start_time=lo.isoformat(), end_time=hi.isoformat(), view="all", page_size=500)
-    for row, logged in pages(read, ERRORS, params, start):
+    for row, logged in pages(read, ERRORS, params):
         if not start <= logged < end or not positive(row.get("group_id")) or row["group_id"] not in groups:
             continue
         detail = read(f'{ERRORS}/{row["id"]}')
-        if detail.get("id") != row["id"] or detail.get("group_id") != row["group_id"]:
+        if (not positive(detail.get("id")) or detail["id"] != row["id"]
+                or not positive(detail.get("group_id")) or detail["group_id"] != row["group_id"]
+                or stamp(detail["created_at"]) != logged):
             raise ValueError("upstream detail mismatch")
         hits = {}
-        for (account, at, _, _), overloaded in account_monitor._failed_attempts(detail, 0, float("inf")):
+        for (account, at, status, _), _ in account_monitor._failed_attempts(detail, 0, float("inf"), strict=True):
             aid = int(account)
-            if overloaded and relevant(aid, logged):
-                hits[aid] = min(at, hits.get(aid, at))
+            if status == 503 and aid in pilot and logged >= pilot[aid] - OVERLAP and at < end:
+                hits[aid] = max(at, hits.get(aid, at))
         for aid, at in hits.items():
             result[aid].append((at, "e"+str(row["id"]), "503"))
     return result
 
 
-def fresh(at, *, strike=0, watch=0):
-    return dict(since=at, cursor=at, hour=at, slow=[], seen={}, strike=strike, watch=watch)
+def fresh(at):
+    return dict(since=at, cursor=at, changed=at, seen={}, policy=POLICY)
 
 
-def restored(node, now):
-    # A short TPS rest does not discharge a 503 strike or renew its observation period.
-    if node["rest"]["kind"] == "overload":
-        return fresh(now, watch=now+DAY)
-    return fresh(now, strike=node["strike"], watch=node["watch"])
+def assess(rows, nodes, group, end):
+    """One bounded view of the whole group's last hour. Persist counts only."""
+    windows = defaultdict(list)
+    peers = defaultdict(Counter)
+    tps = defaultdict(list)
+    seen = set()
+    for row in rows:  # Store._merge_records returns newest first.
+        at = row.get("ts")
+        if type(at) not in (int, float) or not math.isfinite(at) or at >= end:
+            continue
+        if at < end - HOUR:
+            break
+        aid = row.get("account_id")
+        if (not positive(aid) or not positive(row.get("group_id")) or row["group_id"] != group
+                or row.get("status") != "success"):
+            continue
+        request = row.get("request_id")
+        if not isinstance(request, str) or not request.strip():
+            if not positive(row.get("id")):
+                continue
+            request = row["id"]
+        if (aid, request) in seen:
+            continue
+        seen.add((aid, request))
+        node = nodes.get(aid)
+        eligible = node is not None and at >= node["since"]
+        duration, tokens = row.get("duration_ms"), row.get("output_tokens")
+        if not positive(duration):
+            continue
+        if eligible and positive(tokens) and tokens >= 128 and len(tps[aid]) < 10:
+            tps[aid].append(tokens * 1000 < 15 * duration)
+        ttft = row.get("first_token_ms")
+        if row.get("stream") is not True or not positive(ttft) or ttft > duration:
+            continue
+        model = row.get("requested_model") or row.get("model")
+        bucket = (model, row.get("service_tier") or "default", row.get("reasoning_effort") or "-")
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 180 for value in bucket):
+            continue
+        slow = ttft > 5000
+        peers[bucket][aid, slow] += 1
+        if eligible and len(windows[aid, bucket]) < 10:
+            windows[aid, bucket].append((at, slow))
+
+    signals = {}
+    for aid in nodes:
+        speeds = tps[aid]
+        signals[aid] = dict(at=end, tps_count=len(speeds), low_tps=sum(speeds),
+                            warning=len(speeds) == 10 and sum(speeds) >= 3,
+                            full=0, worst=0, behind=0, severe=0, healthy=0)
+    for (aid, bucket), samples in windows.items():
+        if len(samples) != 10:
+            continue
+        score = signals[aid]
+        slow = sum(flag for _, flag in samples)
+        score["full"] += 1
+        score["worst"] = max(score["worst"], slow)
+        # Changes need genuinely new traffic in each affected cohort, never idle time.
+        if sum(at > nodes[aid]["changed"] for at, _ in samples) < 5:
+            continue
+        others = peers[bucket]
+        counts = [(other, bad, n) for (other, bad), n in others.items() if other != aid]
+        total = sum(n for _, _, n in counts)
+        if total < 30 or len({other for other, _, _ in counts}) < 3:
+            continue
+        # Exact comparison to a 15 percentage point excess over the other accounts.
+        behind = (10 * slow - 15) * total >= 100 * sum(n for _, bad, n in counts if bad)
+        if behind and slow >= 5:
+            score["behind"] += 1
+            score["severe"] += int(slow >= 7)
+        elif not behind and slow <= 2:
+            score["healthy"] += 1
+    return signals
 
 
-def advance(previous, priority, events, end):
-    """Simulate new observations in time order, consuming each low sample once."""
+def priority_step(priority, score):
+    # The write is account-wide. A single bad model must not demote all its traffic.
+    if priority == 1 and score["behind"] >= 2:
+        return 2, "至少两类请求首字超 5 秒达 5/10，落后同类至少 15 个百分点"
+    if priority == 2 and score["severe"] >= 2:
+        return 3, "至少两类请求首字超 5 秒达 7/10，落后同类至少 15 个百分点"
+    if priority > 1 and score["healthy"] and score["healthy"] == score["full"]:
+        return priority - 1, "各满窗首字慢请求至多 2/10，新增样本充足，恢复一档"
+    return priority, ""
+
+
+def advance(previous, priority, events, end, score=None):
     node = deepcopy(previous)
     if "rest" in node or end <= node["cursor"]:
         return node, priority, ""
-    reason = ""
-
-    def recover(until):
-        nonlocal priority, reason
-        elapsed = int((until - node["hour"]) // HOUR)
-        if elapsed > 0:
-            if priority > 1:
-                priority = max(1, priority-elapsed)
-                reason = "整小时未满三次低速，提升优先级"
-            node["hour"] += elapsed * HOUR
-
-    def rest(kind, at):
-        duration = 72*HOUR if kind == "overload" else HOUR
-        node.update(rest=dict(kind=kind, seconds=duration, at=at), cursor=end, hour=end, slow=[])
-        node["seen"] = {k: v for k, v in node["seen"].items() if v >= end-OVERLAP}
-        reason = "503 再次过载，移组静置 72 小时" if kind == "overload" else "优先级 4 后仍低速，移组静置 1 小时"
-        return node, 4, reason
-
-    deferred = node.pop("deferred", None)
-    accepted = []
-    for at, ref, kind in sorted(events, key=lambda x: (x[0], x[2] != "503", x[1])):
-        if at < node["since"] or at >= end or ref in node["seen"]:
-            continue
-        # Overlap absorbs delayed ingestion. The cursor never rolls back.
-        node["seen"][ref] = end if kind == "503" else at
-        accepted.append((at, kind))
-    # A confirmed second overload always outranks a short rest in the same poll.
-    for at, kind in accepted:
-        if kind == "503":
-            if at < node["watch"] or (node["strike"] - 2*DAY < at < node["strike"]):
-                if at > end-DAY:
-                    return rest("overload", at)
-            node["strike"] = max(node["strike"], at + DAY)
-    if deferred:
-        age_limit = DAY if deferred["kind"] == "overload" else HOUR
-        if deferred["at"] > end-age_limit:
-            return rest(deferred["kind"], deferred["at"])
-        reason = "容量保护等待已过期，继续观察"
-    for at, kind in accepted:
-        at = max(at, node["cursor"])
-        recover(at)
-        if kind == "503":
-            priority, reason = 4, "首次 503 过载，优先级设为 4"
-            node.update(hour=at, slow=[])
-        elif kind == "slow":
-            node["slow"] = [s for s in node["slow"] if s > at-HOUR] + [at]
-            if priority == 4:
-                if at > end-HOUR:
-                    return rest("tps", at)
-                continue
-            if len(node["slow"]) >= 3:
-                priority += 1
-                reason = "一小时内三次低于 20 tok/s，降低优先级"
-                node.update(hour=at, slow=[])
-    recover(end)
-    node["slow"] = [s for s in node["slow"] if s > end-HOUR]
-    node["seen"] = {k: v for k, v in node["seen"].items() if v >= end-OVERLAP}
     node["cursor"] = end
-    return node, priority, reason
+    node["seen"] = {k: v for k, v in node["seen"].items() if v >= end - OVERLAP}
+    deferred = node.pop("deferred", None)
+    hit = deferred["at"] if deferred and deferred.get("kind") == "upstream503" else None
+    for at, ref, kind in events:
+        if kind != "503" or ref in node["seen"] or not node["since"] <= at < end:
+            continue
+        node["seen"][ref] = end
+        hit = at if hit is None else max(at, hit)
+    if hit is not None:
+        node["rest"] = dict(kind="upstream503", seconds=72*HOUR, at=hit)
+        node.pop("score", None)
+        return node, priority, "首次命中账号上游 503，移组静置 72 小时"
+    if score is not None:
+        node["score"] = score
+        priority, reason = priority_step(priority, score)
+        return node, priority, reason
+    return node, priority, ""
 
 
 def active(state):
@@ -179,8 +199,12 @@ def checkpoint(tuner, state, aid, node, reason="", event=None):
         summary.update(reason=reason, pending="intent" in node)
         for key in ("decision", "sample", "previous", "target"):
             summary.pop(key, None)
-    summary.update(rest_until=node.get("rest", {}).get("until"), slow_count=len(node["slow"]),
-                   watch_until=max(node["strike"], node["watch"]))
+    for key in ("slow_count", "watch_until", "score"):
+        summary.pop(key, None)
+    summary["rest_until"] = node.get("rest", {}).get("until")
+    if node.get("score"):
+        summary["score"] = node["score"]
+    summary["waiting_503"] = "deferred" in node
     tuner.save(state, event=event)
 
 
@@ -189,7 +213,10 @@ def settle(tuner, state, aid, node, now):
     record = intent["event"]
     saved = intent["next"]
     if intent["action"] == "return":
-        saved = restored(node, now)
+        saved = fresh(now)
+        # Returning an old rest is not consent to start a new scheduling policy.
+        if node.get("policy") != POLICY:
+            saved["policy"] = "legacy"
         if node["rest"]["kind"] == "verify":
             pilot = state["pilot"]
             pilot["checking"] = False
@@ -202,6 +229,8 @@ def settle(tuner, state, aid, node, now):
             state["control_version"] += 1
     elif "rest" in saved:
         saved["rest"]["until"] = now + saved["rest"]["seconds"]
+    if intent["action"] == "adjust":
+        saved["changed"] = now
     record["verified_at"] = now
     if "rest" in saved:
         record["rest_until"] = saved["rest"]["until"]
@@ -209,7 +238,7 @@ def settle(tuner, state, aid, node, now):
     checkpoint(tuner, state, aid, saved, record["reason"], (intent["id"], record))
 
 
-def process(tuner, state, backend, aid, events, end, groups, max_resting=1, *, verify=False):
+def process(tuner, state, backend, aid, events, end, groups, *, verify=False, score=None):
     """Must hold tuning and rotation write locks. Persist intent before any mutation."""
     key = str(aid)
     node = state["event_policy"][key]
@@ -229,6 +258,12 @@ def process(tuner, state, backend, aid, events, end, groups, max_resting=1, *, v
         return ""
     if not verify and not resting and end <= node["cursor"]:
         return ""
+    actionable = score and (score["behind"] >= 2 or (score["full"] and score["full"] == score["healthy"]))
+    if not resting and not verify and not events and not node.get("deferred") and not actionable:
+        # A clean breaker poll or a warning needs no account-detail reads.
+        planned, _, _ = advance(node, 1, (), end, score)
+        checkpoint(tuner, state, aid, planned, "")
+        return ""
     before = backend.inspect(aid, groups, resting)
     if before is None:
         return "授权、分组或调度状态变化"
@@ -245,7 +280,7 @@ def process(tuner, state, backend, aid, events, end, groups, max_resting=1, *, v
         target = resting["groups"]
         planned = None
     else:
-        planned, priority, reason = advance(node, priority, events, end)
+        planned, priority, reason = advance(node, priority, events, end, score)
         target = before["groups"]
         if "rest" in planned:
             action = "remove"
@@ -255,19 +290,15 @@ def process(tuner, state, backend, aid, events, end, groups, max_resting=1, *, v
             checkpoint(tuner, state, aid, planned, reason)
             return ""
     after = dict(before, priority=priority, groups=target)
-    reserved = sum("rest" in item or item.get("intent", {}).get("action") == "remove"
-                   for item in state["event_policy"].values())
-    if action == "remove" and reserved >= max_resting:
-        if verify:
-            return "有其他未结移组"
-        # Preserve the trigger for bounded re-evaluation without replaying old pages.
-        planned["deferred"] = planned.pop("rest")
-        reason = "静置名额已满，保留分组并等待复核"
-        if priority == before["priority"]:
-            checkpoint(tuner, state, aid, planned, reason)
-            return reason
-        action, after = "adjust", dict(before, priority=priority)
-    if not backend.allowed(aid, before, after):
+    uncertain = any(item.get("intent", {}).get("action") == "remove"
+                    for item in state["event_policy"].values())
+    if action == "remove" and (uncertain or not backend.allowed(aid, before, after)):
+        reason = "移组回执待核对" if uncertain else "备用容量不足或状态已变化"
+        if not verify:
+            planned["deferred"] = planned.pop("rest")
+            checkpoint(tuner, state, aid, planned, "503 移组等待复核 · " + reason)
+        return reason
+    if action != "remove" and not backend.allowed(aid, before, after):
         return "备用容量不足或状态已变化"
     ref = secrets.token_hex(16)
 
@@ -284,7 +315,7 @@ def process(tuner, state, backend, aid, events, end, groups, max_resting=1, *, v
     backend.apply(aid, before, after)
     if backend.matches(aid, after):
         settle(tuner, state, aid, pending, backend.now())
-        return reason if planned and "deferred" in planned else ""
+        return ""
     return "写入结果待核对，未重发"
 
 

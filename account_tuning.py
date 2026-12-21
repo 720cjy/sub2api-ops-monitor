@@ -167,10 +167,15 @@ class Tuning:
         stamp = time.time()
         if running:
             if reset_events:
-                for node in state.get("event_policy", {}).values():
-                    if "rest" not in node and "intent" not in node:
-                        node.update(since=stamp, cursor=stamp, hour=stamp, slow=[], seen={})
-                        node.pop("deferred", None)
+                from account_policy import POLICY, fresh
+                for key, node in state.get("event_policy", {}).items():
+                    if "rest" in node and "intent" not in node:
+                        node["policy"] = POLICY
+                    elif "intent" not in node:
+                        state["event_policy"][key] = fresh(stamp)
+                        summary = state["accounts"].get(key, {})
+                        for field in ("score", "waiting_503", "slow_count", "watch_until", "reason"):
+                            summary.pop(field, None)
             # An old baseline cannot justify an automatic rollback after a long pause.
             self._expire(state, stamp, "暂停期间试点观察已超时，待人工核对")
         event = {"kind": "start" if running else "pause", "at": stamp, "actor": actor}
