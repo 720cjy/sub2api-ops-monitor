@@ -687,7 +687,10 @@ function tuningSummary(account) {
   const change = previous && target ? ' · '+(decision || '最近调参')+' '+previous.concurrency+'/'+previous.priority+
     ' → '+target.concurrency+'/'+target.priority : '';
   const source = tuning.verified_at ? '（'+tuning.source+' '+sampleFormatter.format(tuning.verified_at*1000)+'）' : '';
-  const reason = [tuning.reason, tuning.notice].filter(Boolean).join(' · ');
+  const policy = tuning.rest_until ? '静置至 '+sampleFormatter.format(tuning.rest_until*1000) :
+    tuning.slow_count != null ? '本轮低速 '+tuning.slow_count+' 笔' : '';
+  const watch = tuning.watch_until*1000 > Date.now() ? '503 观察至 '+sampleFormatter.format(tuning.watch_until*1000) : '';
+  const reason = [tuning.reason, tuning.notice, policy, watch].filter(Boolean).join(' · ');
   const at = tuning.changed_at ? ' · '+sampleFormatter.format(tuning.changed_at * 1000) : '';
   const status = '<small class="tuning-status">'+esc((current ? '并发 '+current.concurrency+' · 优先级 '+current.priority+source+' · ' : '')+
     (reason || '等待自动调参')+change+at+stats)+'</small>';
@@ -735,7 +738,10 @@ el('tuning-review').onclick = async () => {
   const ticket = tuningReview;
   if (!ticket || !schedulingEnabled) return;
   const before = ticket.before, after = ticket.after;
-  if (!confirm('已在主站核对账号 '+ticket.account_id+' 的调参记录（并发/优先级 '+before.concurrency+'/'+before.priority+
+  const action = {remove:'移出原分组', return:'恢复原分组', adjust:'优先级调整'}[ticket.action];
+  if (!confirm(ticket.phase === 'policy' ? '请在主站核对账号 '+ticket.account_id+' 的'+action+
+      '和优先级 '+before.priority+' → '+after.priority+'。确认写入已结束？实际符合目标则接手记录，保持原值则暂挂，状态不符会阻止结案。' :
+      '已在主站核对账号 '+ticket.account_id+' 的调参记录（并发/优先级 '+before.concurrency+'/'+before.priority+
       ' → '+after.concurrency+'/'+after.priority+'），并确认该写入已经结束？结案后此账号保持暂挂，其他账号继续评估。')) return;
   const button = el('tuning-review');
   button.disabled = true;

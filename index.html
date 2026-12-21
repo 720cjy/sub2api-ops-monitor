@@ -50,12 +50,20 @@
 <section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
-<button class="tab" data-tab="journal">升降级日志</button></nav><section id="rotation-board" class="panel hidden"><div class="head"><div><h2>并发与优先级</h2><p>连续两个 3 小时窗口各有至少 300 次尝试，才评估试点账号。每次只调整一个账号。</p></div></div>
+<button class="tab" data-tab="journal">升降级日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules" hidden>
+<div class="head"><div><h2>503 过载与 TPS 调度</h2><p>只处理试点账号。优先级 1 最高、4 最低，并发不变。静置时移出全部已核验的原分组。</p></div></div>
+<div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复</th></tr></thead><tbody>
+<tr><td>首次上游 503 过载</td><td>设为 4，记录 24 小时</td><td>满 24 小时重新计数</td></tr>
+<tr><td>24 小时内再报，或 72 小时静置恢复后 24 小时内再报</td><td>移组 72 小时</td><td>恢复原分组并重新观察 24 小时</td></tr>
+<tr><td>滚动 1 小时有 3 笔低于 20 tok/s</td><td>优先级数字加 1，已用样本清零</td><td>整小时不足 3 笔低速，数字减 1</td></tr>
+<tr><td>已在 4 档后又有 1 笔低速</td><td>移组 1 小时</td><td>恢复原分组，503 计时不重置</td></tr>
+</tbody></table></div><p>暂停自动调参也会暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
+</div><div id="window-rules"><div class="head"><div><h2>并发与优先级</h2><p>连续两个 3 小时窗口各有至少 300 次尝试，才评估试点账号。每次只调整一个账号。</p></div></div>
 <div class="scroll"><table class="table"><thead><tr><th>两个窗口的表现</th><th>并发调整</th><th>优先级调整</th></tr></thead><tbody>
 <tr><td>失败率低于 1%，两个窗口流量可比</td><td>每次加 2，最高提至 6</td><td>两个窗口均达到 6 RPM，可提升至 2</td></tr>
 <tr><td>失败率 1% 至不足 10%，过载为主</td><td>高于 4 时降至 4</td><td>保持</td></tr>
 <tr><td>失败率至少 10%，过载为主</td><td>高于 2 时降至 2</td><td>两个窗口均不超过 8 RPM，可降至 3</td></tr>
-</tbody></table></div><p>优先级数字越小越优先。RPM 为每分钟尝试数。试调后按分组最终失败率与 P95 延迟复核。<a href="/accounts">查看账号当前参数</a></p>
+</tbody></table></div><p>优先级数字越小越优先。RPM 为每分钟尝试数。试调后按分组最终失败率与 P95 延迟复核。<a href="/accounts">查看账号当前参数</a></p></div>
 <details class="legacy-records"><summary>旧版恢复与静置记录 <span id="legacy-count"></span></summary>
 <section id="rotation-log"><div class="head"><div><h2>历史静置日志</h2><p>查看升级前的静置记录及后续恢复结果。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation"><div class="head"><div><h2>旧版待恢复</h2><p>升级前已离组的账号可按原记录提前恢复。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section>
 </details></section>
@@ -197,8 +205,12 @@ function renderSyncSources() {
 }
 let controlBusy = false;
 function renderTuningStatus(tuning = {}, rotation = {}) {
+  const events = tuning.policy === 'overload_tps';
+  if ($('event-rules')) $('event-rules').hidden = !events;
+  if ($('window-rules')) $('window-rules').hidden = events;
   const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === false ? '自动调参已暂停' :
     tuning.running == null && tuning.readonly ? '自动调参未就绪' : '自动调参已启用'];
+  if (events) status.push('503 / TPS · 可移组静置');
   if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
   if (tuning.error || (tuning.running !== false && tuning.waiting))
     status.push(tuning.error || tuning.waiting);
@@ -211,13 +223,15 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   const button = $('tuning-toggle');
   button.disabled = controlBusy || tuning.can_control !== true;
   button.textContent = controlBusy ? '正在提交…' : tuning.running ? '暂停自动调参' : '开启自动调参';
-  button.title = tuning.readonly || '只控制试点账号的并发和优先级';
+  button.title = tuning.readonly || (events ? '控制试点优先级、移组和到期恢复' : '只控制试点账号的并发和优先级');
 }
 $('tuning-toggle').onclick = async () => {
   const tuning = state.tuning;
   if (controlBusy || !tuning?.can_control) return;
   const running = !tuning.running;
-  if (!confirm(running ? '开启后将自动调整试点账号的并发和优先级。确认开启？' :
+  const events = tuning.policy === 'overload_tps';
+  if (!confirm(events ? (running ? '将自动调整优先级，按规则移出试点账号的全部原分组并到期恢复。确认开启？' :
+    '暂停也会阻止到期恢复，静置账号将保持离组。确认暂停？') : running ? '开启后将自动调整试点账号的并发和优先级。确认开启？' :
       '暂停后停止新的自动调整和自动回滚，保留现有参数及待核对记录。确认暂停？')) return;
   controlBusy = true;
   $('tuning-message').textContent = '';
@@ -254,10 +268,11 @@ function journalRow(row) {
   const before = row.previous, after = row.target;
   const priority = after.priority < before.priority ? '优先级升级' : after.priority > before.priority ? '优先级降级' : '';
   const concurrency = after.concurrency > before.concurrency ? '升并发' : after.concurrency < before.concurrency ? '降并发' : '';
-  const action = [priority, concurrency].filter(Boolean).join(' · ');
+  const membership = row.kind === 'policy' ? ({remove:'移组静置', return:'恢复原分组'})[row.action] : '';
+  const action = [priority, concurrency, membership].filter(Boolean).join(' · ');
   const reason = {stable:'连续两窗稳定', reduce:'过载为主', severe:'高失败率且过载为主'};
   const restore = row.kind === 'restore';
-  const evidence = restore ? '试点分组指标恶化' : reason[row.decision] || '试点调参';
+  const evidence = row.kind === 'policy' ? esc(row.reason)+(row.rest_until ? '<small>到期 '+time(row.rest_until)+'</small>' : '') : restore ? '试点分组指标恶化' : reason[row.decision] || '试点调参';
   const sample = row.sample;
   const total = sample ? sample.success + sample.failed : 0;
   const details = !restore && total ? '<small>近窗 '+esc(total)+' 次 · 失败 '+esc(sample.failed)+' · 503 过载 '+

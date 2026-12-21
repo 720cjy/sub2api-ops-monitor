@@ -151,7 +151,7 @@ class Tuning:
             if event:
                 self._record(db, *event)
 
-    def set_running(self, running, version, actor):
+    def set_running(self, running, version, actor, *, reset_events=False):
         """Under tuning_write_lock, reject stale controls even across a pause/resume pair."""
         state = self.read()
         current = not state.get("paused", False)
@@ -160,6 +160,11 @@ class Tuning:
         state.update(paused=not running, control_version=version + 1)
         stamp = time.time()
         if running:
+            if reset_events:
+                for node in state.get("event_policy", {}).values():
+                    if "rest" not in node and "intent" not in node:
+                        node.update(since=stamp, cursor=stamp, hour=stamp, slow=[], seen={})
+                        node.pop("deferred", None)
             # An old baseline cannot justify an automatic rollback after a long pause.
             self._expire(state, stamp, "暂停期间试点观察已超时，待人工核对")
         event = {"kind": "start" if running else "pause", "at": stamp, "actor": actor}
@@ -212,9 +217,14 @@ class Tuning:
     def resume(self, account_id, live):
         state = self.read()
         trial = state["trial"]
-        if trial and trial["id"] == account_id:
+        node = state.get("event_policy", {}).get(str(account_id))
+        if (trial and trial["id"] == account_id) or (node and "intent" in node):
             return False
         if account_id in state["holds"]:
+            if node and "rest" not in node:
+                stamp = time.time()
+                node.update(since=stamp, cursor=stamp, hour=stamp, slow=[], seen={})
+                node.pop("deferred", None)
             state["holds"].remove(account_id)
         state["accounts"].setdefault(str(account_id), {}).update(
             reason="人工解除自动调参暂挂", current=live, verified_at=time.time(), pending=False)
