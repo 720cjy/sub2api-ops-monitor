@@ -149,6 +149,13 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('pilot-account').disabled, true);
   assert.equal(get('tuning-toggle').disabled, false);
   assert.match(get('rotation').textContent, /503 .*TPS.*分组 19.*#11.*移组恢复已核验/);
+  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1})', context);
+  assert.equal(get('pilot-scope').disabled, false);
+  assert.equal(vm.runInContext('nextBatch([11],[1,2,3,11]).join()',context),'1,2,11');
+  assert.equal(vm.runInContext('nextBatch([1,2,11],[1,2,3,4,5,6,7,8,9,11]).join()',context),'1,2,3,4,5,6,7,11');
+  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1,running:true})', context);
+  assert.equal(get('pilot-scope').disabled, true);
+  assert.match(logRow(4,4,{kind:'scope',count:2,members:[11,12]}), /保存名单.*#11、#12/);
   assert.match(logRow(4, 4, {kind:'policy', action:'remove', reason:'<alert>', rest_until:1}),
     /移组静置.*&lt;alert&gt;.*到期/);
   assert.match(logRow(4, 4, {kind:'policy', action:'return', reason:'已恢复'}), /恢复原分组/);

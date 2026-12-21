@@ -51,14 +51,20 @@
   <div class="pilot-actions">
     <select id="pilot-account" disabled aria-label="选择试点账号"><option value="">选择试点账号</option></select>
     <button type="button" id="pilot-verify" disabled aria-describedby="rotation">核验移组恢复</button>
+    <button type="button" id="pilot-scope" hidden disabled>核对扩量名单</button>
     <button type="button" id="tuning-toggle" disabled aria-describedby="rotation">开启 503 + TPS</button>
+  </div>
+  <div id="scope-options" hidden>
+    <span id="scope-eligible"></span>
+    <button type="button" id="scope-next">纳入下一批</button>
+    <button type="button" id="scope-one">缩回单账号</button>
   </div>
 </div>
 <section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">升降级日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules">
-<div class="head"><div><h2>503 过载与 TPS 调度</h2><p>一次只绑定一个试点账号。优先级 1 最高、4 最低，并发不变。静置时移出全部已核验的原分组。</p></div></div>
+<div class="head"><div><h2>503 过载与 TPS 调度</h2><p>首个账号真实核验回组后，才可暂停并分批扩大到同组已登记账号。同时最多静置一个。优先级 1 最高、4 最低，并发不变。静置时移出全部已核验的原分组。</p></div></div>
 <div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复</th></tr></thead><tbody>
 <tr><td>首次上游 503 过载</td><td>设为 4，记录 24 小时</td><td>满 24 小时重新计数</td></tr>
 <tr><td>24 小时内再报，或 72 小时静置恢复后 24 小时内再报</td><td>移组 72 小时</td><td>恢复原分组并重新观察 24 小时</td></tr>
@@ -205,17 +211,20 @@ function renderSyncSources() {
   for (const note of notes) items.push('<span class="sync-source">'+esc(note)+'</span>');
   $('sync-sources').innerHTML = items.join('');
 }
-let controlBusy = false;
+let controlBusy = false, scopePreview = null;
 function renderTuningStatus(tuning = {}, rotation = {}) {
   const ready = tuning.policy === 'overload_tps' && tuning.can_control === true;
-  const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ? '自动调参已启用' :
+  const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ?
+    (tuning.active === false ? '调参任务待命 · 自动写入已暂停' : '自动调参已启用') :
     tuning.running === false ? '自动调参已暂停' : '自动调参未就绪'];
   status.push('503 + TPS · 并发不变');
   if (ready) {
     status.push('分组 '+tuning.group_id+(tuning.pilot_id ? ' · 账号 #'+tuning.pilot_id : ' · 仅选一个账号'));
     status.push(tuning.checking ? '正在核验，留意回组记录' : tuning.verified_at ?
       '移组恢复已核验 '+rotationTime(tuning.verified_at) : '待核验移组恢复');
+    if (tuning.members?.length) status.push('已选 '+tuning.members.length+' / 登记 '+tuning.registered+' 个 · #'+tuning.members.join('、#'));
     if (tuning.pending) status.push('有静置或待核对记录');
+    if (tuning.can_verify === false) status.push('核验需要单个登记分组和可识别的调参密钥');
     if (tuning.key_ref) status.push('授权标识 '+tuning.key_ref);
   }
   if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
@@ -238,11 +247,20 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   }
   select.value = ids.includes(selected) ? String(selected) : '';
   select.disabled = controlBusy || !ready || Boolean(tuning.pilot_id);
-  verify.disabled = controlBusy || !ready || !select.value || !tuning.group_id || tuning.running ||
+  verify.disabled = controlBusy || !ready || tuning.can_verify === false || !select.value || !tuning.group_id || tuning.running ||
     Boolean(tuning.pending || tuning.verified_at || tuning.checking);
-  button.disabled = controlBusy || !ready || !tuning.pilot_id || (!tuning.running && !tuning.verified_at);
+  button.disabled = controlBusy || !ready || (!tuning.running && (!tuning.pilot_id || !tuning.verified_at));
   button.textContent = tuning.running ? '暂停 503 + TPS' : '开启 503 + TPS';
-  button.title = tuning.readonly || '只调整已核验账号的优先级和原分组，并发不变';
+  button.title = tuning.readonly || '只调整已选择账号的优先级和原分组，并发不变';
+  const scope = $('pilot-scope');
+  scope.hidden = !ready || !tuning.verified_at || !(tuning.registered > 1);
+  scope.disabled = scope.hidden || controlBusy || tuning.running || Boolean(tuning.pending);
+  if (!ready || scopePreview?.version !== tuning.version || scopePreview?.pilot !== tuning.pilot_id)
+    scopePreview = null;
+  $('scope-options').hidden = !scopePreview || scope.disabled;
+  $('scope-eligible').textContent = scopePreview ? '符合条件 '+scopePreview.ids.length+' 个 · #'+scopePreview.ids.join('、#') : '';
+  $('scope-next').disabled = !scopePreview || scope.disabled || scopePreview.ids.every(id => tuning.members.includes(id));
+  $('scope-one').disabled = !scopePreview || scope.disabled || tuning.members?.length <= 1;
 }
 $('pilot-account').onchange = () => renderTuningStatus(state.tuning, state.rotation);
 $('pilot-verify').onclick = () => submitPilot(true);
@@ -252,17 +270,48 @@ async function submitPilot(verify) {
   if (controlBusy || !tuning?.can_control || $(verify ? 'pilot-verify' : 'tuning-toggle').disabled) return;
   const running = !tuning.running;
   const account_id = verify ? Number($('pilot-account').value) : tuning.pilot_id;
-  const subject = '分组 '+tuning.group_id+' 的账号 #'+account_id;
+  if (!verify && !running && !account_id) {
+    if (confirm('确认暂停未绑定账号的调参任务？不会改变主站账号。'))
+      return postTuning('control', {version:tuning.version,running:false}, tuning);
+    return;
+  }
+  const subject = '分组 '+tuning.group_id+' 的账号 #'+(verify ? account_id : tuning.members.join('、#'));
   const message = verify ? '将锁定'+subject+'，真实移出并立即自动加回原组。短时间内无法接单。不改并发或优先级，核验后保持暂停。确认核验？' :
     running ? '仅对'+subject+'开启 503 + TPS。只调优先级、移组静置和到期恢复，并发不变。确认开启？' :
     '暂停'+subject+' 的自动调参也会暂停到期恢复。确认暂停？';
   if (!confirm(message)) return;
-  const body = {account_id, version:tuning.version, ...(verify ? {group_id:tuning.group_id} : {running})};
+  const body = {account_id, version:tuning.version, ...(verify ? {group_id:tuning.group_id} : {running,members:tuning.members})};
+  return postTuning(verify ? 'verify' : 'control', body, tuning);
+}
+$('pilot-scope').onclick = () => {
+  const t = state.tuning;
+  if (controlBusy || !t?.can_control || $('pilot-scope').disabled) return;
+  return postTuning('preview', {account_id:t.pilot_id,group_id:t.group_id,version:t.version}, t);
+};
+function nextBatch(members, eligible) {
+  const target = members.length < 3 ? 3 : members.length < 8 ? 8 : 16;
+  const added = eligible.filter(id => !members.includes(id)).slice(0, target - members.length);
+  return members.concat(added).sort((x,y) => x-y);
+}
+$('scope-next').onclick = () => saveScope(false);
+$('scope-one').onclick = () => saveScope(true);
+function saveScope(reduce) {
+  const t = state.tuning;
+  if (controlBusy || !t?.can_control || !scopePreview || scopePreview.version !== t.version ||
+      $(reduce ? 'scope-one' : 'scope-next').disabled) return;
+  const members = reduce ? [t.pilot_id] : nextBatch(t.members, scopePreview.ids);
+  if (!confirm('确认设置分组 '+t.group_id+' 的 '+members.length+' 个账号为 #'+members.join('、#')+
+      '？只保存名单，不改变主站账号。保存后仍暂停，须另行开启。')) return;
+  return postTuning('rollout', {account_id:t.pilot_id,group_id:t.group_id,version:t.version,members}, t);
+}
+async function postTuning(action, body, tuning) {
   controlBusy = true;
   $('tuning-message').textContent = '';
   renderTuningStatus(tuning, state.rotation);
   try {
-    const response = await opsPost(verify ? '/api/tuning/verify' : '/api/tuning/control', {redirect:'manual', cache:'no-store',
+    const url = {control:'/api/tuning/control',verify:'/api/tuning/verify',
+      preview:'/api/tuning/preview',rollout:'/api/tuning/rollout'}[action];
+    const response = await opsPost(url, {redirect:'manual', cache:'no-store',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     if (response.type === 'opaqueredirect' || response.status === 401) {
       clearDashboardAccess();
@@ -270,7 +319,9 @@ async function submitPilot(verify) {
     }
     const result = await response.json();
     if (!response.ok) throw Error(result.error || '请刷新并核对开关状态');
-    if (state.tuning && result.version >= state.tuning.version)
+    if (action === 'preview' && state.tuning?.version === tuning.version) {
+      scopePreview = {version:tuning.version, pilot:tuning.pilot_id, ids:result.eligible};
+    } else if (state.tuning && result.version >= state.tuning.version)
       state.tuning = {...state.tuning, ...result, waiting:'', error:''};
   } catch (error) {
     $('tuning-message').textContent = '操作未确认，请刷新核对。'+error.message;
@@ -285,6 +336,10 @@ let journalGeneration = 0, journalPage = 1;
 function journalRow(row) {
   const start = '<tr><td class="time">'+rotationTime(row.at)+'</td>';
   if (row.kind === 'hidden') return start+'<td colspan="6" class="muted">账号当前不可见</td></tr>';
+  if (row.kind === 'scope') {
+    return start+'<td>试点范围</td><td>保存名单</td><td>—</td><td>—</td><td>'+esc(row.count)+' 个账号'+
+      (row.members ? ' · #'+esc(row.members.join('、#')) : '')+(row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已暂停</td></tr>';
+  }
   if (row.kind === 'start' || row.kind === 'pause') {
     const action = row.kind === 'start' ? '开启自动调参' : '暂停自动调参';
     return start+'<td>全部试点</td><td>'+action+'</td><td>—</td><td>—</td><td>手动控制'+
