@@ -413,6 +413,12 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 verify = {"version":1, "account_id":21, "group_id":19}
                 self.assertNotIn("key_ref", json.loads(view[2])["tuning"])
                 self.assertEqual(fetch(probe, headers=viewer, data=verify)[0], 403)
+                scope = base + "/api/tuning/rollout"
+                for denied in (IDENTITY,viewer):
+                    self.assertEqual(fetch(scope, headers=denied, data={**verify,"members":[21]})[0],403)
+                self.assertEqual(fetch(scope, headers=operator, data={**verify,"members":None})[0],400)
+                self.assertEqual(fetch(scope, headers=operator, data={**verify,"members":[21]})[0],409)
+                self.assertEqual(fetch(base + "/api/tuning/preview",headers=operator,data=verify)[0],409)
                 self.assertEqual(fetch(probe, headers=operator, data={**verify, "concurrency":3})[0], 400)
                 self.assertEqual(fetch(probe, headers=operator, data={**verify, "account_id":22})[0], 409)
                 self.assertEqual(fetch(switch, headers=operator, data=start)[0], 409)

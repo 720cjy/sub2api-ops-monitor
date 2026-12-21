@@ -172,10 +172,13 @@ class Integration(unittest.TestCase):
                 return dict(data=row)
             def put(self,path,body):
                 fixture.assertEqual(key,"adm_sc_"+"a"*24+"_"+"c"*64)
-                fixture.assertEqual(path,"/api/v1/admin/accounts/1")
-                fixture.assertIn("intent",fixture.node())
+                aid=int(path.split("/")[-1])
+                fixture.assertIn(aid,getattr(fixture,"permitted",{1}))
+                fixture.assertEqual(path,"/api/v1/admin/accounts/"+str(aid))
+                fixture.assertIn("intent",fixture.tuner.read()["event_policy"][str(aid)])
+                fixture.assertFalse(set(body)-{"priority","group_ids"})
                 fixture.writes.append(body)
-                fixture.rows[1].update(body)
+                fixture.rows[aid].update(body)
                 return dict(code=0)
         return Client()
 
@@ -393,3 +396,74 @@ class Integration(unittest.TestCase):
         self.clear_pilot()
         self.assertTrue(app.verify_pilot(1,19,0,"operator"))
         self.assertFalse(self.writes)
+
+    def setup_rollout(self):
+        self.enterContext(patch.object(app,"TUNING_ACCOUNTS",{1,2,3,4}))
+        self.enterContext(patch.object(app.time,"time",side_effect=lambda:self.tm))
+        self.rows.update({aid:dict(self.original,id=aid) for aid in [4,5,6]})
+        self.assertFalse(app.change_tuning(False,0,"operator",1))
+
+    def test_preview_excludes_drift_and_never_writes(self):
+        self.setup_rollout()
+        self.rows[3]["group_ids"]=[19,20]
+        self.rows[4]["schedulable"]=False
+        self.assertEqual(app.rollout(1,19,1,"operator"),("",[1,2]))
+        self.assertTrue(app.rollout(1,19,1,"operator",[1,3])[0])
+        self.assertTrue(app.rollout(1,20,1,"operator",[1,2])[0])
+        self.assertTrue(app.rollout(2,19,1,"operator",[1,2])[0])
+        self.assertFalse(self.writes)
+        self.assertEqual(app.tuning_controls("operator")["members"],[1])
+
+    def test_rollout_version_scope_and_batch_limits(self):
+        self.setup_rollout()
+        for members in ([1,2,3,4],[2,3],[1,1],[True,2],[1,5],[],[3,1]):
+            self.assertTrue(app.rollout(1,19,1,"operator",members)[0])
+        self.assertEqual(app.rollout(1,19,1,"operator",[1,2,3]),("",[1,2,3]))
+        self.assertTrue(app.rollout(1,19,1,"operator",[1,2,3,4])[0])
+        self.assertTrue(app.rollout(1,19,2,"operator",[1,4])[0])
+        self.assertEqual(app.rollout(1,19,2,"operator",[1,2,3,4]),("",[1,2,3,4]))
+        self.assertEqual(app.tuning_controls("operator")["members"],[1,2,3,4])
+        self.assertNotIn("members",app.tuning_controls("viewer"))
+        self.assertTrue(self.tuner.read()["paused"])
+        self.assertTrue(app.change_tuning(True,3,"operator",1))
+        self.assertTrue(app.change_tuning(True,3,"operator",1,[1,2]))
+        self.assertFalse(app.change_tuning(True,3,"operator",1,[1,2,3,4]))
+        self.assertTrue(app.rollout(1,19,4,"operator",[1])[0])
+        self.assertFalse(app.change_tuning(False,4,"operator",1))
+        self.assertFalse(app.rollout(1,19,5,"operator",[1])[0])
+        self.assertEqual(app.tuning_controls("operator")["members"],[1])
+        self.assertFalse(self.writes)
+
+    def test_shared_sample_only_targets_enrolled_members_with_single_rest(self):
+        self.setup_rollout()
+        self.permitted={1,2,3}
+        self.assertFalse(app.rollout(1,19,1,"operator",[1,2,3])[0])
+        self.assertFalse(app.change_tuning(True,2,"operator",1,[1,2,3]))
+        self.samples={i:[ev(self.tm+1),ev(self.tm+2)] for i in (1,2,4)}
+        self.tm+=80
+        with patch.object(policy,"collect",return_value=self.samples) as collect:
+            self.assertIn("名额",app.tuning_cycle(self.tm))
+            collect.assert_called_once()
+            self.assertEqual(set(collect.call_args.args[3]),{1,2,3})
+        self.assertEqual(self.rows[1]["group_ids"],[])
+        self.assertEqual(self.rows[2]["group_ids"],[19])
+        self.assertEqual(self.rows[2]["priority"],4)
+        self.assertEqual(self.rows[4]["priority"],1)
+        self.assertTrue(app.rollout(1,19,3,"operator",[1])[0])
+        self.assertTrue(all("concurrency" not in w for w in self.writes))
+        with patch.object(policy,"collect",side_effect=ValueError("logs fail")), self.assertRaises(ValueError):
+            self.cycle(wait=3*D)
+        self.assertEqual(self.rows[1]["group_ids"],[19])
+
+    def test_recover_secondary_when_primary_leaves_registration(self):
+        self.setup_rollout()
+        self.permitted={1,2}
+        self.assertFalse(app.rollout(1,19,1,"operator",[1,2])[0])
+        self.assertFalse(app.change_tuning(True,2,"operator",1,[1,2]))
+        self.samples={2:[ev(self.tm+1),ev(self.tm+2)]}
+        self.tm+=80
+        self.assertFalse(app.tuning_cycle(self.tm))
+        self.assertEqual(self.rows[2]["group_ids"],[])
+        with patch.object(app,"TUNING_ACCOUNTS",{2}):
+            self.assertIn("登记范围变化",self.cycle(wait=3*D))
+        self.assertEqual(self.rows[2]["group_ids"],[19])
