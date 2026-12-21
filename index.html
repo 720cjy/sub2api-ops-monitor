@@ -35,6 +35,17 @@
 #journal .head{flex-wrap:wrap;gap:10px}
 #journal .head>div{flex:1 1 420px}
 #journal .table{min-width:800px}
+#event-rules .table{min-width:0}
+#event-rules>p{padding:10px 15px 13px;font-size:12px;line-height:1.6}
+@media(max-width:850px){
+  #event-rules thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  #event-rules tbody,#event-rules tr,#event-rules td{display:block}
+  #event-rules tr{padding:10px 0;border-bottom:1px solid #8796ac44}
+  #event-rules .table td{padding:3px 15px;line-height:1.5;border:0}
+  #event-rules td:first-child{font-weight:700}
+  #event-rules td:nth-child(2)::before{content:"处理 · ";font-weight:600}
+  #event-rules td:nth-child(3)::before{content:"保护 · ";font-weight:600}
+}
 #journal-body td{white-space:normal;overflow-wrap:anywhere;max-width:250px}
 #journal-body small{display:block;margin-top:4px;color:var(--muted)}
 #journal-body .event-date{display:block}
@@ -55,7 +66,7 @@
     <select id="pilot-account" disabled aria-label="选择试点账号"><option value="">选择试点账号</option></select>
     <button type="button" id="pilot-verify" disabled aria-describedby="rotation">核验移组恢复</button>
     <button type="button" id="pilot-scope" hidden disabled>核对扩量名单</button>
-    <button type="button" id="tuning-toggle" disabled aria-describedby="rotation">开启 503 + TPS</button>
+    <button type="button" id="tuning-toggle" disabled aria-describedby="rotation">开启 首字调度与熔断</button>
   </div>
   <div id="scope-options" hidden>
     <span id="scope-eligible"></span>
@@ -67,12 +78,15 @@
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">优先级调整日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules">
-<div class="head"><div><h2>503 过载与 TPS 调度</h2><p>首个账号真实核验回组后，才可暂停并分批扩大到同组已登记账号。同时最多静置一个。优先级 1 最高、4 最低，并发不变。静置时移出全部已核验的原分组。</p></div></div>
-<div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复</th></tr></thead><tbody>
-<tr><td>首次上游 503 过载</td><td>设为 4，记录 24 小时</td><td>满 24 小时重新计数</td></tr>
-<tr><td>24 小时内再报，或 72 小时静置恢复后 24 小时内再报</td><td>移组 72 小时</td><td>恢复原分组并重新观察 24 小时</td></tr>
-<tr><td>滚动 1 小时有 3 笔低于 20 tok/s</td><td>优先级数字加 1，已用样本清零</td><td>整小时不足 3 笔低速，数字减 1</td></tr>
-<tr><td>已在 4 档后又有 1 笔低速</td><td>移组 1 小时</td><td>恢复原分组，503 计时不重置</td></tr>
+<div class="head"><div><h2>首字调度与 503 独立熔断</h2>
+<p>仅对核验后选定的账号生效，并发不变。约每 10 秒检查一次，首次上游 503 即尝试移组，多个账号可同时静置。每次移组前逐模型核对备用容量。</p>
+<p>首字按同模型、服务档位和推理强度分开统计，取一小时内最近 10 条有效流式请求。至少 3 个其他账号共 30 条同类请求才作比较。</p></div></div>
+<div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复或保护</th></tr></thead><tbody>
+<tr><td>首次可归属的上游 503</td><td>立即移组，回读确认后静置 72 小时</td><td>到期自动恢复原组，保留优先级与并发。容量不足等待复核</td></tr>
+<tr><td>至少两类各有 5/10 条首字超 5 秒</td><td>1 档降至 2 档</td><td>每类慢率须比同类高至少 15 个百分点，单类异常只提醒</td></tr>
+<tr><td>至少两类各有 7/10 条首字超 5 秒</td><td>2 档降至 3 档</td><td>同样要求落后同类，每类需至少 5 条新样本</td></tr>
+<tr><td>样本满 10 条的每类请求均至多 2 条慢，慢率差低于 15 个百分点</td><td>恢复一档，最高 1 档</td><td>每类至少 5 条新样本。无流量不升档</td></tr>
+<tr><td>一小时内输出至少 128 token 的最近 10 条中，至少 3 条低于 15 tok/s</td><td>TPS 仅预警</td><td>不改优先级，不移组。看板的 20 tok/s 为参考线</td></tr>
 </tbody></table></div><p>暂停自动调参也会暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
 </div>
 <details class="legacy-records"><summary>旧版恢复与静置记录 <span id="legacy-count"></span></summary>
@@ -223,11 +237,11 @@ function renderSyncSources() {
 }
 let controlBusy = false, scopePreview = null;
 function renderTuningStatus(tuning = {}, rotation = {}) {
-  const ready = tuning.policy === 'overload_tps' && tuning.can_control === true;
+  const ready = tuning.policy === 'ttft_503' && tuning.can_control === true;
   const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ?
     (tuning.active === false ? '调参任务待命 · 自动写入已暂停' : '自动调参已启用') :
     tuning.running === false ? '自动调参已暂停' : '自动调参未就绪'];
-  status.push('503 + TPS · 并发不变');
+  status.push('首字调档 · TPS 仅预警 · 503 移组 72 小时 · 并发不变');
   if (ready) {
     status.push('分组 '+tuning.group_id+(tuning.pilot_id ? ' · 账号 #'+tuning.pilot_id : ' · 仅选一个账号'));
     status.push(tuning.checking ? '正在核验，留意回组记录' : tuning.verified_at ?
@@ -260,7 +274,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   verify.disabled = controlBusy || !ready || tuning.can_verify === false || !select.value || !tuning.group_id || tuning.running ||
     Boolean(tuning.pending || tuning.verified_at || tuning.checking);
   button.disabled = controlBusy || !ready || (!tuning.running && (!tuning.pilot_id || !tuning.verified_at));
-  button.textContent = tuning.running ? '暂停 503 + TPS' : '开启 503 + TPS';
+  button.textContent = tuning.running ? '暂停 首字调度与熔断' : '开启 首字调度与熔断';
   button.title = tuning.readonly || '只调整已选择账号的优先级和原分组，并发不变';
   const scope = $('pilot-scope');
   scope.hidden = !ready || !tuning.verified_at || !(tuning.registered > 1);
@@ -287,7 +301,7 @@ async function submitPilot(verify) {
   }
   const subject = '分组 '+tuning.group_id+' 的账号 #'+(verify ? account_id : tuning.members.join('、#'));
   const message = verify ? '将锁定'+subject+'，真实移出并立即自动加回原组。短时间内无法接单。不改并发或优先级，核验后保持暂停。确认核验？' :
-    running ? '仅对'+subject+'开启 503 + TPS。只调优先级、移组静置和到期恢复，并发不变。确认开启？' :
+    running ? '仅对'+subject+'开启首字调度。TPS 只预警，首次可归属的上游 503 即移组 72 小时，到期自动回组。可能同时静置多个账号，并发不变。确认开启？' :
     '暂停'+subject+' 的自动调参也会暂停到期恢复。确认暂停？';
   if (!confirm(message)) return;
   const body = {account_id, version:tuning.version, ...(verify ? {group_id:tuning.group_id} : {running,members:tuning.members})};

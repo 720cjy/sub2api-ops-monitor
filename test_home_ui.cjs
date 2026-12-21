@@ -78,7 +78,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.doesNotMatch(html, /api\/rotation\/(settings|toggle)/);
   assert.doesNotMatch(html, /并发与优先级|并发和优先级|window-rules/);
   vm.runInContext("renderTuningStatus({enabled:true, waiting:'等待完整采样'})", context);
-  assert.match(get('rotation').textContent, /503 .* TPS.*并发不变.*等待完整采样/);
+  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 移组 72 小时.*并发不变.*等待完整采样/);
   get('timeline-select').value = '6';
   const onChange = select.match(/onchange="([^"]+)"/)[1];
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
@@ -136,9 +136,12 @@ test('the home page opens today’s request logs and still switches tabs and dat
       previous:{priority:before,concurrency:6}, target:{priority:after,concurrency:2}, ...extra};
     return vm.runInContext('journalRow(row)', context);
   };
-  vm.runInContext("renderTuningStatus({enabled:true, policy:'overload_tps',max_resting:1})", context);
+  vm.runInContext("renderTuningStatus({enabled:true, policy:'ttft_503'})", context);
   assert.equal(get('tuning-toggle').disabled, true);
-  const pilot = {enabled:true, policy:'overload_tps', running:false, can_control:true,
+  assert.match(html, /首次可归属的上游 503/);
+  assert.match(html, /可能同时静置多个账号，并发不变/);
+  assert.doesNotMatch(html, /移组 1 小时|24 小时内再报|最多静置一个/);
+  const pilot = {enabled:true, policy:'ttft_503', running:false, can_control:true,
     candidates:[11,12], group_id:19, version:0};
   context.pilot = pilot;
   get('pilot-account').value='11';
@@ -149,7 +152,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('pilot-verify').disabled, true);
   assert.equal(get('pilot-account').disabled, true);
   assert.equal(get('tuning-toggle').disabled, false);
-  assert.match(get('rotation').textContent, /503 .*TPS.*分组 19.*#11.*移组恢复已核验/);
+  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 移组 72 小时.*分组 19.*#11.*移组恢复已核验/);
   vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1})', context);
   assert.equal(get('pilot-scope').disabled, false);
   assert.equal(vm.runInContext('nextBatch([11],[1,2,3,11]).join()',context),'1,2,11');
@@ -245,4 +248,23 @@ test('all three pages share a keyboard-accessible theme toggle, even with storag
   listeners.storage({key:'sub2api-ops-theme', newValue:'light'});
   assert.equal(root.dataset.hubTheme, 'light');
   assert.equal(toggle['aria-pressed'], 'false');
+});
+
+test('pilot summaries show fresh independent TPS alerts and hide stale recommendations', () => {
+  const js = readFileSync(join(__dirname, 'accounts.js'), 'utf8');
+  const start = js.indexOf('function tuningSummary(');
+  const context = {esc: text => text, schedulingEnabled: false, sampleFormatter: {format: () => '12:00'}};
+  vm.runInNewContext(js.slice(start, js.indexOf("\nel('rows').addEventListener", start)), context);
+  const score = {at: Date.now()/1000, full: 1, behind: 1, worst: 6, low_tps: 3, tps_count: 10, warning: true};
+  const tuning = {score, selected: true};
+  const render = () => context.tuningSummary({tuning});
+  assert.match(render(), /单类异常，仅观察.*TPS 预警.*3\/10/);
+  score.at -= 300;
+  assert.match(render(), /样本已过期/);
+  assert.doesNotMatch(render(), /TPS 预警/);
+  tuning.waiting_503 = true;
+  assert.match(render(), /503 移组待复核/);
+  tuning.rest_until = Date.now()/1000;
+  assert.match(render(), /静置至 12:00/);
+  assert.doesNotMatch(render(), /待复核/);
 });

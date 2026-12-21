@@ -978,7 +978,7 @@ def _cache_stats(opener, base, key, end):
     raise RuntimeError('用量日志分页超过上限')
 
 
-def _failed_attempts(detail, start, end):
+def _failed_attempts(detail, start, end, *, strict=False):
     """Extract only attributable attempts; gateway status is not the upstream status."""
     events = detail.get('upstream_errors')
     if isinstance(events, str) and events:
@@ -999,6 +999,13 @@ def _failed_attempts(detail, start, end):
     for position, event in enumerate(events):
         if not isinstance(event, dict):
             raise ValueError('上游尝试日志格式无效')
+        if strict:
+            # Never coerce booleans or fractional IDs/status codes into account actions.
+            for field in ('account_id', 'upstream_status_code', 'at_unix_ms'):
+                raw = event.get(field)
+                if raw is not None and raw != '' and not (type(raw) is int or
+                        (isinstance(raw, str) and raw.isascii() and raw.isdigit())):
+                    raise ValueError('上游尝试字段无效')
         event_ms = int(event.get('at_unix_ms') or 0)
         stamp = event_ms / 1000 if event_ms else observed
         if event.get('dropped_earlier_attempts') and stamp >= start:
@@ -1014,7 +1021,7 @@ def _failed_attempts(detail, start, end):
         if not identity or not event_ms:
             identity = (int(detail['id']), position)
         event_key = (str(account), stamp, status, identity)
-        overload = status == 503 and any(
+        overload = not strict and status == 503 and any(
             marker in (event.get(field) or '').lower()
             for field in ('message', 'detail', 'upstream_response_body')
             for marker in OVERLOAD_MARKERS

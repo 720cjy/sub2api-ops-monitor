@@ -688,9 +688,20 @@ function tuningSummary(account) {
     ' → '+target.concurrency+'/'+target.priority : '';
   const source = tuning.verified_at ? '（'+tuning.source+' '+sampleFormatter.format(tuning.verified_at*1000)+'）' : '';
   const policy = tuning.rest_until ? '静置至 '+sampleFormatter.format(tuning.rest_until*1000) :
-    tuning.slow_count != null ? '本轮低速 '+tuning.slow_count+' 笔' : '';
-  const watch = tuning.watch_until*1000 > Date.now() ? '503 观察至 '+sampleFormatter.format(tuning.watch_until*1000) : '';
-  const reason = [tuning.selected === false ? '候选 · 未参与' : '', tuning.reason, tuning.notice, policy, watch].filter(Boolean).join(' · ');
+    tuning.waiting_503 ? '503 移组待复核' : '';
+  const signal = tuning.score;
+  const checks = [];
+  if (signal && tuning.selected && !policy) {
+    checks.push('采样截至 '+sampleFormatter.format(signal.at*1000));
+    if (Date.now()/1000-signal.at > 240) {
+      checks.push('样本已过期');
+    } else {
+      checks.push(signal.full ? '首字最慢一类超 5 秒 '+signal.worst+'/10，落后同类 '+signal.behind+' 类' : '首字同类样本不足');
+      if (signal.behind === 1) checks.push('单类异常，仅观察');
+      checks.push((signal.warning ? 'TPS 预警' : '长回复')+' · 低于 15 tok/s '+signal.low_tps+'/'+signal.tps_count);
+    }
+  }
+  const reason = [tuning.selected === false ? '候选 · 未参与' : '', tuning.reason, tuning.notice, policy, ...checks].filter(Boolean).join(' · ');
   const at = tuning.changed_at ? ' · '+sampleFormatter.format(tuning.changed_at * 1000) : '';
   const status = '<small class="tuning-status">'+esc((current ? '并发 '+current.concurrency+' · 优先级 '+current.priority+source+' · ' : '')+
     (reason || '等待自动调参')+change+at+stats)+'</small>';

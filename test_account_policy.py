@@ -18,63 +18,110 @@ def ev(t, kind="503", ref=None):
 
 
 class Rules(unittest.TestCase):
-    def run_policy(self, p, records, end, prev=None):
-        return policy.advance(prev or policy.fresh(0), p, records, end)
+    def test_first_503_only_group_changes_and_watch_is_not_needed(self):
+        n, p, _ = policy.advance(policy.fresh(0), 2, [ev(1),ev(1)], 2)
+        self.assertEqual((p, n["rest"]["seconds"]), (2, 72*H))
+        same, _, _ = policy.advance(n, 2, [ev(10)], 11)
+        self.assertEqual(n, same)
+        restored = policy.fresh(3*D + 2)
+        old, p, _ = policy.advance(restored, 2, [ev(1)], 4*D)
+        self.assertNotIn("rest", old)
+        new, p, _ = policy.advance(old, p, [ev(5*D)], 5*D+1)
+        self.assertEqual((p, new["rest"]["seconds"]), (2, 72*H))
 
-    def test_503_exact_day_boundary_and_dedup(self):
-        node, p, _ = self.run_policy(1, [ev(1), ev(1)], 2)
-        self.assertEqual((p, node["strike"]), (4, D+1))
-        same, p, _ = self.run_policy(p, [ev(1)], 3, node)
-        self.assertNotIn("rest", same)
-        due, _, _ = self.run_policy(p, [ev(D)], D+1, node)
-        self.assertEqual(due["rest"]["seconds"], 72*H)
-        new, p, _ = self.run_policy(1, [ev(D+1)], D+2, node)
-        self.assertEqual(p, 4)
-        self.assertNotIn("rest", new)
-        self.assertEqual(new["strike"], 2*D+1)
+    def test_idle_or_old_speed_flags_cannot_change_priority(self):
+        for p in range(1,5):
+            n, priority, _ = policy.advance(policy.fresh(0), p, [ev(1,"slow")]*5, 2*H)
+            self.assertEqual(priority, p)
+            self.assertNotIn("rest", n)
+        old = dict(policy.fresh(0), deferred=dict(kind="tps", at=10))
+        self.assertNotIn("rest", policy.advance(old,4,[],20)[0])
 
-    def test_after_reinstatement_new_watch_not_previous_deadline(self):
-        node, _, _ = self.run_policy(1, [ev(1), ev(10)], 11)
-        watch = policy.restored(node, 4*D)
-        self.assertEqual(watch["strike"], 0)
-        rest, _, _ = self.run_policy(1, [ev(5*D-1)], 5*D, watch)
-        self.assertEqual(rest["rest"]["seconds"], 3*D)
-        again = policy.restored(rest, 8*D)
-        past, p, _ = self.run_policy(1, [ev(9*D)], 9*D+1, again)
-        self.assertNotIn("rest", past)
-        self.assertEqual((p,past["strike"]), (4,10*D))
+    def test_503_wins_even_if_the_same_poll_would_change_priority(self):
+        n, p, _ = policy.advance(policy.fresh(0), 1, [ev(4)], 5, dict(behind=2))
+        self.assertEqual((p, n["rest"]["seconds"]), (1, 72*H))
+        self.assertNotIn("score", n)
 
-    def test_rolling_hour_and_next_distinct_slow(self):
-        slow = [ev(t, "slow") for t in (10, 11, H+9)]
-        n, p, _ = self.run_policy(1, slow, H+10)
-        self.assertEqual((p,n["slow"]), (2,[]))
-        n, p, _ = self.run_policy(3, [ev(2,"slow"),ev(1,"slow"),ev(3,"slow")], 4)
-        self.assertEqual(p,4)
-        self.assertNotIn("rest",n)
-        n, p, _ = self.run_policy(p, [ev(3,"slow"),ev(5,"slow")],6,n)
-        self.assertEqual(n["rest"]["seconds"], H)
-        n, p, _ = self.run_policy(1,[ev(i,"slow") for i in [1,2,H+1]],H+2)
-        self.assertEqual((n["slow"],p),([H+1],1))
 
-    def test_recovery_one_level_per_hour_with_floor(self):
-        n, p, _ = self.run_policy(4, [], H-1)
-        self.assertEqual(p,4)
-        n, p, _ = self.run_policy(4, [], H, n)
-        self.assertEqual(p,3)
-        n, p, _ = self.run_policy(p, [ev(H+1,"slow"),ev(H+2,"slow")], 2*H, n)
-        self.assertEqual(p,2)
-        self.assertEqual(self.run_policy(p,[],5*H,n)[1],1)
+def usage(aid, i, *, model="model-a", tt=5000, **fields):
+    return dict(dict(id=aid*1000+i, request_id=f"{aid}/{model}/{i}", account_id=aid, ts=100+i,
+                     model=model, group_id=19, stream=True, status="success", first_token_ms=tt,
+                     output_tokens=150, duration_ms=10000, service_tier="default",
+                     reasoning_effort="high"), **fields)
 
-    def test_short_rest_does_not_reset_overload(self):
-        n, _, _ = self.run_policy(1,[ev(10),ev(11,"slow")],12)
-        self.assertEqual(n["rest"]["seconds"],H)
-        n = policy.restored(n,H+12)
-        n, _, _ = self.run_policy(4,[ev(H+13)],H+14,n)
-        self.assertEqual(n["rest"]["seconds"],72*H)
 
-    def test_503_wins_over_tps(self):
-        n, _, _ = self.run_policy(4,[ev(10,"slow"),ev(11),ev(12)],13)
-        self.assertEqual(n["rest"]["seconds"],72*H)
+def history(slow, *, models=("m","n"), peers=3, other_slow=0, count=10):
+    rows = []
+    for m in models:
+        for aid in range(1,peers+2):
+            cutoff = slow if aid==1 else other_slow
+            rows.extend(usage(aid,i,model=m,tt=5001 if i<cutoff else 5000) for i in range(count))
+    return sorted(rows, key=lambda x:x["ts"], reverse=True)
+
+
+class Assessment(unittest.TestCase):
+    def score(self, rows, *, changed=0):
+        return policy.assess(rows, {1:dict(policy.fresh(0),changed=changed)}, 19, 200)[1]
+
+    def test_exact_5_and_7_and_no_demotion_past_3(self):
+        for slow, expected in [(4,[1,2,3]),(5,[2,2,3]),(6,[2,2,3]),(7,[2,3,3])]:
+            s=self.score(history(slow))
+            self.assertEqual([policy.priority_step(p,s)[0] for p in (1,2,3)], expected)
+        self.assertEqual(self.score(history(0))["worst"],0)
+
+    def test_solo_model_and_insufficient_peers_only_observe(self):
+        for rows in [history(9,models=("m",)),history(8,peers=2),history(9,count=9),
+                     history(8,other_slow=7),history(10,other_slow=10)]:
+            self.assertEqual(policy.priority_step(1,self.score(rows))[0],1)
+        rows=history(6)
+        for row in rows:
+            if row["account_id"]!=1:
+                row["reasoning_effort"]="medium"
+        self.assertEqual(self.score(rows)["behind"],0)
+
+    def test_peer_boundary_and_new_samples(self):
+        rows=history(5,peers=4)
+        for r in rows:
+            if r["account_id"]!=1 and r["ts"]<103+(r["account_id"]%2):
+                r["first_token_ms"]=6000
+        self.assertEqual(self.score(rows)["behind"],2)  # 50% vs 35%
+        self.assertEqual(self.score(rows,changed=105)["behind"],0)
+        self.assertEqual(self.score(rows,changed=104)["behind"],2)
+        rows[1]["first_token_ms"]=6000
+        self.assertEqual(self.score(rows)["behind"],1)
+
+    def test_recovery_is_one_step_and_requires_traffic(self):
+        for p in (1,2,3,4):
+            self.assertEqual(policy.priority_step(p,self.score(history(2,other_slow=1)))[0],max(1,p-1))
+        self.assertEqual(policy.priority_step(2,self.score(history(2,other_slow=0)))[0],2)
+        self.assertEqual(policy.priority_step(2,self.score(history(0),changed=108))[0],2)
+        self.assertEqual(policy.priority_step(2,self.score(history(3)))[0],2)
+        self.assertEqual(policy.priority_step(3,self.score([]))[0],3)
+
+    def test_filter_before_window_and_dedup(self):
+        records=history(8)
+        for field,value in (("status","error"),("stream",False),("group_id",20),
+                            ("first_token_ms",None),("first_token_ms",True),
+                            ("first_token_ms",10001),("duration_ms",0),("ts",201)):
+            damaged=[dict(r,**{field:value}) if r["account_id"]==1 and r["ts"]==109 else r for r in records]
+            self.assertEqual(self.score(damaged)["full"],0)
+        dup=history(8,count=9)
+        self.assertEqual(self.score(dup+dup)["full"],0)
+        self.assertEqual(policy.assess(records,{1:policy.fresh(0)},19,H+120)[1]["full"],0)
+        self.assertEqual(self.score(history(2,count=12))["worst"],0)
+
+    def test_tps_warning_min_length_strict_threshold_and_no_action(self):
+        rows=[usage(1,i,output_tokens=149 if i<3 else 150) for i in range(10)]
+        self.assertFalse(self.score(rows[1:])["warning"])
+        s=self.score(rows)
+        self.assertEqual((s["low_tps"],s["warning"]),(3,True))
+        self.assertEqual(policy.priority_step(4,s)[0],4)
+        rows[0]["output_tokens"]=127
+        self.assertFalse(self.score(rows)["warning"])
+        rows[0]["output_tokens"]=128
+        self.assertTrue(self.score(rows)["warning"])
+        rows[1]["output_tokens"]=150
+        self.assertFalse(self.score(rows)["warning"])
 
 
 class Collector(unittest.TestCase):
@@ -89,8 +136,7 @@ class Collector(unittest.TestCase):
                  message="server_is_overloaded"),
             dict(account_id=8, upstream_status_code=503, message="bad gateway"),
             dict(account_id=8, upstream_status_code=502, message="server_is_overloaded")])
-        self.data = {policy.ERRORS:[row],policy.USAGE:[dict(row,id=i+1,output_tokens=n,duration_ms=1000)
-                                                      for i,n in enumerate([0,19,20,21])]}
+        self.data = {policy.ERRORS:[row]}
     def read(self,path,params=None):
         if path.endswith('/1'):
             return self.detail
@@ -99,17 +145,30 @@ class Collector(unittest.TestCase):
     def sample(self):
         return policy.collect(self.read,self.at,self.at+60,{7:self.at,8:self.at},{19})
 
-    def test_count_parent_once_and_use_attempt_account_and_strict_tps(self):
+    def test_count_parent_once_and_any_503_without_usage(self):
         sample = self.sample()
         self.assertEqual([x[2] for x in sample[7]],["503"])
-        self.assertEqual([x[2] for x in sample[8]],["slow","ok","ok"])
+        self.assertEqual([x[2] for x in sample[8]],["503"])
         self.assertFalse(policy.collect(self.read,self.at,self.at+60,{8:self.at},{20}))
+
+    def test_gateway_code_and_error_words_do_not_trigger(self):
+        self.detail.update(upstream_errors=[], status_code=503, message="overload")
+        self.assertFalse(self.sample())
+        self.detail.update(upstream_status_code=503)
+        self.assertEqual(list(self.sample()), [8])
+
+    def test_invalid_detail_cannot_be_coerced_to_a_write(self):
+        for changes in (dict(account_id=True), dict(account_id=7.9),
+                        dict(upstream_status_code=503.5), dict(at_unix_ms=False)):
+            self.detail["upstream_errors"] = [dict(dict(account_id=7, upstream_status_code=503), **changes)]
+            with self.assertRaises(ValueError):
+                self.sample()
 
     def test_stalled_account_does_not_replay_other_accounts_old_logs(self):
         cursor = self.at + policy.OVERLAP + 1
         sample = policy.collect(self.read, self.at, cursor+1, {7:cursor, 8:self.at}, {19})
         self.assertNotIn(7, sample)
-        self.assertEqual(len(sample[8]), 3)
+        self.assertEqual(len(sample[8]), 1)
         sample = policy.collect(self.read, self.at, cursor+1, {8:cursor, 7:self.at}, {19})
         self.assertNotIn(8, sample)
         self.assertEqual(len(sample[7]), 1)
@@ -123,7 +182,7 @@ class Collector(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.sample()
         with self.assertRaises(ValueError):
-            list(policy.pages(lambda *_:dict(items=[],total=1,pages=1),policy.USAGE,{},0))
+            list(policy.pages(lambda *_:dict(items=[],total=1,pages=1),policy.ERRORS,{}))
 
 
 class Integration(unittest.TestCase):
@@ -192,27 +251,74 @@ class Integration(unittest.TestCase):
 
     def test_remove_restore_restart_recurrence_and_no_concurrency_writes(self):
         self.cycle(ev(self.tm+1))
-        self.cycle(ev(self.tm+1))
-        self.assertEqual(self.writes,[{"priority":4},{"group_ids":[]}])
+        self.assertEqual(self.writes,[{"group_ids":[]}])
         self.assertEqual(self.node()["rest"]["until"],self.tm+3*D)
         self.cycle(wait=3*D-1)
-        self.assertEqual(len(self.writes),2)
+        self.assertEqual(len(self.writes),1)
         with patch.object(app,"account_tuner",account_tuning.Tuning(account_monitor.ResetCardActions(self.path,"test"))):
             self.cycle(wait=1)
         self.assertEqual(self.writes[-1],{"group_ids":[19]})
         self.cycle(ev(self.tm+1))
         self.assertEqual(self.writes[-1],{"group_ids":[]})
-        self.assertEqual(len(self.writes),4)
+        self.assertEqual(len(self.writes),3)
         self.assertTrue(all(x["verified_at"] for x in self.tuner.journal(1)["rows"]))
 
-    def test_tps_remove_restore_then_hourly_upgrade(self):
-        self.rows[1]["priority"]=3
-        self.cycle(*(ev(self.tm+n,"slow") for n in [1,2,3]))
-        self.cycle(ev(self.tm+1,"slow"))
-        self.assertEqual(self.node()["rest"]["until"],self.tm+H)
-        self.cycle(wait=H)
-        self.cycle(wait=H+policy.LAG)
-        self.assertEqual(self.writes,[{"priority":4},{"group_ids":[]},{"group_ids":[19]},{"priority":3}])
+    def test_synced_usage_adjusts_only_priority_and_never_reuses_an_old_window(self):
+        snapshot = dict(sources={"usage": {"state":"ok"}}, usage_history={"state":"ok"}, usage_logs=[])
+        cursors = {"usage":0}
+        self.enterContext(patch.multiple(app.store, value=snapshot, source_cursors=cursors))
+
+        def batch(slow):
+            snapshot["usage_logs"] = [dict(r,ts=self.tm+r["ts"]-99,request_id=f"{self.tm}/{r['request_id']}")
+                                      for r in history(slow)] + snapshot["usage_logs"]
+            cursors["usage"] = self.tm + 180
+
+        batch(5)
+        snapshot["usage_history"]["state"]="loading"
+        self.cycle(wait=180)
+        self.assertFalse(self.writes)
+        snapshot["usage_history"]["state"]="ok"
+        self.cycle(wait=10)
+        self.assertEqual(self.writes,[{"priority":2}])
+        self.assertNotIn("request_id",str(self.node()))
+        self.assertNotIn("reasoning_effort",str(self.node()))
+        cursors["usage"]=self.tm+180
+        self.cycle(wait=180)
+        self.assertEqual(len(self.writes),1)
+        batch(7)
+        self.cycle(wait=180)
+        batch(0)
+        self.cycle(wait=180)
+        self.assertEqual(self.writes,[{"priority":2},{"priority":3},{"priority":2}])
+        snapshot["sources"]["usage"]["state"]="error"
+        self.cycle(ev(self.tm+1))
+        self.assertEqual(self.writes[-1],{"group_ids":[]})
+
+    def test_upgraded_rest_recovers_but_does_not_activate_a_new_policy(self):
+        self.cycle(ev(self.tm+1))
+        state=self.tuner.read()
+        state["event_policy"]["1"].pop("policy")
+        self.tuner.save(state)
+        self.cycle(wait=3*D)
+        self.assertEqual(self.rows[1]["group_ids"],[19])
+        self.assertIn("策略已变更",self.cycle(ev(self.tm+1)))
+        self.assertFalse(app.tuning_controls("operator")["active"])
+        self.assertEqual(len(self.writes),2)
+        with patch.object(app.time,"time",side_effect=lambda:self.tm):
+            self.assertFalse(app.change_tuning(False,0,"operator",1))
+            self.assertFalse(app.change_tuning(True,1,"operator",1))
+        self.assertTrue(app.tuning_controls("operator")["active"])
+        self.cycle(ev(self.tm+1))
+        self.assertEqual(self.writes[-1],{"group_ids":[]})
+
+    def test_tps_warning_never_removes_even_at_priority_four(self):
+        self.rows[1]["priority"]=4
+        score=policy.assess([usage(1,i,output_tokens=130) for i in range(10)],{1:policy.fresh(0)},19,200)
+        with patch.object(app, "policy_scores", return_value=score):
+            self.cycle()
+        self.assertTrue(self.tuner.read()["accounts"]["1"]["score"]["warning"])
+        self.cycle(wait=2*H)
+        self.assertFalse(self.writes)
 
     def test_operator_must_be_able_to_pause_policy(self):
         for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},
@@ -257,7 +363,7 @@ class Integration(unittest.TestCase):
             self.assertTrue(self.cycle(ev(self.tm+1),ev(self.tm+2)))
             self.assertTrue(self.cycle())
             write.assert_called_once()
-        self.rows[1].update(group_ids=[],priority=4)
+        self.rows[1].update(group_ids=[])
         self.cycle()
         self.assertIn("rest",self.node())
         self.assertNotIn("intent",self.node())
@@ -267,7 +373,7 @@ class Integration(unittest.TestCase):
         with patch.object(app.EventBackend,"apply",side_effect=app.APIError("unknown")):
             self.cycle(ev(self.tm+1),ev(self.tm+2))
         tid = self.node()["intent"]["id"]
-        self.rows[1].update(group_ids=[],priority=4)
+        self.rows[1].update(group_ids=[])
         with patch.object(app,"TUNING_GROUPS",{20}):
             self.assertTrue(self.cycle())
             self.assertFalse(policy.reconcile(self.tuner,app.EventBackend(),1,tid,"operator"))
@@ -294,12 +400,12 @@ class Integration(unittest.TestCase):
         self.cycle()
         self.assertEqual(len(self.writes),2)
 
-    def test_rest_limit_includes_unknown_intents_and_rechecks(self):
+    def test_unknown_removal_defers_and_rechecks(self):
         state=self.tuner.read()
         state["event_policy"]["2"]=dict(policy.fresh(self.tm),intent={"action":"remove"})
         self.tuner.save(state)
-        self.assertIn("名额",self.cycle(ev(self.tm+1),ev(self.tm+2)))
-        self.assertEqual(self.writes,[{"priority":4}])
+        self.assertIn("回执",self.cycle(ev(self.tm+1),ev(self.tm+2)))
+        self.assertFalse(self.writes)
         self.assertIn("deferred",self.node())
         state=self.tuner.read()
         del state["event_policy"]["2"]
@@ -360,7 +466,7 @@ class Integration(unittest.TestCase):
                 self.assertFalse(app.change_tuning(True,2,"operator",1))
             self.samples={2:[ev(self.tm+1)],1:[ev(self.tm+1)]}
             self.assertFalse(app.tuning_cycle(self.tm+70))
-            self.assertEqual(self.writes[-1],{"priority":4})
+            self.assertEqual(self.writes[-1],{"group_ids":[]})
             self.assertEqual(self.rows[2]["priority"],1)
         self.assertFalse(app.change_tuning(False,3,"operator",1))
         self.assertTrue(self.tuner.read()["paused"])
@@ -434,7 +540,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(app.tuning_controls("operator")["members"],[1])
         self.assertFalse(self.writes)
 
-    def test_shared_sample_only_targets_enrolled_members_with_single_rest(self):
+    def test_shared_sample_breaks_each_enrolled_member_with_capacity(self):
         self.setup_rollout()
         self.permitted={1,2,3}
         self.assertFalse(app.rollout(1,19,1,"operator",[1,2,3])[0])
@@ -442,18 +548,37 @@ class Integration(unittest.TestCase):
         self.samples={i:[ev(self.tm+1),ev(self.tm+2)] for i in (1,2,4)}
         self.tm+=80
         with patch.object(policy,"collect",return_value=self.samples) as collect:
-            self.assertIn("名额",app.tuning_cycle(self.tm))
+            self.assertFalse(app.tuning_cycle(self.tm))
             collect.assert_called_once()
             self.assertEqual(set(collect.call_args.args[3]),{1,2,3})
         self.assertEqual(self.rows[1]["group_ids"],[])
-        self.assertEqual(self.rows[2]["group_ids"],[19])
-        self.assertEqual(self.rows[2]["priority"],4)
+        self.assertEqual(self.rows[2]["group_ids"],[])
+        self.assertEqual(self.rows[2]["priority"],1)
         self.assertEqual(self.rows[4]["priority"],1)
         self.assertTrue(app.rollout(1,19,3,"operator",[1])[0])
         self.assertTrue(all("concurrency" not in w for w in self.writes))
         with patch.object(policy,"collect",side_effect=ValueError("logs fail")), self.assertRaises(ValueError):
             self.cycle(wait=3*D)
         self.assertEqual(self.rows[1]["group_ids"],[19])
+
+    def test_two_failing_members_are_not_each_others_backup(self):
+        self.setup_rollout()
+        self.permitted={1,2}
+        self.assertFalse(app.rollout(1,19,1,"operator",[1,2])[0])
+        self.assertFalse(app.change_tuning(True,2,"operator",1,[1,2]))
+        self.rows={i:self.rows[i] for i in [1,2,3]}
+        self.samples={i:[ev(self.tm+1)] for i in (1,2)}
+        self.tm+=10
+        self.assertIn("备用容量不足",app.tuning_cycle(self.tm))
+        self.assertFalse(self.writes)
+        self.assertTrue(all("deferred" in n for n in self.tuner.read()["event_policy"].values()))
+        self.rows[4]=dict(self.original,id=4)
+        self.cycle(wait=10)
+        self.assertEqual(self.writes,[{"group_ids":[]},{"group_ids":[]}])
+        self.rows[1]["group_ids"]=[20]
+        self.assertIn("变化",self.cycle(wait=3*D))
+        self.assertEqual(self.rows[1]["group_ids"],[20])
+        self.assertEqual(self.rows[2]["group_ids"],[19])
 
     def test_recover_secondary_when_primary_leaves_registration(self):
         self.setup_rollout()

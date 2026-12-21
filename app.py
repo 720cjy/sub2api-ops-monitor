@@ -60,8 +60,7 @@ account_tuner = account_tuning.Tuning(reset_card_actions)
 tuning_write_lock = threading.Lock()
 tuning_wakeup = threading.Event()
 # Start with one verified account. Expanding scope is always a separate operator action.
-TUNING_POLICY = "overload_tps"
-MAX_RESTING = 1
+TUNING_POLICY = account_policy.POLICY
 TUNING_ENABLED = ACCOUNT_MONITOR_ENABLED and account_tuning.configured()
 TUNING_ACCOUNTS = account_tuning.ids("OPS_ACCOUNT_TUNING_ACCOUNT_IDS", 16) if TUNING_ENABLED else frozenset()
 TUNING_GROUPS = account_tuning.ids("OPS_ACCOUNT_TUNING_GROUP_IDS", 8) if TUNING_ENABLED else frozenset()
@@ -1680,7 +1679,7 @@ class Store:
             tag = self._tag(start, end)
         out["window"] = {"start": start, "end": end, "retained_after": time.time() - DATA_RETENTION_HOURS * 3600}
         out["rotation"] = self.rotation.snapshot()
-        out["tuning"] = {"enabled": TUNING_ENABLED, "policy": TUNING_POLICY, "max_resting": MAX_RESTING,
+        out["tuning"] = {"enabled": TUNING_ENABLED, "policy": TUNING_POLICY,
                          **(tuning_status if TUNING_ENABLED else {})}
         return tag, sanitize(out)
 
@@ -2190,6 +2189,7 @@ class TuningBackend:
         self.client = client
         self.metrics = metrics
         self.membership_reader = membership_reader
+        self.excluded_backups = set()
 
     def full_groups_match(self, account_id, scoped, *, full=None, allow_empty=False):
         reader = self.membership_reader
@@ -2257,7 +2257,7 @@ class TuningBackend:
         memberships = set(group_ids_for(target))
         if not required or not memberships:
             return False
-        excluded = schedule_journal.pending_pauses() | {str(account_id)}
+        excluded = schedule_journal.pending_pauses() | {str(account_id)} | self.excluded_backups
         checks = {(group, model): 0 for group in memberships for model in required}
         resting = {(str(entry["account_id"]), entry["group_id"]) for entry in store.rotation.entries.values()
                    if entry["status"] != "ready"}
@@ -2467,8 +2467,8 @@ class EventBackend(TuningBackend):
             body["group_ids"] = after["groups"]
         if before["priority"] != after["priority"]:
             body["priority"] = after["priority"]
-        if not body:
-            raise APIError("无策略变更")
+        if len(body) != 1:
+            raise APIError("每次只允许调整优先级或原分组之一")
         response = self.client.put(account_tuning.ACCOUNT_PATH + str(aid), body)
         if isinstance(response, dict) and response.get("code") not in (None, 0, 200):
             raise APIError("主站拒绝策略写入")
@@ -2573,6 +2573,23 @@ def policy_logs(cursors, end, *, cancel=None):
     reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key, cancel=cancel)
     return account_policy.collect(reader.get, min(cursors.values()) - account_policy.OVERLAP,
                                   end, cursors, TUNING_GROUPS)
+
+
+def policy_scores(nodes, group, stamp):
+    # Read only a fully backfilled, recently synchronized local usage snapshot.
+    # Collection/validation of 503s and due returns never depends on this feed.
+    end = int(stamp // 60) * 60 - 60
+    due = {aid: node for aid, node in nodes.items()
+           if node.get("score", {}).get("at", 0) < end and node["since"] < end}
+    if not due:
+        return {}
+    with store.lock:
+        usage = store.value["sources"]["usage"]
+        logs = store.value["usage_logs"]
+        if (usage.get("state") != "ok" or store.value["usage_history"].get("state") != "ok"
+                or store.source_cursors.get("usage", 0) < end):
+            return {}
+    return account_policy.assess(logs, due, group, end)
 
 
 def finish_probe(state, backend, aid):
@@ -2687,7 +2704,7 @@ def change_tuning(running, version, actor, aid, members=None):
 
 def event_cycle(stamp):
     if not policy_control_available():
-        return "503 / TPS 策略缺少可暂停调参的授权操作员，未运行"
+        return "首字调度与 503 熔断缺少可暂停调参的授权操作员，未运行"
     end = int(stamp) - account_policy.LAG
     with tuning_write_lock:
         state = account_tuner.read()
@@ -2717,7 +2734,9 @@ def event_cycle(stamp):
         if not pending and set(ids) <= set(state["holds"]):
             return "试点账号人工暂挂"
 
-    def evaluate(member, events):
+    excluded_backups = {str(i) for i in pending}
+
+    def evaluate(member, events, score=None):
         with tuning_write_lock, store.rotation.lock:
             live = account_tuner.read()
             if (live.get("paused") or live.get("control_version") != version or live["trial"]
@@ -2727,44 +2746,47 @@ def event_cycle(stamp):
                 return "账号暂挂或授权已变化"
             store.rotation.ensure_storage()
             try:
-                return account_policy.process(account_tuner, live, EventBackend(), member, events,
-                                              end, TUNING_GROUPS, MAX_RESTING)
+                backend = EventBackend()
+                backend.excluded_backups = excluded_backups
+                return account_policy.process(account_tuner, live, backend, member, events,
+                                              end, TUNING_GROUPS, score=score)
             except (APIError, CapacityDeferred):
                 return "账号读写未确认，检查权限及待核对记录"
 
     # Always complete recoveries first. A broken usage endpoint must not strand a resting account.
+    waiting = ""
     for member in pending:
         error = evaluate(member, ())
-        if error:
-            return error
+        waiting = waiting or error
     if missing:
-        return "登记范围变化，停止新调参"
+        return waiting or "登记范围变化，停止新调参"
     cursors = {}
     for member in ids:
         node = nodes[str(member)]
         if member in pending or member in state["holds"] or node["cursor"] >= end:
             continue
-        if node["cursor"] < end - account_policy.DAY:
-            with tuning_write_lock:
-                live = account_tuner.read()
-                if (live.get("control_version") != version or live.get("paused")
-                        or live["event_policy"][str(member)] != node):
-                    return "开关或记录已变化，本轮停止"
-                node.update(account_policy.fresh(end-account_policy.DAY, strike=node["strike"], watch=node["watch"]))
-                live["event_policy"][str(member)] = node
-                account_tuner.save(live)
-        cursors[member] = node["cursor"]
+        if node.get("policy") != account_policy.POLICY:
+            waiting = "策略已变更，需先暂停并确认开启首字调度"
+            continue
+        cursors[member] = max(node["cursor"], end - account_policy.DAY)
     if not cursors:
-        return "" if pending else "等待首个完整采样区间"
+        return waiting or ("" if pending else "等待首个完整采样区间")
     events = policy_logs(cursors, end, cancel=tuning_wakeup)
-    waiting = ""
+    # Two failing members must never count as each other's backup.
+    excluded_backups.update(str(i) for i in cursors if events.get(i) or nodes[str(i)].get("deferred"))
+    # Prioritize every detected breaker before attempting a single TTFT adjustment.
+    regular = {}
     for member in cursors:
-        error = evaluate(member, events.get(member, ()))
-        if error:
-            if error not in ("静置名额已满，保留分组并等待复核", "授权、分组或调度状态变化",
-                             "备用容量不足或状态已变化", "账号暂挂或授权已变化"):
-                return error
+        node = nodes[str(member)]
+        if events.get(member) or node.get("deferred"):
+            error = evaluate(member, events.get(member, ()))
             waiting = waiting or error
+        else:
+            regular[member] = node
+    scores = policy_scores(regular, pilot["group"], stamp)
+    for member in regular:
+        error = evaluate(member, (), scores.get(member))
+        waiting = waiting or error
     return waiting
 
 
@@ -2783,7 +2805,7 @@ def tuning_display(row, state, snapshot):
         summary.update(verified_at=verified, source="主站回读")
     if not state.get("paused") and row["id"] in selected_accounts(state.get("pilot", {})) and (
             summary.get("reason", "").startswith("移组核验通过")):
-        summary["reason"] = "503 + TPS 试点已开启"
+        summary["reason"] = "首字调度与 503 熔断已开启"
     return {**summary, "hold": row["id"] in state["holds"],
             "selected": row["id"] in selected_accounts(state.get("pilot", {}))}
 
@@ -2792,7 +2814,7 @@ def tuning_controls(actor):
     if not TUNING_ENABLED:
         return {"can_control": False, "readonly": "服务端未启用自动调参"}
     if not policy_control_available():
-        return {"can_control": False, "readonly": "503 / TPS 策略需要可暂停调参的授权操作员"}
+        return {"can_control": False, "readonly": "首字调度与 503 熔断需要可暂停调参的授权操作员"}
     if not TUNING_READY:
         return {"can_control": False, "readonly": "试点范围或调参密钥未配置完整"}
     try:
@@ -2802,7 +2824,9 @@ def tuning_controls(actor):
     allowed = can_schedule_accounts(actor)
     pilot = state.get("pilot", {})
     running = not state.get("paused", False)
-    active = bool(running and pilot.get("verified_at") and pilot_matches(pilot, pilot.get("id")))
+    compatible = all(state.get("event_policy", {}).get(str(i), {}).get("policy") == TUNING_POLICY
+                     for i in selected_accounts(pilot))
+    active = bool(running and compatible and pilot.get("verified_at") and pilot_matches(pilot, pilot.get("id")))
     info = {"running": running, "active": active, "version": state.get("control_version", 0),
             "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
     if allowed:
@@ -2819,7 +2843,7 @@ def tuning_controls(actor):
 def tuning_loop():
     global tuning_status
     if TUNING_READY and not policy_control_available():
-        tuning_status = {**tuning_status, "waiting": "", "error": "503 / TPS 策略缺少可暂停调参的授权操作员，未运行"}
+        tuning_status = {**tuning_status, "waiting": "", "error": "首字调度与 503 熔断缺少可暂停调参的授权操作员，未运行"}
         return
     if not TUNING_READY:
         # An opt-in pilot can be absent on an otherwise healthy monitor.
@@ -2851,7 +2875,7 @@ def tuning_loop():
                     account_tuner.expire_unobserved_trial(time.time())
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, KeyError, TypeError):
                 pass
-        tuning_wakeup.wait(60)
+        tuning_wakeup.wait(account_policy.POLL)
 
 
 def recovery_loop() -> None:
