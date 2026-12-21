@@ -135,6 +135,16 @@ test('the home page opens today’s request logs and still switches tabs and dat
       previous:{priority:before,concurrency:6}, target:{priority:after,concurrency:2}, ...extra};
     return vm.runInContext('journalRow(row)', context);
   };
+  vm.runInContext("renderTuningStatus({enabled:true, policy:'overload_tps',max_resting:1})", context);
+  assert.equal(get('event-rules').hidden, false);
+  assert.equal(get('window-rules').hidden, true);
+  assert.match(get('rotation').textContent, /503 .*TPS.*移组.*最多 1 个账号/);
+  assert.match(logRow(4, 4, {kind:'policy', action:'remove', reason:'<alert>', rest_until:1}),
+    /移组静置.*&lt;alert&gt;.*到期/);
+  assert.match(logRow(4, 4, {kind:'policy', action:'return', reason:'已恢复'}), /恢复原分组/);
+  vm.runInContext("renderTuningStatus({enabled:true})", context);
+  assert.equal(get('event-rules').hidden, true);
+  assert.equal(get('window-rules').hidden, false);
   assert.match(logRow(6, 2), /&lt;script&gt;.*优先级升级.*6 → 2.*待核对/);
   assert.match(logRow(1, 3, {verified_at:1}), /优先级降级.*回读确认/);
   assert.match(logRow(2, 2), /降并发.*2（不变）/);
