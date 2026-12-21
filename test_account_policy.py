@@ -133,15 +133,15 @@ class Integration(unittest.TestCase):
         self.tuner = account_tuning.Tuning(account_monitor.ResetCardActions(self.path,"test"))
         self.tm = 1000000
         self.original = dict(platform="openai", type="oauth", schedulable=True, status="active",
-                             group_ids=[19,20], credentials={"model_mapping":{"m":"m"}},
+                             group_ids=[19], credentials={"model_mapping":{"m":"m"}},
                              priority=1, concurrency=2, expires_at=None)
         self.rows = {aid:dict(self.original,id=aid) for aid in [1,2,3]}
         self.writes=[]
         self.samples={}
         self.enterContext(patch.multiple(app, account_tuner=self.tuner,
             schedule_journal=account_monitor.ScheduleJournal(self.tuner.ledger),
-            TUNING_API_KEY="adm_sc_synthetic",membership_key="full-read-only",
-            TUNING_GROUPS={19,20},TUNING_ACCOUNTS={1},EVENT_POLICY=True,
+            TUNING_API_KEY="adm_sc_"+"a"*24+"_"+"c"*64,membership_key="full-read-only",
+            TUNING_GROUPS={19},TUNING_ACCOUNTS={1},TUNING_READY=True,TUNING_ENABLED=True,
             ACCOUNT_SCHEDULING_ENABLED=True,SCHEDULING_OPERATORS={"operator"},
             SCHEDULING_API_KEY="",AUDIT_PROXY_SECRET="synthetic",
             MIN_GROUP_CAPACITY=1,MIN_GROUP_MODEL_CAPACITY=1))
@@ -152,7 +152,13 @@ class Integration(unittest.TestCase):
         self.enterContext(patch.object(account_monitor,"_config",return_value=("https://invalid.example","key")))
         self.enterContext(patch.object(app,"Client",side_effect=self.client))
         self.enterContext(patch.object(policy,"collect",side_effect=lambda *_:self.samples))
-        self.assertFalse(app.tuning_cycle(self.tm))
+        self.enterContext(patch.object(app, "tuning_wakeup", app.threading.Event()))
+        self.enterContext(patch.object(app, "tuning_status", dict(app.tuning_status)))
+        state=self.tuner.read()
+        state.update(pilot=dict(id=1,group=19,writer=app.writer_ref(),verified_at=self.tm-1,checking=False),
+                     paused=False,control_version=0,event_policy={"1":policy.fresh(self.tm)})
+        self.tuner.save(state)
+        self.assertIn("等待首个",app.tuning_cycle(self.tm))
 
     def client(self,url,key):
         fixture = self
@@ -165,11 +171,14 @@ class Integration(unittest.TestCase):
                     row.pop("credentials",None)
                 return dict(data=row)
             def put(self,path,body):
-                fixture.assertEqual(key,"adm_sc_synthetic")
-                fixture.assertEqual(path,"/api/v1/admin/accounts/1")
-                fixture.assertIn("intent",fixture.node())
+                fixture.assertEqual(key,"adm_sc_"+"a"*24+"_"+"c"*64)
+                aid=int(path.split("/")[-1])
+                fixture.assertIn(aid,getattr(fixture,"permitted",{1}))
+                fixture.assertEqual(path,"/api/v1/admin/accounts/"+str(aid))
+                fixture.assertIn("intent",fixture.tuner.read()["event_policy"][str(aid)])
+                fixture.assertFalse(set(body)-{"priority","group_ids"})
                 fixture.writes.append(body)
-                fixture.rows[1].update(body)
+                fixture.rows[aid].update(body)
                 return dict(code=0)
         return Client()
 
@@ -190,7 +199,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.writes),2)
         with patch.object(app,"account_tuner",account_tuning.Tuning(account_monitor.ResetCardActions(self.path,"test"))):
             self.cycle(wait=1)
-        self.assertEqual(self.writes[-1],{"group_ids":[19,20]})
+        self.assertEqual(self.writes[-1],{"group_ids":[19]})
         self.cycle(ev(self.tm+1))
         self.assertEqual(self.writes[-1],{"group_ids":[]})
         self.assertEqual(len(self.writes),4)
@@ -203,7 +212,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.node()["rest"]["until"],self.tm+H)
         self.cycle(wait=H)
         self.cycle(wait=H+policy.LAG)
-        self.assertEqual(self.writes,[{"priority":4},{"group_ids":[]},{"group_ids":[19,20]},{"priority":3}])
+        self.assertEqual(self.writes,[{"priority":4},{"group_ids":[]},{"group_ids":[19]},{"priority":3}])
 
     def test_operator_must_be_able_to_pause_policy(self):
         for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},
@@ -217,7 +226,7 @@ class Integration(unittest.TestCase):
         self.cycle(ev(self.tm+1),ev(self.tm+2))
         del self.rows[1]["group_ids"]
         self.cycle(wait=3*D)
-        self.assertEqual(self.writes[-1],{"group_ids":[19,20]})
+        self.assertEqual(self.writes[-1],{"group_ids":[19]})
         self.assertNotIn("rest",self.node())
 
     def test_never_write_to_an_out_of_range_priority_or_unverified_model(self):
@@ -229,17 +238,16 @@ class Integration(unittest.TestCase):
 
     def test_manual_drift_or_shrunk_scope_never_overwritten(self):
         self.cycle(ev(self.tm+1),ev(self.tm+2))
-        with patch.object(app,"TUNING_GROUPS",{19}):
+        with patch.object(app,"TUNING_GROUPS",{20}):
             self.assertTrue(self.cycle(wait=3*D))
-        self.rows[1]["group_ids"]=[19]
+        self.rows[1]["group_ids"]=[20]
         self.assertTrue(self.cycle())
         self.assertEqual(len(self.writes),1)
 
     def test_capacity_and_pending_operator_block_write(self):
-        self.rows[2]["group_ids"]=[19]
-        self.rows[3]["group_ids"]=[19]
+        self.rows[3]["group_ids"]=[20]
         self.assertTrue(self.cycle(ev(self.tm+1),ev(self.tm+2)))
-        self.rows[3]["group_ids"]=[19,20]
+        self.rows[3]["group_ids"]=[19]
         app.schedule_journal.begin(1,"pending",False)
         self.assertTrue(self.cycle(ev(self.tm+1)))
         self.assertFalse(self.writes)
@@ -260,7 +268,7 @@ class Integration(unittest.TestCase):
             self.cycle(ev(self.tm+1),ev(self.tm+2))
         tid = self.node()["intent"]["id"]
         self.rows[1].update(group_ids=[],priority=4)
-        with patch.object(app,"TUNING_GROUPS",{19}):
+        with patch.object(app,"TUNING_GROUPS",{20}):
             self.assertTrue(self.cycle())
             self.assertFalse(policy.reconcile(self.tuner,app.EventBackend(),1,tid,"operator"))
             self.assertIn("intent",self.node())
@@ -280,8 +288,8 @@ class Integration(unittest.TestCase):
         self.tuner.set_running(False,0,"user")
         self.assertIn("暂停",self.cycle(wait=3*D))
         self.tuner.set_running(True,1,"user")
-        with patch.object(app,"EVENT_POLICY",False):
-            self.assertIn("静置",self.cycle())
+        with patch.object(app,"TUNING_API_KEY","adm_sc_other"):
+            self.assertIn("授权变化",self.cycle())
         self.assertEqual(len(self.writes),1)
         self.cycle()
         self.assertEqual(len(self.writes),2)
@@ -323,6 +331,154 @@ class Integration(unittest.TestCase):
         with patch.object(app,"TUNING_ACCOUNTS",{1,2}):
             self.cycle()
             with patch.object(policy,"collect",side_effect=ValueError("no data")):
-                with self.assertRaises(ValueError):
-                    self.cycle(wait=3*D)
-        self.assertEqual(self.writes[-1],{"group_ids":[19,20]})
+                self.assertFalse(self.cycle(wait=3*D))
+        self.assertEqual(self.writes[-1],{"group_ids":[19]})
+
+    def clear_pilot(self):
+        self.tuner.save(dict(trial=None,window=None,accounts={},holds=[],paused=True))
+
+    def test_separate_probe_start_and_immutable_binding(self):
+        self.clear_pilot()
+        self.assertTrue(app.change_tuning(True,0,"operator",1))
+        self.assertTrue(app.verify_pilot(2,19,0,"operator"))
+        self.assertTrue(app.verify_pilot(1,20,0,"operator"))
+        self.assertTrue(app.verify_pilot(1,19,1,"operator"))
+        self.assertFalse(self.writes)
+        self.assertFalse(app.verify_pilot(1,19,0,"operator"))
+        self.assertEqual(self.writes,[{"group_ids":[]},{"group_ids":[19]}])
+        control=app.tuning_controls("operator")
+        self.assertTrue(control["verified_at"])
+        self.assertEqual(control["version"],2)
+        self.assertFalse(control["running"])
+        self.assertNotIn("key_ref",app.tuning_controls("viewer"))
+        self.assertTrue(app.change_tuning(True,0,"operator",1))
+        with patch.object(app,"TUNING_ACCOUNTS",{1,2}):
+            self.assertTrue(app.verify_pilot(2,19,2,"operator"))
+            self.assertTrue(app.verify_pilot(1,19,2,"operator"))
+            self.assertTrue(app.change_tuning(True,2,"operator",2))
+            with patch.object(app.time,"time",return_value=self.tm):
+                self.assertFalse(app.change_tuning(True,2,"operator",1))
+            self.samples={2:[ev(self.tm+1)],1:[ev(self.tm+1)]}
+            self.assertFalse(app.tuning_cycle(self.tm+70))
+            self.assertEqual(self.writes[-1],{"priority":4})
+            self.assertEqual(self.rows[2]["priority"],1)
+        self.assertFalse(app.change_tuning(False,3,"operator",1))
+        self.assertTrue(self.tuner.read()["paused"])
+
+    def test_probe_recovers_after_lost_reply_while_still_paused(self):
+        self.clear_pilot()
+        original=app.EventBackend.apply
+        def lost(backend,*args):
+            original(backend,*args)
+            raise app.APIError("after write")
+        with patch.object(app.EventBackend,"apply",lost), self.assertRaises(app.APIError):
+            app.verify_pilot(1,19,0,"operator")
+        self.assertFalse(self.rows[1]["group_ids"])
+        self.assertTrue(app.change_tuning(True,1,"operator",1))
+        with patch.object(app,"account_tuner",account_tuning.Tuning(account_monitor.ResetCardActions(self.path,"test"))):
+            self.assertIn("核验通过",self.cycle())
+        self.assertEqual(self.writes,[{"group_ids":[]},{"group_ids":[19]}])
+        self.assertTrue(self.tuner.read()["paused"])
+
+    def test_probe_must_have_capacity_and_only_one_group(self):
+        self.clear_pilot()
+        self.rows[1]["group_ids"]=[19,20]
+        self.assertTrue(app.verify_pilot(1,19,0,"operator"))
+        self.rows[1]["group_ids"]=[19]
+        self.rows[2]["schedulable"]=False
+        self.assertTrue(app.verify_pilot(1,19,0,"operator"))
+        self.assertFalse(self.writes)
+        self.assertNotIn("pilot",self.tuner.read())
+
+    def test_custom_membership_priority_blocks_probe_and_removal(self):
+        self.rows[1]["account_groups"]=[{"group_id":19,"priority":7}]
+        self.assertTrue(self.cycle(ev(self.tm+1),ev(self.tm+2)))
+        self.clear_pilot()
+        self.assertTrue(app.verify_pilot(1,19,0,"operator"))
+        self.assertFalse(self.writes)
+
+    def setup_rollout(self):
+        self.enterContext(patch.object(app,"TUNING_ACCOUNTS",{1,2,3,4}))
+        self.enterContext(patch.object(app.time,"time",side_effect=lambda:self.tm))
+        self.rows.update({aid:dict(self.original,id=aid) for aid in [4,5,6]})
+        self.assertFalse(app.change_tuning(False,0,"operator",1))
+
+    def test_preview_excludes_drift_and_never_writes(self):
+        self.setup_rollout()
+        self.rows[3]["group_ids"]=[19,20]
+        self.rows[4]["schedulable"]=False
+        self.assertEqual(app.rollout(1,19,1,"operator"),("",[1,2]))
+        self.assertTrue(app.rollout(1,19,1,"operator",[1,3])[0])
+        self.assertTrue(app.rollout(1,20,1,"operator",[1,2])[0])
+        self.assertTrue(app.rollout(2,19,1,"operator",[1,2])[0])
+        self.assertFalse(self.writes)
+        self.assertEqual(app.tuning_controls("operator")["members"],[1])
+
+    def test_rollout_version_scope_and_batch_limits(self):
+        self.setup_rollout()
+        for members in ([1,2,3,4],[2,3],[1,1],[True,2],[1,5],[],[3,1]):
+            self.assertTrue(app.rollout(1,19,1,"operator",members)[0])
+        self.assertEqual(app.rollout(1,19,1,"operator",[1,2,3]),("",[1,2,3]))
+        self.assertTrue(app.rollout(1,19,1,"operator",[1,2,3,4])[0])
+        self.assertTrue(app.rollout(1,19,2,"operator",[1,4])[0])
+        self.assertEqual(app.rollout(1,19,2,"operator",[1,2,3,4]),("",[1,2,3,4]))
+        self.assertEqual(app.tuning_controls("operator")["members"],[1,2,3,4])
+        self.assertNotIn("members",app.tuning_controls("viewer"))
+        self.assertTrue(self.tuner.read()["paused"])
+        self.assertTrue(app.change_tuning(True,3,"operator",1))
+        self.assertTrue(app.change_tuning(True,3,"operator",1,[1,2]))
+        self.assertFalse(app.change_tuning(True,3,"operator",1,[1,2,3,4]))
+        self.assertTrue(app.rollout(1,19,4,"operator",[1])[0])
+        self.assertFalse(app.change_tuning(False,4,"operator",1))
+        self.assertFalse(app.rollout(1,19,5,"operator",[1])[0])
+        self.assertEqual(app.tuning_controls("operator")["members"],[1])
+        self.assertFalse(self.writes)
+
+    def test_shared_sample_only_targets_enrolled_members_with_single_rest(self):
+        self.setup_rollout()
+        self.permitted={1,2,3}
+        self.assertFalse(app.rollout(1,19,1,"operator",[1,2,3])[0])
+        self.assertFalse(app.change_tuning(True,2,"operator",1,[1,2,3]))
+        self.samples={i:[ev(self.tm+1),ev(self.tm+2)] for i in (1,2,4)}
+        self.tm+=80
+        with patch.object(policy,"collect",return_value=self.samples) as collect:
+            self.assertIn("名额",app.tuning_cycle(self.tm))
+            collect.assert_called_once()
+            self.assertEqual(set(collect.call_args.args[3]),{1,2,3})
+        self.assertEqual(self.rows[1]["group_ids"],[])
+        self.assertEqual(self.rows[2]["group_ids"],[19])
+        self.assertEqual(self.rows[2]["priority"],4)
+        self.assertEqual(self.rows[4]["priority"],1)
+        self.assertTrue(app.rollout(1,19,3,"operator",[1])[0])
+        self.assertTrue(all("concurrency" not in w for w in self.writes))
+        with patch.object(policy,"collect",side_effect=ValueError("logs fail")), self.assertRaises(ValueError):
+            self.cycle(wait=3*D)
+        self.assertEqual(self.rows[1]["group_ids"],[19])
+
+    def test_recover_secondary_when_primary_leaves_registration(self):
+        self.setup_rollout()
+        self.permitted={1,2}
+        self.assertFalse(app.rollout(1,19,1,"operator",[1,2])[0])
+        self.assertFalse(app.change_tuning(True,2,"operator",1,[1,2]))
+        self.samples={2:[ev(self.tm+1),ev(self.tm+2)]}
+        self.tm+=80
+        self.assertFalse(app.tuning_cycle(self.tm))
+        self.assertEqual(self.rows[2]["group_ids"],[])
+        with patch.object(app,"TUNING_ACCOUNTS",{2}):
+            self.assertIn("登记范围变化",self.cycle(wait=3*D))
+        self.assertEqual(self.rows[2]["group_ids"],[19])
+
+    def test_global_switch_cannot_activate_or_expand_a_pilot(self):
+        self.assertFalse(app.change_scheduler(False,0,"operator"))
+        self.assertTrue(app.change_scheduler(True,1,"operator"))
+        self.assertEqual(app.tuning_controls("operator")["members"],[1])
+        self.assertFalse(app.tuning_controls("operator")["active"])
+        self.clear_pilot()
+        with patch.object(app,"TUNING_API_KEY","adm_sc_sample"):
+            self.assertTrue(app.tuning_controls("operator")["can_control"])
+            self.assertFalse(app.tuning_controls("operator")["can_verify"])
+            self.assertFalse(app.change_scheduler(True,0,"operator"))
+            self.assertIn("待命",self.cycle(ev(self.tm+1)))
+            self.assertTrue(app.verify_pilot(1,19,1,"operator"))
+            self.assertFalse(app.change_scheduler(False,1,"operator"))
+        self.assertFalse(self.writes)

@@ -76,9 +76,9 @@ test('the home page opens today’s request logs and still switches tabs and dat
   tabs.find(b => b.dataset.tab === 'rotation-board').onclick();
   assertTab('rotation-board');
   assert.doesNotMatch(html, /api\/rotation\/(settings|toggle)/);
-  assert.match(html, /并发与优先级/);
+  assert.doesNotMatch(html, /并发与优先级|并发和优先级|window-rules/);
   vm.runInContext("renderTuningStatus({enabled:true, waiting:'等待完整采样'})", context);
-  assert.equal(get('rotation').textContent, '自动调参已启用 · 等待完整采样');
+  assert.match(get('rotation').textContent, /503 .* TPS.*并发不变.*等待完整采样/);
   get('timeline-select').value = '6';
   const onChange = select.match(/onchange="([^"]+)"/)[1];
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
@@ -137,15 +137,31 @@ test('the home page opens today’s request logs and still switches tabs and dat
     return vm.runInContext('journalRow(row)', context);
   };
   vm.runInContext("renderTuningStatus({enabled:true, policy:'overload_tps',max_resting:1})", context);
-  assert.equal(get('event-rules').hidden, false);
-  assert.equal(get('window-rules').hidden, true);
-  assert.match(get('rotation').textContent, /503 .*TPS.*移组.*最多 1 个账号/);
+  assert.equal(get('tuning-toggle').disabled, true);
+  const pilot = {enabled:true, policy:'overload_tps', running:false, can_control:true,
+    candidates:[11,12], group_id:19, version:0};
+  context.pilot = pilot;
+  get('pilot-account').value='11';
+  vm.runInContext('renderTuningStatus(pilot)', context);
+  assert.equal(get('pilot-verify').disabled, false);
+  assert.equal(get('tuning-toggle').disabled, true);
+  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,verified_at:1})', context);
+  assert.equal(get('pilot-verify').disabled, true);
+  assert.equal(get('pilot-account').disabled, true);
+  assert.equal(get('tuning-toggle').disabled, false);
+  assert.match(get('rotation').textContent, /503 .*TPS.*分组 19.*#11.*移组恢复已核验/);
+  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1})', context);
+  assert.equal(get('pilot-scope').disabled, false);
+  assert.equal(vm.runInContext('nextBatch([11],[1,2,3,11]).join()',context),'1,2,11');
+  assert.equal(vm.runInContext('nextBatch([1,2,11],[1,2,3,4,5,6,7,8,9,11]).join()',context),'1,2,3,4,5,6,7,11');
+  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1,running:true})', context);
+  assert.equal(get('pilot-scope').disabled, true);
+  assert.match(logRow(4,4,{kind:'scope',count:2,members:[11,12]}), /保存名单.*#11、#12/);
   assert.match(logRow(4, 4, {kind:'policy', action:'remove', reason:'<alert>', rest_until:1}),
     /移组静置.*&lt;alert&gt;.*到期/);
   assert.match(logRow(4, 4, {kind:'policy', action:'return', reason:'已恢复'}), /恢复原分组/);
   vm.runInContext("renderTuningStatus({enabled:true})", context);
-  assert.equal(get('event-rules').hidden, true);
-  assert.equal(get('window-rules').hidden, false);
+  assert.equal(get('tuning-toggle').disabled, true);
   assert.match(logRow(6, 2), /&lt;script&gt;.*优先级升级.*6 → 2.*待核对/);
   const priority = vm.runInContext('journalRow(row, true)', context);
   assert.match(html, /优先级调整日志/);

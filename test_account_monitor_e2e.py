@@ -243,7 +243,7 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
             config["OPS_ACCOUNT_TUNING_ENABLED"] = "true"
         if tuning_accounts is not None:
             config.update(OPS_ACCOUNT_TUNING_ENABLED="true", OPS_ACCOUNT_TUNING_ACCOUNT_IDS=tuning_accounts,
-                          OPS_ACCOUNT_TUNING_GROUP_IDS="19", OPS_ACCOUNT_TUNING_API_KEY="adm_sc_fixture")
+                          OPS_ACCOUNT_TUNING_GROUP_IDS="19", OPS_ACCOUNT_TUNING_API_KEY="adm_sc_"+"a"*24+"_"+"c"*64)
         if scheduling is not None:
             config["OPS_ACCOUNT_SCHEDULING_ENABLED"] = str(scheduling)
         if reset_cards is not None:
@@ -385,6 +385,36 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertIn("use_token", json.loads(prepared[2]))
             self.assertFalse(upstream.write_log)
 
+    def test_global_scheduler_legacy_form_preserves_pause_and_audit_without_account_writes(self):
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            config = dict(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                          scheduling_operators=IDENTITY["X-Ops-Operator"], tuning_accounts="21")
+            with running_monitor(**config) as (base, _):
+                operator = account_write_headers(base)
+                viewer = {**operator, "X-Ops-Operator":"viewer"}
+                status = json.loads(fetch(base + "/api/status", headers=operator)[2])["tuning"]
+                self.assertTrue(status["running"])
+                self.assertFalse(status["active"])
+                url = base + "/api/tuning/control"
+                for version, enabled in enumerate([False, True, False]):
+                    body = {"running":enabled, "version":version}
+                    self.assertEqual(fetch(url,headers=viewer,data=body)[0],403)
+                    response = fetch(url,headers=operator,data=body)
+                    self.assertEqual(response[0],200)
+                    reply = json.loads(response[2])
+                    self.assertEqual(reply["running"],enabled)
+                    self.assertFalse(reply["active"])
+                    self.assertEqual(reply["version"],version+1)
+                    self.assertEqual(fetch(url,headers=operator,data=body)[0],409)
+                rows = json.loads(fetch(base+"/api/tuning/logs",headers=operator)[2])["rows"]
+                self.assertEqual([r["kind"] for r in rows],["pause","start","pause"])
+            with running_monitor(**config) as (base,_):
+                status = json.loads(fetch(base + "/api/status", headers=IDENTITY)[2])["tuning"]
+                self.assertFalse(status["running"])
+                self.assertFalse(status["active"])
+                self.assertEqual(status["version"],3)
+            self.assertFalse(upstream.write_log)
+
     def test_tuning_button_requires_operator_csrf_and_current_version_and_survives_restart(self):
         from account_monitor import ResetCardActions
         from account_tuning import Tuning
@@ -408,14 +438,37 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertTrue(json.loads(raw)["tuning"]["can_control"])
                 view = fetch(status, headers={**viewer, "If-None-Match": headers["ETag"]})
                 self.assertFalse(json.loads(view[2])["tuning"]["can_control"])
-                start = {"version": 1, "running": True}
+                start = {"version": 1, "running": True, "account_id":21}
+                probe = base + "/api/tuning/verify"
+                verify = {"version":1, "account_id":21, "group_id":19}
+                self.assertNotIn("key_ref", json.loads(view[2])["tuning"])
+                self.assertEqual(fetch(probe, headers=viewer, data=verify)[0], 403)
+                scope = base + "/api/tuning/rollout"
+                for denied in (IDENTITY,viewer):
+                    self.assertEqual(fetch(scope, headers=denied, data={**verify,"members":[21]})[0],403)
+                self.assertEqual(fetch(scope, headers=operator, data={**verify,"members":None})[0],400)
+                self.assertEqual(fetch(scope, headers=operator, data={**verify,"members":[21]})[0],409)
+                self.assertEqual(fetch(base + "/api/tuning/preview",headers=operator,data=verify)[0],409)
+                self.assertEqual(fetch(probe, headers=operator, data={**verify, "concurrency":3})[0], 400)
+                self.assertEqual(fetch(probe, headers=operator, data={**verify, "account_id":22})[0], 409)
+                self.assertEqual(fetch(switch, headers=operator, data=start)[0], 409)
+                import hashlib
+                import account_policy
+                state = tuner.read()
+                writer = hashlib.sha256(("a"*24).encode()).hexdigest()[:12]
+                node = account_policy.fresh(time.time())
+                node["rest"] = dict(kind="tps", groups=[19], until=time.time()+3600)
+                state.update(pilot=dict(id=21,group=19,verified_at=time.time(),writer=writer,checking=False),
+                             event_policy={"21":node})
+                tuner.save(state)
                 for denied in (IDENTITY, viewer, {**operator, "Origin": "https://example.invalid"}):
                     self.assertEqual(fetch(switch, headers=denied, data=start)[0], 403)
                 for bad in ({"running": 1, "version": 1}, {"running": True, "version": True}, {**start, "actor":"x"}):
                     self.assertEqual(fetch(switch, headers=operator, data=bad)[0], 400)
+                self.assertEqual(fetch(switch, headers=operator, data={"running":True,"version":1})[0],409)
                 self.assertEqual(fetch(switch, headers=operator, data=start)[0], 200)
                 self.assertEqual(fetch(switch, headers=operator, data=start)[0], 409)
-                self.assertEqual(fetch(switch, headers=operator, data={"running":False, "version":2})[0], 200)
+                self.assertEqual(fetch(switch, headers=operator, data={"running":False, "version":2, "account_id":21})[0], 200)
                 self.assertEqual(fetch(switch, headers=operator, data=start)[0], 409)
                 self.assertNotIn("actor", fetch(logs, headers=viewer)[2])
                 entries = json.loads(fetch(logs, headers=operator)[2])["rows"]
