@@ -142,6 +142,8 @@ class Integration(unittest.TestCase):
             schedule_journal=account_monitor.ScheduleJournal(self.tuner.ledger),
             TUNING_API_KEY="adm_sc_synthetic",membership_key="full-read-only",
             TUNING_GROUPS={19,20},TUNING_ACCOUNTS={1},EVENT_POLICY=True,
+            ACCOUNT_SCHEDULING_ENABLED=True,SCHEDULING_OPERATORS={"operator"},
+            SCHEDULING_API_KEY="",AUDIT_PROXY_SECRET="synthetic",
             MIN_GROUP_CAPACITY=1,MIN_GROUP_MODEL_CAPACITY=1))
         self.enterContext(patch.object(app.store.rotation,"ensure_storage"))
         self.enterContext(patch.object(app.store.rotation,"recent_failures",{}))
@@ -202,6 +204,28 @@ class Integration(unittest.TestCase):
         self.cycle(wait=H)
         self.cycle(wait=H+policy.LAG)
         self.assertEqual(self.writes,[{"priority":4},{"group_ids":[]},{"group_ids":[19,20]},{"priority":3}])
+
+    def test_operator_must_be_able_to_pause_policy(self):
+        for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},
+                         {"SCHEDULING_OPERATORS":{"@local"}}, {"SCHEDULING_API_KEY":"wrong-key-type"}):
+            with patch.multiple(app, **settings):
+                self.assertIn("授权操作员",self.cycle(ev(self.tm+1), ev(self.tm+2)))
+                self.assertFalse(app.tuning_controls("operator")["can_control"])
+        self.assertFalse(self.writes)
+
+    def test_read_without_group_omitted_and_readd_when_permitted(self):
+        self.cycle(ev(self.tm+1),ev(self.tm+2))
+        del self.rows[1]["group_ids"]
+        self.cycle(wait=3*D)
+        self.assertEqual(self.writes[-1],{"group_ids":[19,20]})
+        self.assertNotIn("rest",self.node())
+
+    def test_never_write_to_an_out_of_range_priority_or_unverified_model(self):
+        self.rows[1]["priority"]=0
+        self.assertTrue(self.cycle(ev(self.tm+1)))
+        self.rows[1].update(priority=1,credentials={"model_mapping":{"*":"*"}})
+        self.assertTrue(self.cycle(ev(self.tm+1),ev(self.tm+2)))
+        self.assertFalse(self.writes)
 
     def test_manual_drift_or_shrunk_scope_never_overwritten(self):
         self.cycle(ev(self.tm+1),ev(self.tm+2))

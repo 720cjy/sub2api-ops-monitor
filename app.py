@@ -129,6 +129,11 @@ def can_schedule_accounts(actor: str) -> bool:
             and account_operator_allowed(actor, SCHEDULING_OPERATORS))
 
 
+def policy_control_available():
+    # A pilot able to remove memberships must also have an authorized stop control.
+    return not EVENT_POLICY or any(can_schedule_accounts(actor) for actor in SCHEDULING_OPERATORS)
+
+
 def priority_distribution(accounts):
     counts = Counter()
     for account in accounts:
@@ -1677,7 +1682,10 @@ class Store:
             tag = self._tag(start, end)
         out["window"] = {"start": start, "end": end, "retained_after": time.time() - DATA_RETENTION_HOURS * 3600}
         out["rotation"] = self.rotation.snapshot()
-        out["tuning"] = {"enabled": TUNING_ENABLED, "policy": TUNING_POLICY, **(tuning_status if TUNING_ENABLED else {})}
+        out["tuning"] = {"enabled": TUNING_ENABLED, "policy": TUNING_POLICY if TUNING_POLICY in ("windows", "overload_tps") else "unknown",
+                         **(tuning_status if TUNING_ENABLED else {})}
+        if EVENT_POLICY:
+            out["tuning"]["max_resting"] = MAX_RESTING
         return tag, sanitize(out)
 
     def quality_snapshot(self, *, review=False) -> dict[str, Any]:
@@ -2436,6 +2444,8 @@ class EventBackend(TuningBackend):
 
 def event_cycle(stamp):
     # Recover first. A failed usage/error scan must not strand a previously removed account.
+    if not policy_control_available():
+        return "503 / TPS 策略缺少可暂停调参的授权操作员，未运行"
     end = int(stamp) - account_policy.LAG
     with tuning_write_lock:
         state = account_tuner.read()
@@ -2548,6 +2558,8 @@ def tuning_display(row, state, snapshot):
 def tuning_controls(actor):
     if not TUNING_ENABLED:
         return {"can_control": False, "readonly": "服务端未启用自动调参"}
+    if not policy_control_available():
+        return {"can_control": False, "readonly": "503 / TPS 策略需要可暂停调参的授权操作员"}
     if not TUNING_READY:
         return {"can_control": False, "readonly": "试点范围或调参密钥未配置完整"}
     try:
@@ -2573,6 +2585,9 @@ def tuning_loop():
     global tuning_status
     if TUNING_POLICY not in ("windows", "overload_tps"):
         tuning_status = {**tuning_status, "error": "自动调参策略未识别，未运行"}
+        return
+    if TUNING_READY and not policy_control_available():
+        tuning_status = {**tuning_status, "waiting": "", "error": "503 / TPS 策略缺少可暂停调参的授权操作员，未运行"}
         return
     if not TUNING_READY:
         # An opt-in pilot can be absent on an otherwise healthy monitor.

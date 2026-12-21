@@ -210,7 +210,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   if ($('window-rules')) $('window-rules').hidden = events;
   const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === false ? '自动调参已暂停' :
     tuning.running == null && tuning.readonly ? '自动调参未就绪' : '自动调参已启用'];
-  if (events) status.push('503 / TPS · 可移组静置');
+  if (events) status.push('503 / TPS · 可移组静置'+(tuning.max_resting ? ' · 同时最多 '+tuning.max_resting+' 个账号' : ''));
   if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
   if (tuning.error || (tuning.running !== false && tuning.waiting))
     status.push(tuning.error || tuning.waiting);
