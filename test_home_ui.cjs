@@ -146,6 +146,11 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('event-rules').hidden, true);
   assert.equal(get('window-rules').hidden, false);
   assert.match(logRow(6, 2), /&lt;script&gt;.*优先级升级.*6 → 2.*待核对/);
+  const priority = vm.runInContext('journalRow(row, true)', context);
+  assert.match(html, /优先级调整日志/);
+  assert.match(priority, /优先级升级.*6 → 2/);
+  assert.equal(priority.match(/<td[ >]/g).length, 6);
+  assert.doesNotMatch(priority, /并发|<script>/);
   assert.match(logRow(1, 3, {verified_at:1}), /优先级降级.*回读确认/);
   assert.match(logRow(2, 2), /降并发.*2（不变）/);
   assert.doesNotMatch(logRow(2, 2), /优先级降级/);

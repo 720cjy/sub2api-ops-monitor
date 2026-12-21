@@ -1688,6 +1688,33 @@ class Store:
             out["tuning"]["max_resting"] = MAX_RESTING
         return tag, sanitize(out)
 
+    def recent_tps_snapshot(self):
+        """Read the existing usage cache. No account probes, additional upstream calls or tuning."""
+        with self.quality_lock:
+            stamp = time.time()
+            with self.lock:
+                directory = self.value["sources"]["accounts"]
+                usage_source = self.value["sources"]["usage"]
+                history = self.value["usage_history"].get("state")
+                usage_logs = self.value["usage_logs"]
+                with self.quality_sampler.lock:
+                    accounts = self.quality_sampler.accounts
+                for source, label in ((directory, "账号目录"), (usage_source, "用量记录")):
+                    updated = parse_time(source.get("updated_at")) or 0
+                    if source.get("state") != "ok" or stamp - updated > max(3 * POLL_SECONDS, 180):
+                        return {"error": label + "未同步或已过期，已隐藏旧数据"}
+                if not accounts and self.account_names:
+                    return {"error": "账号目录不完整，已隐藏旧数据"}
+            rows = quality.recent_tps(usage_logs, accounts, stamp - DATA_RETENTION_HOURS * 3600, stamp)
+            result = sanitize(dict(rows=rows, generated_at=stamp,
+                                   updated_at=parse_time(usage_source["updated_at"]),
+                                   retention_hours=DATA_RETENTION_HOURS, complete=history == "ok"))
+            with self.lock:
+                if (self.value["sources"]["accounts"] is not directory
+                        or self.value["sources"]["usage"] is not usage_source):
+                    return {"error": "数据正在更新，请稍后刷新"}
+            return result
+
     def quality_snapshot(self, *, review=False) -> dict[str, Any]:
         with self.quality_lock:
             return self._quality_snapshot(review)
@@ -3210,10 +3237,13 @@ class Handler(BaseHTTPRequestHandler):
             pages = query.get("page", ["1"])
             if len(pages) != 1 or not re.fullmatch(r"[1-9][0-9]{0,4}", pages[0]):
                 return self.send_json(400, {"error": "无效的日志页码"})
+            kind = query.get("kind", ["all"])
+            if kind not in (["priority"], ["all"]):
+                return self.send_json(400, {"error": "无效的日志类型"})
             if not TUNING_ENABLED and not account_tuner.ledger.database.exists():
                 return self.send_json(200, {"page": 1, "total": 0, "rows": []})
             try:
-                result = account_tuner.journal(int(pages[0]))
+                result = account_tuner.journal(int(pages[0]), priority_only=kind == ["priority"])
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError):
                 return self.send_json(503, {"error": "调参记录暂不可读"})
             with store.lock:
@@ -3233,7 +3263,10 @@ class Handler(BaseHTTPRequestHandler):
                     row.update(kind="hidden", at=stamp)
             return self.send_json(200, sanitize(result))
         if parsed.path == "/api/quality":
-            result = store.quality_snapshot(review=query.get("view") == ["accounts"])
+            if query.get("view") == ["recent-tps"]:
+                result = store.recent_tps_snapshot()
+            else:
+                result = store.quality_snapshot(review=query.get("view") == ["accounts"])
             return self.send_json(503 if "error" in result else 200, result)
         self.send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
 

@@ -29,6 +29,9 @@
 .legacy-records{border-top:1px solid var(--line)}
 .legacy-records summary,#rotation-board>p{font-size:13px;padding:12px 18px;margin:0;color:var(--muted)}
 .legacy-records summary,#rotation-board a{cursor:pointer;color:var(--blue)}
+#journal .head{flex-wrap:wrap;gap:10px}
+#journal .head>div{flex:1 1 420px}
+#journal .table{min-width:800px}
 #journal-body td{white-space:normal;overflow-wrap:anywhere;max-width:250px}
 #journal-body small{display:block;margin-top:4px;color:var(--muted)}
 #journal-body .event-date{display:block}
@@ -50,7 +53,7 @@
 <section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
-<button class="tab" data-tab="journal">升降级日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules" hidden>
+<button class="tab" data-tab="journal">优先级调整日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules" hidden>
 <div class="head"><div><h2>503 过载与 TPS 调度</h2><p>只处理试点账号。优先级 1 最高、4 最低，并发不变。静置时移出全部已核验的原分组。</p></div></div>
 <div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复</th></tr></thead><tbody>
 <tr><td>首次上游 503 过载</td><td>设为 4，记录 24 小时</td><td>满 24 小时重新计数</td></tr>
@@ -68,11 +71,16 @@
 <section id="rotation-log"><div class="head"><div><h2>历史静置日志</h2><p>查看升级前的静置记录及后续恢复结果。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation"><div class="head"><div><h2>旧版待恢复</h2><p>升级前已离组的账号可按原记录提前恢复。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section>
 </details></section>
 <section id="journal" class="panel hidden">
-  <div class="head"><div><h2>升降级日志</h2>
-    <p>按操作时间倒序，保留最近 5,000 条，不受时间轴筛选。优先级数字变小为升级。待核对的目标值尚未确认生效。</p>
-  </div></div>
+  <div class="head"><div><h2>优先级调整日志</h2>
+    <p>优先级数字越小越优先。待核对的目标值尚未确认生效。按操作时间倒序，从最近 5,000 条调参记录中筛选，不受时间轴影响。</p>
+  </div>
+    <select id="journal-kind" class="filter" aria-label="日志范围">
+      <option value="priority" selected>仅优先级调整</option>
+      <option value="all">全部调参记录</option>
+    </select>
+  </div>
   <div class="scroll"><table class="table">
-    <thead><tr><th>操作时间</th><th>账号</th><th>调参动作</th><th>优先级</th><th>并发</th><th>依据</th><th>结果</th></tr></thead>
+    <thead><tr><th>操作时间</th><th>账号</th><th>调整动作</th><th>优先级</th><th id="journal-concurrency" hidden>并发</th><th>依据</th><th>结果</th></tr></thead>
     <tbody id="journal-body"></tbody>
   </table></div>
   <div class="pager">
@@ -257,9 +265,9 @@ $('tuning-toggle').onclick = async () => {
 };
 
 let journalGeneration = 0, journalPage = 1;
-function journalRow(row) {
+function journalRow(row, priorityOnly = false) {
   const start = '<tr><td class="time">'+rotationTime(row.at)+'</td>';
-  if (row.kind === 'hidden') return start+'<td colspan="6" class="muted">账号当前不可见</td></tr>';
+  if (row.kind === 'hidden') return start+'<td colspan="'+(priorityOnly?5:6)+'" class="muted">账号当前不可见</td></tr>';
   if (row.kind === 'start' || row.kind === 'pause') {
     const action = row.kind === 'start' ? '开启自动调参' : '暂停自动调参';
     return start+'<td>全部试点</td><td>'+action+'</td><td>—</td><td>—</td><td>手动控制'+
@@ -267,7 +275,7 @@ function journalRow(row) {
   }
   const before = row.previous, after = row.target;
   const priority = after.priority < before.priority ? '优先级升级' : after.priority > before.priority ? '优先级降级' : '';
-  const concurrency = after.concurrency > before.concurrency ? '升并发' : after.concurrency < before.concurrency ? '降并发' : '';
+  const concurrency = priorityOnly ? '' : after.concurrency > before.concurrency ? '升并发' : after.concurrency < before.concurrency ? '降并发' : '';
   const membership = row.kind === 'policy' ? ({remove:'移组静置', return:'恢复原分组'})[row.action] : '';
   const action = [priority, concurrency, membership].filter(Boolean).join(' · ');
   const reason = {stable:'连续两窗稳定', reduce:'过载为主', severe:'高失败率且过载为主'};
@@ -282,16 +290,18 @@ function journalRow(row) {
   const review = row.reviewed_at ? '<small>人工已结案 '+esc(row.reviewer)+' '+time(row.reviewed_at)+'</small>' :
     row.review_reason ? '<small class="warn">'+esc(row.review_reason)+'</small>' : '';
   return start+'<td>'+text(row.account_name)+'<small>#'+text(row.account_id)+'</small></td><td>'+
-    (restore ? '回滚 · ' : '')+action+'</td><td>'+change('priority')+'</td><td>'+change('concurrency')+
+    (restore ? '回滚 · ' : '')+action+'</td><td>'+change('priority')+(priorityOnly?'':'</td><td>'+change('concurrency'))+
     '</td><td>'+evidence+details+'</td><td>'+result+review+'</td></tr>';
 }
 async function loadJournal(page = journalPage) {
   if ($('journal').classList.contains('hidden')) return;
   const generation = ++journalGeneration;
+  const priorityOnly = $('journal-kind').value !== 'all';
+  $('journal-concurrency').hidden = priorityOnly;
   $('journal-prev').disabled = $('journal-next').disabled = true;
   $('journal-info').textContent = '读取中…';
   try {
-    const response = await fetch('/api/tuning/logs?page='+page, {cache:'no-store', redirect:'manual'});
+    const response = await fetch('/api/tuning/logs?page='+page+(priorityOnly?'&kind=priority':''), {cache:'no-store', redirect:'manual'});
     if (generation !== journalGeneration) return;
     if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
       ++statusGeneration;
@@ -301,13 +311,14 @@ async function loadJournal(page = journalPage) {
       document.querySelector('.wrap')?.classList.remove('loading');
       return;
     }
-    if (!response.ok) throw Error('暂时无法读取升降级日志，请刷新重试');
+    if (!response.ok) throw Error('暂时无法读取优先级调整日志，请刷新重试');
     const result = await response.json();
     if (generation !== journalGeneration) return;
     journalPage = result.page;
     const pages = Math.max(1, Math.ceil(result.total/pageSize));
-    $('journal-body').innerHTML = result.rows.map(journalRow).join('') ||
-      '<tr><td colspan="7" class="empty">暂无升降级记录。自动调参写入或切换开关后会在这里显示。</td></tr>';
+    const empty = priorityOnly ? '暂无优先级调整记录。可切换到“全部调参记录”查看其他操作。' : '暂无调参记录。';
+    $('journal-body').innerHTML = result.rows.map(row=>journalRow(row,priorityOnly)).join('') ||
+      '<tr><td colspan="'+(priorityOnly?6:7)+'" class="empty">'+empty+'</td></tr>';
     $('journal-info').textContent = '第 '+journalPage+' / '+pages+' 页 · 共 '+result.total+' 条';
     $('journal-prev').disabled = journalPage <= 1;
     $('journal-next').disabled = journalPage >= pages;
@@ -317,6 +328,10 @@ async function loadJournal(page = journalPage) {
     $('journal-info').textContent = error.message;
   }
 }
+$('journal-kind').onchange = () => {
+  $('journal-body').replaceChildren();
+  return loadJournal(1);
+};
 $('journal-prev').onclick = () => loadJournal(journalPage - 1);
 $('journal-next').onclick = () => loadJournal(journalPage + 1);
 function render(){const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;renderErrorTrend('upstream-trend', upstreamRows);renderErrorTrend('request-trend', requestRows);renderProductionAccounts(state.account_stats);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};renderTuningStatus(state.tuning, rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request')}async function closeReview(key, reviewId) {

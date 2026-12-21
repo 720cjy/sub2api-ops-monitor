@@ -48,6 +48,68 @@ def measured_tps(log: dict[str, Any]) -> float | None:
     return tokens * 1000 / duration
 
 
+def recent_tps(usage_logs, accounts, cutoff, now_ts):
+    """Select up to ten distinct successful requests per visible account before validating TPS."""
+    selected = defaultdict(dict)
+    oldest_ts = {}
+    for row in usage_logs:
+        aid = str(row.get("account_id") or "")
+        ts = row.get("ts")
+        if (aid not in accounts or row.get("status") != "success" or type(ts) not in (int, float)
+                or not oldest_ts.get(aid, cutoff) <= ts <= now_ts):
+            continue
+        group = str(row.get("group_id") or "")
+        if group and group not in accounts[aid]["groups"]:
+            continue
+        # The store normally supplies newest first. Use ID to break ties across poll pages.
+        ident = str(row.get("id") or "")
+        rank = (ts, int(ident) if len(ident) <= 20 and ident.isascii() and ident.isdigit() else 0)
+        bucket = selected[aid]
+        identity = ("request", str(row["request_id"])) if row.get("request_id") else ("usage", ident)
+        if not identity[1] or (identity in bucket and bucket[identity][0] >= rank):
+            continue
+        if len(bucket) == 10 and identity not in bucket:
+            oldest = min(bucket, key=lambda key: bucket[key][0])
+            if rank <= bucket[oldest][0]:
+                continue
+            del bucket[oldest]
+        bucket[identity] = (rank, row)
+        if len(bucket) == 10:
+            # Skip older history on the normal newest-first path, still handle ties and reordering.
+            oldest_ts[aid] = min(item[0][0] for item in bucket.values())
+
+    def metric(value):
+        # Never accept booleans, NaN or unbounded numbers from upstream.
+        if isinstance(value, bool):
+            return None
+        try:
+            number = positive_number(value)
+        except OverflowError:
+            return None
+        return number if number is not None and 1e-6 <= number <= 2**53 - 1 else None
+
+    result = []
+    for aid, account in accounts.items():
+        samples = []
+        for (ts, _), row in sorted(selected[aid].values(), key=lambda entry: entry[0], reverse=True):
+            tokens, duration = metric(row.get("output_tokens")), metric(row.get("duration_ms"))
+            speed = tokens * 1000 / duration if tokens and duration else None
+            first = metric(row.get("first_token_ms"))
+            model = str(row.get("requested_model") or row.get("model") or "").strip()
+            samples.append(dict(at=ts, model=model[:120] if "@" not in model else "",
+                                output=tokens, duration_ms=duration, tps=speed,
+                                first_ms=first if first and duration and first <= duration else None))
+        speeds = [s["tps"] for s in samples if s["tps"] is not None]
+        firsts = [s["first_ms"] for s in samples if s["first_ms"] is not None]
+        result.append(dict(id=aid, name=account["name"],
+                           groups=[dict(id=g, name=n) for g, n in account["groups"].items()],
+                           samples=samples, valid=len(speeds),
+                           average_tps=statistics.fmean(speeds) if speeds else None,
+                           average_first_ms=statistics.fmean(firsts) if firsts else None,
+                           slow=sum(speed < 20 for speed in speeds)))
+    return result
+
+
 def percentile(values: list[float], fraction: float) -> float | None:
     if not values:
         return None
