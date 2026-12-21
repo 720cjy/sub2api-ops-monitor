@@ -385,6 +385,36 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertIn("use_token", json.loads(prepared[2]))
             self.assertFalse(upstream.write_log)
 
+    def test_global_scheduler_legacy_form_preserves_pause_and_audit_without_account_writes(self):
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            config = dict(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                          scheduling_operators=IDENTITY["X-Ops-Operator"], tuning_accounts="21")
+            with running_monitor(**config) as (base, _):
+                operator = account_write_headers(base)
+                viewer = {**operator, "X-Ops-Operator":"viewer"}
+                status = json.loads(fetch(base + "/api/status", headers=operator)[2])["tuning"]
+                self.assertTrue(status["running"])
+                self.assertFalse(status["active"])
+                url = base + "/api/tuning/control"
+                for version, enabled in enumerate([False, True, False]):
+                    body = {"running":enabled, "version":version}
+                    self.assertEqual(fetch(url,headers=viewer,data=body)[0],403)
+                    response = fetch(url,headers=operator,data=body)
+                    self.assertEqual(response[0],200)
+                    reply = json.loads(response[2])
+                    self.assertEqual(reply["running"],enabled)
+                    self.assertFalse(reply["active"])
+                    self.assertEqual(reply["version"],version+1)
+                    self.assertEqual(fetch(url,headers=operator,data=body)[0],409)
+                rows = json.loads(fetch(base+"/api/tuning/logs",headers=operator)[2])["rows"]
+                self.assertEqual([r["kind"] for r in rows],["pause","start","pause"])
+            with running_monitor(**config) as (base,_):
+                status = json.loads(fetch(base + "/api/status", headers=IDENTITY)[2])["tuning"]
+                self.assertFalse(status["running"])
+                self.assertFalse(status["active"])
+                self.assertEqual(status["version"],3)
+            self.assertFalse(upstream.write_log)
+
     def test_tuning_button_requires_operator_csrf_and_current_version_and_survives_restart(self):
         from account_monitor import ResetCardActions
         from account_tuning import Tuning
@@ -435,6 +465,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                     self.assertEqual(fetch(switch, headers=denied, data=start)[0], 403)
                 for bad in ({"running": 1, "version": 1}, {"running": True, "version": True}, {**start, "actor":"x"}):
                     self.assertEqual(fetch(switch, headers=operator, data=bad)[0], 400)
+                self.assertEqual(fetch(switch, headers=operator, data={"running":True,"version":1})[0],409)
                 self.assertEqual(fetch(switch, headers=operator, data=start)[0], 200)
                 self.assertEqual(fetch(switch, headers=operator, data=start)[0], 409)
                 self.assertEqual(fetch(switch, headers=operator, data={"running":False, "version":2, "account_id":21})[0], 200)

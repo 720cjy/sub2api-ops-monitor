@@ -467,3 +467,18 @@ class Integration(unittest.TestCase):
         with patch.object(app,"TUNING_ACCOUNTS",{2}):
             self.assertIn("登记范围变化",self.cycle(wait=3*D))
         self.assertEqual(self.rows[2]["group_ids"],[19])
+
+    def test_global_switch_cannot_activate_or_expand_a_pilot(self):
+        self.assertFalse(app.change_scheduler(False,0,"operator"))
+        self.assertTrue(app.change_scheduler(True,1,"operator"))
+        self.assertEqual(app.tuning_controls("operator")["members"],[1])
+        self.assertFalse(app.tuning_controls("operator")["active"])
+        self.clear_pilot()
+        with patch.object(app,"TUNING_API_KEY","adm_sc_sample"):
+            self.assertTrue(app.tuning_controls("operator")["can_control"])
+            self.assertFalse(app.tuning_controls("operator")["can_verify"])
+            self.assertFalse(app.change_scheduler(True,0,"operator"))
+            self.assertIn("待命",self.cycle(ev(self.tm+1)))
+            self.assertTrue(app.verify_pilot(1,19,1,"operator"))
+            self.assertFalse(app.change_scheduler(False,1,"operator"))
+        self.assertFalse(self.writes)

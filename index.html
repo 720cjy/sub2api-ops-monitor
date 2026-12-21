@@ -214,7 +214,8 @@ function renderSyncSources() {
 let controlBusy = false, scopePreview = null;
 function renderTuningStatus(tuning = {}, rotation = {}) {
   const ready = tuning.policy === 'overload_tps' && tuning.can_control === true;
-  const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ? '自动调参已启用' :
+  const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ?
+    (tuning.active === false ? '调参任务待命 · 自动写入已暂停' : '自动调参已启用') :
     tuning.running === false ? '自动调参已暂停' : '自动调参未就绪'];
   status.push('503 + TPS · 并发不变');
   if (ready) {
@@ -223,6 +224,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
       '移组恢复已核验 '+rotationTime(tuning.verified_at) : '待核验移组恢复');
     if (tuning.members?.length) status.push('已选 '+tuning.members.length+' / 登记 '+tuning.registered+' 个 · #'+tuning.members.join('、#'));
     if (tuning.pending) status.push('有静置或待核对记录');
+    if (tuning.can_verify === false) status.push('核验需要单个登记分组和可识别的调参密钥');
     if (tuning.key_ref) status.push('授权标识 '+tuning.key_ref);
   }
   if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
@@ -245,9 +247,9 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   }
   select.value = ids.includes(selected) ? String(selected) : '';
   select.disabled = controlBusy || !ready || Boolean(tuning.pilot_id);
-  verify.disabled = controlBusy || !ready || !select.value || !tuning.group_id || tuning.running ||
+  verify.disabled = controlBusy || !ready || tuning.can_verify === false || !select.value || !tuning.group_id || tuning.running ||
     Boolean(tuning.pending || tuning.verified_at || tuning.checking);
-  button.disabled = controlBusy || !ready || !tuning.pilot_id || (!tuning.running && !tuning.verified_at);
+  button.disabled = controlBusy || !ready || (!tuning.running && (!tuning.pilot_id || !tuning.verified_at));
   button.textContent = tuning.running ? '暂停 503 + TPS' : '开启 503 + TPS';
   button.title = tuning.readonly || '只调整已选择账号的优先级和原分组，并发不变';
   const scope = $('pilot-scope');
@@ -268,6 +270,11 @@ async function submitPilot(verify) {
   if (controlBusy || !tuning?.can_control || $(verify ? 'pilot-verify' : 'tuning-toggle').disabled) return;
   const running = !tuning.running;
   const account_id = verify ? Number($('pilot-account').value) : tuning.pilot_id;
+  if (!verify && !running && !account_id) {
+    if (confirm('确认暂停未绑定账号的调参任务？不会改变主站账号。'))
+      return postTuning('control', {version:tuning.version,running:false}, tuning);
+    return;
+  }
   const subject = '分组 '+tuning.group_id+' 的账号 #'+(verify ? account_id : tuning.members.join('、#'));
   const message = verify ? '将锁定'+subject+'，真实移出并立即自动加回原组。短时间内无法接单。不改并发或优先级，核验后保持暂停。确认核验？' :
     running ? '仅对'+subject+'开启 503 + TPS。只调优先级、移组静置和到期恢复，并发不变。确认开启？' :
@@ -302,7 +309,9 @@ async function postTuning(action, body, tuning) {
   $('tuning-message').textContent = '';
   renderTuningStatus(tuning, state.rotation);
   try {
-    const response = await opsPost('/api/tuning/'+action, {redirect:'manual', cache:'no-store',
+    const url = {control:'/api/tuning/control',verify:'/api/tuning/verify',
+      preview:'/api/tuning/preview',rollout:'/api/tuning/rollout'}[action];
+    const response = await opsPost(url, {redirect:'manual', cache:'no-store',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     if (response.type === 'opaqueredirect' || response.status === 401) {
       clearDashboardAccess();

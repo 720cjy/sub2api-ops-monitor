@@ -2605,6 +2605,23 @@ def verify_pilot(aid, group, version, actor):
             tuning_wakeup.set()
 
 
+def change_scheduler(running, version, actor):
+    """Legacy global controls can stop the scheduler or start an unbound standby.
+    They cannot authorize an account, restart a bound pilot, or send an upstream PUT.
+    """
+    global tuning_status
+    with tuning_write_lock:
+        state = account_tuner.read()
+        if running and (state.get("pilot") or state["trial"] or account_policy.active(state)):
+            return "已绑定账号，请从新版页面核对完整名单后开启"
+        if not account_tuner.set_running(running, version, redact_text(actor)):
+            return "开关状态已变化，请刷新后核对"
+        tuning_status = {"last_evaluated_at": None, "error": "",
+                         "waiting": "调参任务待命，未选择账号，不执行写入" if running else "已暂停"}
+        tuning_wakeup.set()
+        return ""
+
+
 def change_tuning(running, version, actor, aid, members=None):
     global tuning_status
     with tuning_write_lock:
@@ -2649,8 +2666,12 @@ def event_cycle(stamp):
         state = account_tuner.read()
         pilot = state.get("pilot", {})
         aid = pilot.get("id")
+        if not pilot:
+            if state.get("paused", False):
+                return "已暂停，等待单账号移组恢复核验"
+            return "调参任务待命，未选择账号，自动写入已暂停"
         if not any(pilot_matches(pilot, member) for member in selected_accounts(pilot)):
-            return "已暂停，等待单账号移组恢复核验" if not pilot else "试点授权变化，停止写入"
+            return "试点授权变化，停止写入"
         if state["trial"]:
             return "旧试调记录待核对，禁止自动回滚"
         if pilot.get("checking"):
@@ -2745,20 +2766,22 @@ def tuning_controls(actor):
         return {"can_control": False, "readonly": "服务端未启用自动调参"}
     if not policy_control_available():
         return {"can_control": False, "readonly": "503 / TPS 策略需要可暂停调参的授权操作员"}
-    if not TUNING_READY or len(TUNING_GROUPS) != 1 or not writer_ref():
-        return {"can_control": False, "readonly": "需登记单个分组、候选账号和有效的受限调参密钥"}
+    if not TUNING_READY:
+        return {"can_control": False, "readonly": "试点范围或调参密钥未配置完整"}
     try:
         state = account_tuner.read()
     except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
         return {"can_control": False, "readonly": "调参记录暂不可读"}
     allowed = can_schedule_accounts(actor)
     pilot = state.get("pilot", {})
-    running = bool(pilot.get("verified_at") and state.get("paused") is False)
-    info = {"running": running, "version": state.get("control_version", 0),
+    running = not state.get("paused", False)
+    active = bool(running and pilot.get("verified_at") and pilot_matches(pilot, pilot.get("id")))
+    info = {"running": running, "active": active, "version": state.get("control_version", 0),
             "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
     if allowed:
         valid = pilot_matches(pilot, pilot.get("id"))
-        info.update(pilot_id=pilot.get("id"), group_id=next(iter(TUNING_GROUPS)),
+        group = next(iter(TUNING_GROUPS)) if len(TUNING_GROUPS) == 1 else None
+        info.update(pilot_id=pilot.get("id"), group_id=group, can_verify=bool(group and writer_ref()),
                     members=list(selected_accounts(pilot)), registered=len(TUNING_ACCOUNTS),
                     candidates=[pilot["id"]] if pilot else sorted(TUNING_ACCOUNTS), checking=bool(pilot.get("checking")),
                     verified_at=pilot.get("verified_at") if valid else None,
@@ -3511,6 +3534,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(403, {"error": "服务端未就绪或当前操作员无调参权限"})
             payload = self.read_write_payload()
             verify = parsed.path.endswith("/verify")
+            if not verify and set(payload) == {"running", "version"}:
+                if type(payload["running"]) is not bool or type(payload["version"]) is not int or payload["version"] < 0:
+                    return self.send_json(400, {"error": "需要有效开关和版本"})
+                try:
+                    error = change_scheduler(payload["running"], payload["version"], actor)
+                except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
+                    return self.send_json(503, {"error": "调参开关保存失败，请刷新核对"})
+                if error:
+                    return self.send_json(409, {"error": error})
+                return self.send_json(200, tuning_controls(actor))
             fields = {"account_id", "version", "group_id"} if verify else {"account_id", "version", "running"}
             if not verify and "members" in payload:
                 if not isinstance(payload["members"], list):
