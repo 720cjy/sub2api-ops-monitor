@@ -169,19 +169,21 @@ function renderErrorTrend(id, rows) {
 function renderProductionAccounts(stats = {}) {
   const priorities = stats.priorities;
   const counts = new Map((priorities || []).map(({priority, count}) => [priority, count]));
-  // Only fill empty levels when every scheduled account has a known priority.
-  if (counts.size && !counts.has(null)) {
-    for (const level of [0, 1]) if (!counts.has(level)) counts.set(level, 0);
-  }
+  // Hide level zero only in this breakdown. Scheduling totals still include those accounts.
+  const hiddenCount = counts.get(0) || 0;
+  counts.delete(0);
+  if (counts.size && !counts.has(null) && !counts.has(1)) counts.set(1, 0);
   const levels = [...counts].sort(([a], [b]) => (a ?? Infinity) - (b ?? Infinity))
     .map(([priority, count]) => '<span>优先级'+(priority == null ? '未知' : esc(priority))+'：<b>'+esc(count)+'</b> 个号</span>');
   const expanded = document.querySelector('#priorities details')?.open;
   const extra = levels.length > 4 ? '<details'+(expanded ? ' open' : '')+'><summary>其余 '+
     (levels.length-4)+' 档</summary><div class="levels">'+levels.slice(4).join('')+'</div></details>' : '';
-  $('priorities').innerHTML = levels.length ? levels.slice(0, 4).join('')+extra : priorities ? '暂无开启调度的账号' : '—';
+  const empty = hiddenCount ? '暂无可展示的优先级' : '暂无开启调度的账号';
+  $('priorities').innerHTML = levels.length ? levels.slice(0, 4).join('')+extra : priorities ? empty : '—';
   const known = Number.isInteger(stats.scheduling_on);
   $('production-count').textContent = known ? stats.scheduling_on + ' / ' + stats.total : '—';
   const notes = [];
+  if (hiddenCount) notes.push('其中 '+hiddenCount+' 个未列入分布');
   if (stats.scheduling_unknown) notes.push('状态未知 '+stats.scheduling_unknown+' 个');
   if (state.sources?.accounts?.state === 'error')
     notes.push(state.sources.accounts.updated_at ? '账号清单沿用缓存' : '账号清单同步失败');
