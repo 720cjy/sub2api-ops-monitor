@@ -190,6 +190,16 @@ def settle(tuner, state, aid, node, now):
     saved = intent["next"]
     if intent["action"] == "return":
         saved = restored(node, now)
+        if node["rest"]["kind"] == "verify":
+            pilot = state["pilot"]
+            pilot["checking"] = False
+            # A human changing parameters during the probe invalidates the test.
+            if intent["expected"] == pilot["original"]:
+                pilot["verified_at"] = now
+                record["reason"] = "移组核验通过，已恢复原组和原参数，等待单独开启"
+            else:
+                record["reason"] = "原组已恢复，参数发生变化，请重新核验"
+            state["control_version"] += 1
     elif "rest" in saved:
         saved["rest"]["until"] = now + saved["rest"]["seconds"]
     record["verified_at"] = now
@@ -199,7 +209,7 @@ def settle(tuner, state, aid, node, now):
     checkpoint(tuner, state, aid, saved, record["reason"], (intent["id"], record))
 
 
-def process(tuner, state, backend, aid, events, end, groups, max_resting=1):
+def process(tuner, state, backend, aid, events, end, groups, max_resting=1, *, verify=False):
     """Must hold tuning and rotation write locks. Persist intent before any mutation."""
     key = str(aid)
     node = state["event_policy"][key]
@@ -217,14 +227,20 @@ def process(tuner, state, backend, aid, events, end, groups, max_resting=1):
         return "写入结果待核对，未重发"
     if resting and now < resting["until"]:
         return ""
-    if not resting and end <= node["cursor"]:
+    if not verify and not resting and end <= node["cursor"]:
         return ""
     before = backend.inspect(aid, groups, resting)
     if before is None:
         return "授权、分组或调度状态变化"
     priority = before["priority"]
     action = "adjust"
-    if resting:
+    if verify:
+        if resting or before != state["pilot"]["original"] or len(before["groups"]) != 1:
+            return "核验前账号发生变化，未移组"
+        planned = deepcopy(node)
+        planned["rest"] = dict(kind="verify", seconds=0, at=now, groups=before["groups"])
+        action, reason, target = "remove", "核验移组，立即自动恢复", []
+    elif resting:
         action, reason = "return", "到期恢复原分组"
         target = resting["groups"]
         planned = None
@@ -242,6 +258,8 @@ def process(tuner, state, backend, aid, events, end, groups, max_resting=1):
     reserved = sum("rest" in item or item.get("intent", {}).get("action") == "remove"
                    for item in state["event_policy"].values())
     if action == "remove" and reserved >= max_resting:
+        if verify:
+            return "有其他未结移组"
         # Preserve the trigger for bounded re-evaluation without replaying old pages.
         planned["deferred"] = planned.pop("rest")
         reason = "静置名额已满，保留分组并等待复核"
@@ -258,6 +276,8 @@ def process(tuner, state, backend, aid, events, end, groups, max_resting=1):
 
     record = dict(kind="policy", action=action, at=backend.now(), account_id=key, reason=reason,
                   previous=params(before), target=params(after))
+    if state.get("pilot", {}).get("checking"):
+        record["actor"] = state["pilot"]["operator"]
     intent = dict(id=ref, action=action, expected=after, before=before, next=planned, event=record)
     pending = dict(node, intent=intent)
     checkpoint(tuner, state, aid, pending, reason+"，结果待核对", (ref, record))
@@ -293,6 +313,9 @@ def reconcile(tuner, backend, aid, ref, actor):
     if not backend.matches(aid, intent["before"]):
         return False
     node.pop("intent")
+    if state.get("pilot", {}).get("checking") and intent["action"] == "remove":
+        state["pilot"]["checking"] = False
+        state["control_version"] += 1
     state["holds"] = sorted(set(state["holds"]) | {aid})
     event = dict(intent["event"], reviewer=actor, reviewed_at=backend.now())
     checkpoint(tuner, state, aid, node, "人工核对未执行，账号暂挂", (ref, event))
