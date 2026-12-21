@@ -130,13 +130,19 @@ class Tuning:
             SELECT seq FROM tuning_journal WHERE site=? ORDER BY seq DESC LIMIT 1 OFFSET ?)""",
                    (self.ledger.site, self.ledger.site, JOURNAL_LIMIT))
 
-    def journal(self, page):
+    def journal(self, page, *, priority_only=False):
+        # Filter before count and pagination. Other audit events remain in the same ledger.
+        where = "site=?"
+        if priority_only:
+            where += """ AND json_type(record, '$.previous.priority') = 'integer'
+                         AND json_type(record, '$.target.priority') = 'integer'
+                         AND json_extract(record, '$.previous.priority') != json_extract(record, '$.target.priority')"""
         with self.ledger._db() as db:
             self._journal_schema(db)
             db.execute("BEGIN")
-            total = db.execute("SELECT COUNT(*) FROM tuning_journal WHERE site=?", (self.ledger.site,)).fetchone()[0]
+            total = db.execute("SELECT COUNT(*) FROM tuning_journal WHERE " + where, (self.ledger.site,)).fetchone()[0]
             page = max(1, min(page, (total + JOURNAL_PAGE_SIZE - 1) // JOURNAL_PAGE_SIZE))
-            rows = db.execute("""SELECT record FROM tuning_journal WHERE site=?
+            rows = db.execute(f"""SELECT record FROM tuning_journal WHERE {where}
                 ORDER BY seq DESC LIMIT ? OFFSET ?""",
                               (self.ledger.site, JOURNAL_PAGE_SIZE, (page - 1) * JOURNAL_PAGE_SIZE))
             return {"page": page, "total": total, "rows": [json.loads(row[0]) for row in rows]}

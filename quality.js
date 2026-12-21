@@ -5,10 +5,8 @@
     '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
   })[c]);
   const fmt = (n, digits=0) => Number.isFinite(n) ? n.toFixed(digits) : '—';
-  const percent = fraction => Number.isFinite(fraction) ? fmt(fraction*100, 1)+'%' : '—';
-  const rate = (n, total) => total ? percent(n/total) : '—';
   const time = seconds => seconds ? new Date(seconds*1000).toLocaleString('zh-CN', {
-    month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false
+    month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false
   }) : '—';
   const style = document.createElement('style');
   style.textContent = `
@@ -35,21 +33,22 @@
     #quality-panel th:nth-child(6){width:78px}
     #quality-panel :is(td,th):first-child{padding-left:18px}
     #quality-panel small{display:block;color:var(--muted);font-size:12px;margin-top:3px}
-    #quality-panel .q-risk{color:var(--red)}
-    #quality-panel .q-gain{color:var(--green)}
-    #quality-panel .q-watch{color:var(--amber)}
+    #quality-panel .q-value{font-size:18px;color:var(--blue)}
+    #quality-panel .q-empty{color:var(--muted)}
+    #quality-panel .q-low{color:var(--amber)}
+    #quality-panel .q-bars{display:flex;align-items:end;height:32px;gap:3px;max-width:145px}
+    #quality-panel .q-bars i{border-radius:3px 3px 1px 1px;background:var(--blue);width:8%;min-width:3px}
+    #quality-panel .q-bars .q-low{background:var(--amber)}
+    #quality-panel .q-bars .q-empty{background:var(--muted)}
     #quality-panel .q-link{padding:7px 9px;font:inherit;background:var(--panel);color:var(--blue);border:1px solid var(--line);border-radius:6px;cursor:pointer}
     #quality-panel .q-link:is(:hover,[aria-expanded=true]){background:var(--hub-accent-bg)}
-    #quality-panel .q-tag{font-size:12px;font-weight:600}
     #quality-panel .q-details td{background:var(--hub-subtle);padding:15px 18px}
-    #quality-panel h3{font-size:13px;margin:12px 0 6px}
-    #quality-panel .q-pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:10px}
-    #quality-panel .q-box{border:1px solid var(--line);border-radius:8px;padding:12px;background:var(--panel);min-width:0}
-    #quality-panel .q-box p{margin:5px 0}
-    #quality-panel .q-evidence{padding-block:9px;border-top:1px solid var(--line)}
-    #quality-panel .q-evidence:first-of-type{border-top:none}
+    #quality-panel ol{margin:10px 0 0;padding:0;list-style:none}
+    #quality-panel li{display:grid;grid-template-columns:1.25fr 1.4fr 1fr 1.2fr 1fr 1fr;gap:6px 12px;border-top:1px solid var(--line);padding:8px 0}
+    #quality-panel li b{color:var(--blue)}
     #quality-panel .pager{flex-wrap:wrap;gap:8px}
     @container (max-width:840px){
+      #quality-panel li{grid-template-columns:1fr 1fr}
       #quality-panel table,#quality-panel tbody{display:block}
       #quality-panel thead{display:none}
       #quality-panel tr{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--line);padding:10px 14px;gap:8px}
@@ -69,27 +68,33 @@
   document.head.appendChild(style);
   const tab = document.createElement('button');
   tab.className = 'tab';
-  tab.textContent = '账号质量';
+  tab.textContent = '近 10 条请求的平均 TPS';
   tab.dataset.tab = 'quality-panel';
   tabs.appendChild(tab);
   const panel = document.createElement('section');
   panel.id = 'quality-panel';
   panel.className = 'panel hidden';
   panel.innerHTML = `
-    <div class="head"><div><h2>账号质量<span>仅供参考 · 不执行操作</span></h2>
-      <p id="quality-message" aria-live="polite">正在读取账号质量</p>
+    <div class="head"><div><h2>近 10 条请求的平均 TPS<span>只读</span></h2>
+      <p id="quality-message" aria-live="polite">正在读取用量记录</p>
       <small id="quality-coverage"></small></div>
-      <button class="q-link" type="button" id="quality-refresh">刷新质量</button></div>
+      <button class="q-link" type="button" id="quality-refresh">刷新数据</button></div>
     <div id="quality-note" role="status"></div>
     <div id="quality-summary"></div>
     <div class="quality-filters">
       <label>账号 <input id="quality-search" type="search" placeholder="名称或 ID"></label>
       <label>分组 <select id="quality-group"><option value="">全部分组</option></select></label>
-      <label>模型 <select id="quality-model"><option value="">全部模型</option></select></label>
-      <label>建议 <select id="quality-state"><option value="">全部建议</option></select></label>
+      <label>包含模型 <select id="quality-model"><option value="">全部模型</option></select></label>
+      <label>均值 <select id="quality-state"><option value="">全部账号</option>
+        <option value="low">低于 20 tok/s</option><option value="normal">至少 20 tok/s</option>
+        <option value="empty">无有效样本</option></select></label>
+      <label>排序 <select id="quality-sort"><option value="recent">最近请求优先</option>
+        <option value="slow">平均 TPS 从低到高</option><option value="fast">平均 TPS 从高到低</option></select></label>
       <span id="quality-filter-count"></span>
     </div>
-    <table aria-label="账号调度参考"><thead><tr><th>账号 / 分组</th><th>并发建议</th><th>尝试失败 / 503 过载<br>最近完整 3 小时</th><th>近 24 小时失败<br>速度状态</th><th>判断与依据</th><th>详情</th></tr></thead>
+    <table aria-label="账号最近请求速度"><thead><tr><th>账号 / 分组</th><th>平均 TPS<small>tok/s</small></th>
+      <th>单次 TPS<small>较早 → 最新</small></th><th>低于 20 tok/s<small>次数 / 有效样本</small></th>
+      <th>最近请求</th><th>详情</th></tr></thead>
       <tbody id="quality-rows"></tbody></table>
     <div class="pager">
       <button id="quality-prev" disabled>上一页</button>
@@ -99,62 +104,51 @@
     </div>`;
   tabs.parentElement.appendChild(panel);
   const el = id => panel.querySelector('#quality-'+id);
-  const group = el('group'), model = el('model'), state = el('state'), search = el('search');
+  const group = el('group'), model = el('model'), state = el('state'), search = el('search'), sort = el('sort');
   const prev = el('prev'), next = el('next'), jump = el('page'), go = el('go'), info = el('info');
   const pageSize = 20;
-  let data = null, page = 1, generation = 0, selected = null;
-  let pending = null;
-  const tone = action => ({'复核移组':'q-risk','建议降并发':'q-watch','建议升并发':'q-gain',
-    '先补容量':'q-watch','排查异常':'q-watch','排查共性':'q-watch'})[action] || '';
-  const conditions = s => [s.stream===true?'流式':s.stream===false?'非流式':'流式未知',s.tier,s.effort]
-    .filter(v=>v && v!=='unknown').map(esc).join(' · ');
-  const capacity = cap => !cap ? '' : cap.backups==null ? esc(cap.reason) :
-    `最少 ${fmt(cap.backups)} 个健康备用号（需 ${fmt(cap.minimum)} 个） · 可用并发 ${fmt(cap.spare)}，含余量需 ${fmt(cap.required)}`;
-  const pair = (windows, format) => windows.map(format).join(' → ');
-  const finalImpact = w => w.finals ? fmt(w.impacted)+'/'+fmt(w.finals)+'（'+rate(w.impacted,w.finals)+'）' : '—';
+  let data = null, page = 1, generation = 0, selected = null, pending = null;
+  const band = n => !Number.isFinite(n) ? 'empty' : n < 20 ? 'low' : 'normal';
+  const speed = n => Number.isFinite(n) && n < 20 && n.toFixed(2)==='20.00' ? '&lt;20' : fmt(n,2);
+  function bars(samples) {
+    if (!samples.length) return '—';
+    const values = samples.slice().reverse().map(s => s.tps);
+    const max = Math.max(20,...values.filter(Number.isFinite));
+    const label = values.map(speed).join('、');
+    const bars = values.map(n => {
+      const height = Number.isFinite(n) ? Math.max(8,Math.round(n/max*100)) : 4;
+      return `<i class="q-${band(n)}" style="height:${height}%" title="${speed(n)} tok/s"></i>`;
+    }).join('');
+    return `<div class="q-bars" role="img" aria-label="单次 TPS 从早到晚 ${label}">${bars}</div>`;
+  }
   function details(r) {
-    const windowBoxes = r.windows.map((w,i)=>{
-      const load = r.load[i] || {};
-      const errors = Object.entries(w.errors).map(([key,value])=>esc(key)+' '+fmt(value)).join(' · ');
-      return `<div class="q-box"><b>${i?'最近一窗':'前一窗'} · ${time(data.review.start+i*10800)} – ${time(data.review.start+(i+1)*10800)}</b>
-        <p>失败 ${fmt(w.failed)}/${fmt(w.total)}（${rate(w.failed,w.total)}） · 503 过载 ${fmt(w.overloaded)}/${fmt(w.total)}（${rate(w.overloaded,w.total)}）</p>
-        <small>${errors || (w.failed ? '失败类型未归类' : w.total ? '未观察到失败' : '暂无尝试')} · 末次过载且最终失败 ${finalImpact(w)} · 重试成功前失败 ${fmt(w.recovered)} 次 · 未归属 ${fmt(w.unknown)} 次</small>
-        <small>满载且排队 ${load.samples ? fmt(load.full)+'/'+fmt(load.samples)+' 次（'+rate(load.full,load.samples)+'）' : '—'} · 峰值需求 ${load.samples ? fmt(load.peak) : '—'} · 最少 ${fmt(data.review.min_samples)} 次采样</small></div>`;
-    }).join('');
-    const groups = r.groups.map(g=>`<div class="q-box"><b>${esc(g.name)} · #${esc(g.id)}</b>
-      <p class="${g.review?'q-risk':''}">${esc(g.reason || '暂无移组建议')}</p>
-      ${g.windows.length?`<small>前窗 → 最近一窗 · 过载 ${pair(g.windows,w=>w.total ? fmt(w.overloaded)+'/'+fmt(w.total) : '—')} · 末次过载且最终失败 ${pair(g.windows,finalImpact)}</small>`:''}
-      ${g.capacity?'<p>'+capacity(g.capacity)+'</p>':''}
-      ${g.conditions.map(c=>`<div class="q-evidence">${esc(c.model)} · ${conditions(c)}
-        <small>过载率 ${pair(c.windows,w=>rate(w.overloaded,w.total))} · 对照中位数 ${pair(c.windows,w=>percent(w.median))} · 对照账号 ${pair(c.windows,w=>fmt(w.peers))}</small></div>`).join('')}</div>`).join('');
-    const speeds = r.speeds.filter(s=>s.model!=='—').map(s=>{
-      const m=s.recent_metrics;
-      const label=r.groups.find(g=>g.id===s.group_id)?.name || '未归属';
-      const sample = s.speed_bucket_min_tokens;
-      return `<div class="q-evidence"><b>${esc(label)} · ${esc(s.model)}</b> · ${conditions({stream:s.stream,tier:s.service_tier,effort:s.reasoning_effort})} · ${esc(s.state)}
-        <small>72 小时 ${fmt(m.requests)} 次 · 首字 P95 ${fmt(m.ttft_p95_ms)} ms · 全量 TPS ${fmt(m.speed_median_tps,1)} · 7 天内 ${fmt(s.week_requests)} 次，TPS ${fmt(s.week_speed,1)}</small>
-        ${sample!=null?`<small>同长度档（起点 ${fmt(sample)} token）TPS ${fmt(s.speed_bucket_median_tps,1)} / 对照 ${fmt(s.peer_speed_median_tps,1)} · 比值 ${percent(s.speed_ratio)} · ${fmt(s.speed_peer_count)} 个对照号</small>`:''}
-        <small>${s.reasons.map(esc).join(' · ')}</small></div>`;
-    }).join('');
+    const lines = r.samples.map(s=>`<li>
+      <span>${time(s.at)}</span><span>${esc(s.model || '未知模型')}</span>
+      <span>输出 ${fmt(s.output)} token</span><span>总耗时 ${fmt(s.duration_ms)} ms</span>
+      <span>首字 ${fmt(s.first_ms)} ms</span><b class="q-${band(s.tps)}">${speed(s.tps)} tok/s</b>
+    </li>`).join('');
     return `<tr class="q-details"><td colspan="6">
-      <b>${esc(r.name)} · ${esc(r.reason)}</b>
-      <small>本配置观察起点 ${time(r.since)} · 目录观测并发变更 ${time(r.observed)} · 系统调参回读 ${time(r.verified)} · 并发影响该账号的所有分组</small>
-      ${r.capacity?'<p>'+capacity(r.capacity)+'</p>':''}
-      <small>近 24 小时失败率 · 每 6 小时一段，从早到晚　${data.review.daily_ready?pair(r.trend,w=>rate(w.failed,w.total)):'数据未完整同步'}</small>
-      <h3>两个完整窗口</h3><div class="q-pair">${windowBoxes || '尚无完整数据'}</div>
-      <h3>分组与模型</h3><div class="q-pair">${groups || '分组不可见'}</div>
-      <h3>速度依据 · 最近 72 小时</h3>${speeds || '暂无可测样本'}
-    </td></tr>`;
+      <strong>最近 ${r.samples.length} 条成功请求 · 最新在前</strong>
+      <small>有效 TPS ${r.valid} 条 · 平均首字 ${fmt(r.average_first_ms)} ms。缺失或无效的数值不参与对应平均。</small>
+      <ol>${lines}</ol></td></tr>`;
   }
   function render() {
     if (!data) return;
     const q = search.value.trim().toLowerCase();
-    const all = data.review.rows;
-    const rows = all.filter(r=>(!state.value || state.value===r.action) &&
+    const all = data.rows;
+    const rows = all.filter(r=>(!state.value || state.value===band(r.average_tps)) &&
       (!q || (r.name+' '+r.id).toLowerCase().includes(q)) &&
       (!group.value || r.groups.some(g=>g.id===group.value)) &&
-      (!model.value || r.speeds.some(s=>s.model===model.value && (!group.value || s.group_id===group.value)) ||
-       r.groups.some(g=>(!group.value || g.id===group.value) && g.conditions.some(c=>c.model===model.value))));
+      (!model.value || r.samples.some(s=>s.model===model.value)));
+    rows.sort((a,b)=>{
+      if (sort.value==='fast' || sort.value==='slow') {
+        const missing = Number(!a.valid)-Number(!b.valid);
+        if (missing) return missing;
+        const delta = (a.average_tps-b.average_tps)*(sort.value==='fast'?-1:1);
+        if (delta) return delta;
+      }
+      return (b.samples[0]?.at||0)-(a.samples[0]?.at||0) || a.id.localeCompare(b.id,'en',{numeric:true});
+    });
     const pages = Math.max(1,Math.ceil(rows.length/pageSize));
     page = Math.max(1,Math.min(pages,page));
     prev.disabled = page===1;
@@ -164,19 +158,22 @@
     jump.value = page;
     info.textContent = '第 '+page+' / '+pages+' 页 · 每页 20 个账号 · 共 '+rows.length+' 条';
     el('filter-count').textContent = '显示 '+rows.length+' / '+all.length+' 个账号';
-    el('summary').innerHTML = ['复核移组','建议降并发','建议升并发','先补容量','继续采样'].map(action=>
-      `<span>${action}<b class="${tone(action)}">${rows.filter(r=>r.action===action).length}</b></span>`).join('')+
-      `<span>高失败率<b class="q-risk">${data.review.daily_ready ? rows.filter(r=>r.unstable).length : '—'}</b></span>`;
+    const empty = rows.filter(r=>!r.valid).length;
+    el('summary').innerHTML = `<span>可计算均值<b>${rows.length-empty}</b></span>
+      <span>满 10 条有效样本<b>${rows.filter(r=>r.valid===10).length}</b></span>
+      <span>均值低于 20 tok/s<b class="q-low">${rows.filter(r=>band(r.average_tps)==='low').length}</b></span>
+      <span>无有效样本<b>${empty}</b></span>`;
     const visible = rows.slice((page-1)*pageSize,page*pageSize);
     el('rows').innerHTML = visible.map(r=>{
-      const w = r.windows[1], d=r.daily, open=selected===r.id;
+      const open = selected===r.id, recent = r.samples[0];
       return `<tr><td><b>${esc(r.name)}</b><small>#${esc(r.id)} · ${r.groups.map(g=>esc(g.name)).join('、') || '分组不可见'}</small></td>
-        <td data-label="并发建议"><b class="${tone(r.action)}">${fmt(r.current)}${r.target!=null?' → '+fmt(r.target):''}</b><small>${r.target==null?'无新目标':'当前 → 建议'}</small></td>
-        <td data-label="最近完整 3 小时">${w?`失败 ${rate(w.failed,w.total)}<small>过载 ${rate(w.overloaded,w.total)} · ${fmt(w.total)} 次尝试</small>`:'待采集'}</td>
-        <td data-label="近 24 小时失败">${!data.review.daily_ready?'未完整同步':d.total?fmt(d.failed)+'/'+fmt(d.total)+' · '+rate(d.failed,d.total):'无尝试'}<small>速度${esc(r.speed)}</small>
-          ${r.unstable && data.review.daily_ready?'<strong class="q-risk">高失败率</strong>':''}</td>
-        <td><span class="q-tag ${tone(r.action)}">${esc(r.action)}</span><small>${esc(data.review.warning?'等待数据就绪':r.reason)}</small></td>
-        <td><button class="q-link" type="button" data-account="${esc(r.id)}" aria-expanded="${open}">${open?'收起':'依据'}</button></td></tr>${open?details(r):''}`;
+        <td data-label="平均 TPS"><b class="q-value q-${band(r.average_tps)}">${speed(r.average_tps)}</b>
+          <small>${recent ? '有效 '+r.valid+' / '+r.samples.length+' 条' : '暂无请求'}</small></td>
+        <td data-label="单次 TPS · 较早到最新">${bars(r.samples)}</td>
+        <td data-label="低于 20 tok/s">${r.valid ? r.slow+' / '+r.valid : '—'}</td>
+        <td data-label="最近请求">${time(recent?.at)}<small>${esc(recent?.model || '')}</small></td>
+        <td>${recent ? '<button class="q-link" type="button" data-account="'+esc(r.id)+'" aria-expanded="'+open+'">'+(open?'收起':'明细')+'</button>' : '—'}</td></tr>
+        ${open && recent ? details(r) : ''}`;
     }).join('') || '<tr><td colspan="6">没有符合筛选条件的账号</td></tr>';
   }
   el('rows').addEventListener('click',e=>{
@@ -197,7 +194,7 @@
   next.onclick=()=>change(page+1);
   go.onclick=()=>change(jump.value);
   jump.onkeydown=e=>{if(e.key==='Enter')change(jump.value);};
-  for(const filter of [model,group,state])filter.addEventListener('change',()=>change(1));
+  for(const filter of [model,group,state,sort])filter.addEventListener('change',()=>change(1));
   search.addEventListener('input',()=>{page=1;selected=null;render();});
   function options(select,label,pairs) {
     const old=select.value;
@@ -217,8 +214,9 @@
     prev.disabled=next.disabled=jump.disabled=go.disabled=true;
     el('summary').replaceChildren();
     el('rows').replaceChildren();
-    search.value='';
-    for(const [filter,label] of [[model,'全部模型'],[group,'全部分组'],[state,'全部建议']])options(filter,label,new Map());
+    search.value=state.value='';
+    sort.value='recent';
+    for(const [filter,label] of [[model,'全部模型'],[group,'全部分组']])options(filter,label,new Map());
     el('message').textContent=message;
   }
   document.addEventListener('ops-access-expired',()=>clear('访问已失效，请重新登录后刷新'));
@@ -228,46 +226,34 @@
     const controller = pending = new AbortController();
     const timeout = setTimeout(()=>controller.abort(), 25000);
     try {
-      const response=await fetch('/api/quality?view=accounts',{cache:'no-store',redirect:'manual',signal:controller.signal});
+      const response=await fetch('/api/quality?view=recent-tps',{cache:'no-store',redirect:'manual',signal:controller.signal});
       if(current!==generation)return;
       if([401,403].includes(response.status)||response.type==='opaqueredirect'){
         clear('访问已失效，请重新登录后刷新');return;
       }
       if (response.status===503) {
         const failure=await response.json();
-        if(current===generation)clear(failure.error || '采样不可用，已隐藏旧建议');
+        if(current===generation)clear(failure.error || '采样不可用，已隐藏旧数据');
         return;
       }
       if(!response.ok)throw Error('HTTP '+response.status);
       const result=await response.json();
       if(current!==generation)return;
+      if (!Array.isArray(result.rows)) throw Error('invalid sample');
       data=result;
-      const grouping=new Map(),models=new Map(),states=new Map(),speeds=new Map();
-      for(const s of data.rows) {
-        if(s.model!=='—')models.set(s.model,s.model);
-        if(!speeds.has(s.account_id))speeds.set(s.account_id,[]);
-        speeds.get(s.account_id).push(s);
-      }
-      for(const r of data.review.rows){
-        r.speeds=speeds.get(r.id)||[];
-        states.set(r.action,r.action);
-        for(const g of r.groups){
-          grouping.set(g.id,g.name+' #'+g.id);
-          for(const c of g.conditions)models.set(c.model,c.model);
-        }
+      const grouping=new Map(),models=new Map();
+      for (const r of data.rows) {
+        for (const g of r.groups) grouping.set(g.id,g.name+' #'+g.id);
+        for (const s of r.samples) if(s.model) models.set(s.model,s.model);
       }
       options(group,'全部分组',grouping);
       options(model,'全部模型',models);
-      options(state,'全部建议',states);
-      const v=data.review;
-      const clients=data.client_requests;
-      el('coverage').textContent=clients && v.daily_ready ?
-        `全部可见账号 · 近 ${data.retention_hours>=168?'7 天':fmt(data.retention_hours)+' 小时'}已关联客户请求 ${fmt(clients.requests)} 条（成功 ${fmt(clients.successes)}，失败 ${fmt(clients.failures)}） · 未关联记录 ${fmt(clients.unlinked_records)} 条` : '';
-      el('message').textContent=`独立窗口 · ${time(v.start)} – ${time(v.end)} · 每 3 小时至少 300 次尝试 · 更新于 ${time(data.generated_at)}`;
-      el('note').textContent=[v.warning,v.load_note,v.unlinked?'缺少请求关联 '+v.unlinked+' 条':''].filter(Boolean).join(' · ');
+      el('message').textContent='每个账号取最近 10 条成功请求，逐条用输出 token 数除以总耗时（秒），再对有效值取算术平均。';
+      el('coverage').textContent='用量同步于 '+time(data.updated_at)+' · 最多回看 '+fmt(data.retention_hours)+' 小时 · 筛选只影响账号列表，均值不随顶部时间轴变化。';
+      el('note').textContent=data.complete?'':'用量历史尚未完整同步，仅统计已同步的请求。';
       render();
     } catch {
-      if(current===generation)clear((controller.signal.aborted?'质量数据读取超时':'质量数据读取失败')+'，已隐藏旧建议 · '+time(Date.now()/1000));
+      if(current===generation)clear((controller.signal.aborted?'TPS 数据读取超时':'TPS 数据读取失败')+'，已隐藏旧数据 · '+time(Date.now()/1000));
     } finally {
       clearTimeout(timeout);
       if(pending===controller)pending=null;
