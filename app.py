@@ -2499,7 +2499,8 @@ def selected_accounts(pilot):
     ids = pilot.get("members", [primary])
     if (not isinstance(ids, list) or not ids
             or not all(account_policy.positive(n) for n in ids)
-            or (not pilot.get("confirmed_at") and primary not in ids) or sorted(set(ids)) != ids):
+            or (primary is not None and (not account_policy.positive(primary) or primary not in ids))
+            or (primary is None and not pilot.get("confirmed_at")) or sorted(set(ids)) != ids):
         return ()
     return tuple(ids)
 
@@ -2608,8 +2609,9 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None):
         if requested is None:
             return "", {"eligible": allowed, "excluded": sorted(set(candidates) - set(allowed))}
         stamp = time.time()
+        # RC6 requires id to be a member for ledger handoff. It is never probed or used as consent.
         live.update(paused=False, control_version=version+1, rules=rules,
-                    pilot=dict(group=group, writer=key_ref, members=allowed, confirmed_at=stamp),
+                    pilot=dict(id=allowed[0], group=group, writer=key_ref, members=allowed, confirmed_at=stamp),
                     event_policy={str(i): account_policy.fresh(stamp) for i in allowed})
         for aid in allowed:
             summary = live["accounts"].get(str(aid), {})
@@ -2653,7 +2655,9 @@ def change_rules(group, version, actor, key_ref, members, rules):
                 node.pop("score", None)
                 summary.pop("score", None)
         state.update(rules=rules, control_version=version+1)
-        event = dict(kind="rules", at=stamp, actor=redact_text(actor), group=group, members=members,
+        # Use the existing scope audit schema so a rules edit does not block a subsequent release.
+        event = dict(kind="scope", action="rules", count=len(members), at=stamp, actor=redact_text(actor),
+                     group=group, members=members,
                      version=version+1, rules=rules, previous_rules=previous)
         account_tuner.save(state, event=(secrets.token_hex(16), event))
         tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "已暂停" if state.get("paused") else "等待采样"}
@@ -2763,7 +2767,7 @@ def verify_pilot(aid, group, version, actor):
     def blocked(state):
         pilot = state.get("pilot", {})
         return (version != state.get("control_version", 0) or state["trial"] or account_policy.active(state)
-                or pilot.get("checking") or (pilot and not state.get("paused")) or aid in state["holds"]
+                or pilot.get("confirmed_at") or pilot.get("checking") or (pilot and not state.get("paused")) or aid in state["holds"]
                 or (pilot and pilot.get("id") != aid)
                 or (pilot.get("verified_at") and pilot_matches(pilot, aid)))
 
@@ -2821,7 +2825,8 @@ def change_tuning(running, version, actor, aid, members=None):
     with tuning_write_lock:
         state = account_tuner.read()
         pilot = state.get("pilot", {})
-        if (pilot.get("id") != aid or not scope_confirmed(pilot) or pilot.get("checking")
+        legacy_id = None if pilot.get("confirmed_at") else pilot.get("id")
+        if (legacy_id != aid or not scope_confirmed(pilot) or pilot.get("checking")
                 or version != state.get("control_version", 0)):
             return "名单未确认或开关版本已变化"
         if running:
@@ -3004,7 +3009,8 @@ def tuning_controls(actor):
             "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
     if allowed:
         group = next(iter(TUNING_GROUPS)) if len(TUNING_GROUPS) == 1 else None
-        info.update(pilot_id=pilot.get("id"), group_id=group, can_verify=bool(group and writer_ref() and not TUNING_ALL),
+        info.update(pilot_id=None if pilot.get("confirmed_at") else pilot.get("id"), group_id=group,
+                    can_verify=bool(group and writer_ref() and not TUNING_ALL),
                     members=list(ids), registered=None if TUNING_ALL else len(TUNING_ACCOUNTS),
                     all_group=TUNING_ALL, confirmed_at=pilot.get("confirmed_at") if valid else None,
                     checking=bool(pilot.get("checking")),
@@ -3658,6 +3664,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not authorized:
                     row.pop("actor", None)
                     row.pop("reviewer", None)
+                if not authorized or any(str(i) not in names for i in row.get("members", [])):
                     row.pop("members", None)
                 if "account_id" not in row:
                     continue

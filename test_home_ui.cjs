@@ -182,7 +182,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   vm.runInContext('postTuning=originalPost; state.tuning=undefined; renderTuningStatus({enabled:true})',context);
   assert.equal(get('rule-switches').hidden, true);
   assert.equal(get('scope-members').textContent, '');
-  assert.match(logRow(4,4,{kind:'rules',group:19,rules:policy.rules}),/修改策略开关.*503 静置移组开/);
+  assert.match(logRow(4,4,{kind:'scope',action:'rules',group:19,rules:policy.rules}),/修改策略开关.*503 静置移组开/);
   assert.match(logRow(4,4,{kind:'scope',count:2,members:[11,12]}), /保存名单.*#11、#12/);
   assert.match(logRow(4, 4, {kind:'policy', action:'remove', reason:'<alert>', rest_until:1}),
     /移组静置.*&lt;alert&gt;.*到期/);

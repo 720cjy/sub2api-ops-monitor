@@ -413,8 +413,8 @@ let journalGeneration = 0, journalPage = 1;
 function journalRow(row, priorityOnly = false) {
   const start = '<tr><td class="time">'+rotationTime(row.at)+'</td>';
   if (row.kind === 'hidden') return start+'<td colspan="'+(priorityOnly?5:6)+'" class="muted">账号当前不可见</td></tr>';
-  if (row.kind === 'rules' || (row.kind === 'start' && row.rules)) {
-    const action = row.kind === 'rules' ? '修改策略开关' : '全量开启';
+  if (row.rules && ['scope','rules','start'].includes(row.kind)) {
+    const action = row.kind === 'start' ? '全量开启' : '修改策略开关';
     return start+'<td>分组 '+esc(row.group)+'</td><td>'+action+'</td><td>—</td><td>—</td><td>'+
       esc(ruleText(row.rules))+(row.members ? '<small>#'+esc(row.members.join('、#'))+'</small>' : '')+
       (row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已保存</td></tr>';

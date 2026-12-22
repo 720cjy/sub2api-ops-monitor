@@ -657,6 +657,22 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.rows[46]["group_ids"], [19])
         self.assertEqual(self.tuner.journal(1)["rows"][-1]["members"], sorted(self.permitted))
 
+    def test_full_scope_ledger_compatibility_id_never_grants_legacy_access(self):
+        self.enroll_all(16)
+        members = sorted(self.permitted)
+        pilot = self.tuner.read()["pilot"]
+        self.assertIn(pilot["id"], members)
+        self.assertIsNone(app.tuning_controls("operator")["pilot_id"])
+        self.switches(False, True)
+        row = self.tuner.journal(1)["rows"][0]
+        self.assertEqual((row["kind"], row["action"], row["count"], row["members"]),
+                         ("scope", "rules", 16, members))
+        self.assertFalse(app.change_scheduler(False, 2, "operator"))
+        self.assertTrue(app.verify_pilot(pilot["id"],19,3,"operator"))
+        self.assertTrue(app.change_tuning(True,3,"operator",pilot["id"],members))
+        self.assertFalse(app.change_tuning(True,3,"operator",None,members))
+        self.assertFalse(self.writes)
+
     def test_independent_rules_and_no_replay(self):
         self.enroll_all(4, breaker=False)
         score = dict(behind=2, severe=2, healthy=0, full=2, at=self.tm)

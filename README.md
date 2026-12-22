@@ -62,6 +62,8 @@ Docker 镜像、Compose 和示例环境文件将 `OPS_ACCOUNT_SCHEDULING_ENABLED
 #### 配置范围和权限
 
 1. 配置 `OPS_ACCOUNT_TUNING_ENABLED=true`、唯一分组 `OPS_ACCOUNT_TUNING_GROUP_IDS` 和具名调度操作员。将 `OPS_ACCOUNT_TUNING_ACCOUNT_IDS` 设为 `all`，按调参密钥可见范围分页读取该分组的 OpenAI OAuth 账号。也可填逗号分隔的账号 ID，仅核对登记名单，应用已取消 16 个账号的限制。空值不启用。已有数字名单不会自动扩大。部署端如有独立的账号授权清单和上限，需同步登记，不能用应用开关替代授权。
+
+   **R7 RC6 的限制**　原版发布工具只接受最多 16 个已获批的数字 ID，交接账本也检查该上限。该环境应保留已批准的配置。使用 `all` 或超过 16 个账号前，需由发布工具维护人同步支持配置、授权及账本交接，并验证回退。
 2. 主采集身份需能读用量和上游错误详情。若主采集身份受限，通过 `OPS_ACCOUNT_TUNING_MEMBERSHIP_API_KEY` 提供独立完整读取身份，用于核对账号详情和模型备用。调参流程不会用这个身份写入。
 3. 写入仅使用受限的 `OPS_ACCOUNT_TUNING_API_KEY`。调档要求目标组内的 `accounts.read` 和 `accounts.schedule`。启用移组前，按页面授权标识（密钥记录 ID 的 SHA-256 前 12 位）核对主站权限。同一平台和类型应具备无分组读取权限，且同一条 `accounts.groups` 规则应同时覆盖原组及无分组状态，确保能从空组恢复。**只读核对不能证明回组写权限。** 权限未核实前可单独关闭移组。请保持一个调参实例。
 
