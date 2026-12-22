@@ -274,6 +274,17 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('scope-saved').hidden,true);
   assert.equal(get('scope-info').textContent,'');
   assert.match(logRow(4,4,{kind:'scope',action:'rules',group:19,rules:policy.rules}),/修改策略开关.*503 静置移组开/);
+  const groupLog = {kind:'scope',action:'rules',at:123,group:19,rules:policy.rules,actor:'operator'};
+  const members = Array.from({length:46}, (_, i) => i+101);
+  const folded = logRow(4,4,{...groupLog,members});
+  assert.match(folded,/503 静置移组开.*<details class="journal-members"[^>]*><summary>46 个账号<\/summary><small>#101、#102.*#146<\/small><\/details><small>operator<\/small>/);
+  assert.doesNotMatch(folded, /<details[^>]*\bopen\b/);
+  assert.doesNotMatch(logRow(4,4,groupLog), /<details|#101/);
+  assert.doesNotMatch(logRow(4,4,{...groupLog,members:[]}), /<details|0 个账号/);
+  assert.match(logRow(4,4,{...groupLog,kind:'start',members:['<img>']}), /全量开启.*<summary>1 个账号<\/summary>.*#&lt;img&gt;/);
+  assert.match(logRow(4,4,{kind:'scope',action:'sync',group:19,count:46,added:members,removed:[2,3]}),
+    /<summary>新增 46 个账号<\/summary>.*<summary>退出调参 2 个账号<\/summary>/);
+  assert.match(logRow(4,4,{kind:'scope',count:46}), /保存名单.*46 个账号/);
   assert.match(logRow(4,4,{kind:'scope',count:2,members:[11,12]}), /保存名单.*#11、#12/);
   assert.match(logRow(4,4,{kind:'scope',action:'sync',group:19,count:45,added:[77],removed:[12]}),
     /自动同步投产名单.*当前 45 个.*新增 #77.*退出调参 #12/);
