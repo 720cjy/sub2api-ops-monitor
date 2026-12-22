@@ -181,6 +181,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return 200, page([])
         return 404, {}
 
+    def do_PUT(self):
+        if (not hasattr(self.server, "rest_groups") or self.path != "/api/v1/admin/accounts/21"
+                or self.headers.get("x-api-key") != "adm_sc_"+"a"*24+"_"+"c"*64):
+            return self.respond({}, 403)
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with self.server.lock:
+            self.server.write_log.append((self.path, body))
+            if body != {"group_ids":[19]} or self.server.rest_groups:
+                return self.respond({}, 409)
+            self.server.rest_groups = [19]
+        return self.respond({"code":0}, 200)
+
     def do_POST(self):
         path = self.path
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -319,7 +331,10 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         post("all/start",dict(start,group_id=20),409)
                         post("all/start",dict(start,account_id=21),400)
                         upstream.detail_status["accounts/22"] = 503
-                        post("all/start",start,503)
+                        failed = post("all/start",start,503)
+                        self.assertIn("#22", failed["error"])
+                        self.assertIn("HTTP 503", failed["error"])
+                        self.assertNotIn(PRIVATE_FIELD, failed["error"])
                         upstream.detail_status.clear()
                         self.assertTrue(post("all/start", start)["active"])
                         post("all/start",start,409)
@@ -540,6 +555,55 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertFalse(control["running"])
                 self.assertEqual(control["version"], 3)
             self.assertFalse(upstream.write_log)
+
+    def test_return_only_for_authorized_current_confirmed_rest(self):
+        import hashlib
+        import account_policy
+        from account_monitor import ResetCardActions
+        from account_tuning import Tuning
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            upstream.allow_tuning_reads = True
+            upstream.rest_groups = []
+            original = upstream.accounts
+            upstream.accounts = lambda: [dict(row, group_ids=upstream.rest_groups, priority=1,
+                                               schedulable=True, concurrency=6) for row in original()]
+            tuner = Tuning(ResetCardActions(Path(directory) / "rotation.json.reset-cards.sqlite3",
+                                           f"http://127.0.0.1:{upstream.server_port}"))
+            now = time.time()
+            node = account_policy.fresh(now)
+            node["rest"] = dict(kind=account_policy.BREAKER_HIT, groups=[19], at=now, until=now+72*3600)
+            state = tuner.read()
+            state.update(paused=True, control_version=3, accounts={"21":{}}, event_policy={"21":node},
+                         pilot=dict(id=21, members=[21], group=19, confirmed_at=now,
+                                    writer=hashlib.sha256(("a"*24).encode()).hexdigest()[:12]))
+            tuner.save(state)
+            with running_monitor(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                                 scheduling_operators=IDENTITY["X-Ops-Operator"], tuning_accounts="21") as (base, _):
+                operator = account_write_headers(base)
+                viewer = {**operator, "X-Ops-Operator":"viewer"}
+                logs = base + "/api/tuning/logs?kind=membership"
+                url = base + "/api/tuning/return"
+                self.assertNotIn("return_ref", fetch(logs, headers=viewer)[2])
+                result = json.loads(fetch(logs, headers=operator)[2])
+                self.assertEqual(result["total"],0)
+                self.assertTrue(result["paused"])
+                row, = result["rests"]
+                self.assertEqual(row["until"],node["rest"]["until"])
+                body = dict(account_id=row["account_id"], return_ref=row["return_ref"])
+                for denied in (IDENTITY, viewer, {**operator,"Origin":"https://example.invalid"}):
+                    self.assertEqual(fetch(url, headers=denied, data=body)[0],403)
+                self.assertEqual(fetch(url, headers=operator, data=dict(body,group_ids=[20]))[0],400)
+                self.assertEqual(fetch(url, headers=operator, data=dict(body,account_id="22"))[0],409)
+                self.assertFalse(upstream.write_log)
+                status, _, raw = fetch(url, headers=operator, data=body)
+                self.assertEqual(status,200,raw)
+                self.assertTrue(json.loads(raw)["restored"])
+                self.assertEqual(fetch(url, headers=operator, data=body)[0],409)
+                after = json.loads(fetch(logs, headers=operator)[2])
+                self.assertEqual(after["rests"],[])
+                self.assertEqual(after["rows"][0]["actor"], IDENTITY["X-Ops-Operator"])
+                self.assertNotIn("actor",fetch(logs, headers=viewer)[2])
+                self.assertEqual(upstream.write_log,[("/api/v1/admin/accounts/21",{"group_ids":[19]})])
 
     def test_journal_hides_accounts_outside_the_current_successful_directory(self):
         from account_monitor import ResetCardActions

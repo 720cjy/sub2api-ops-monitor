@@ -306,6 +306,78 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.writes),3)
         self.assertTrue(all(x["verified_at"] for x in self.tuner.journal(1)["rows"]))
 
+    def test_manual_return_is_single_use_audited_and_does_not_resume_a_paused_policy(self):
+        self.cycle(ev(self.tm+1))
+        before = self.tuner.read()
+        rest = app.breaker_status(before, {}, True)[0]
+        self.assertEqual((rest["phase"], rest["started_at"], rest["until"]), ("resting", self.tm, self.tm+3*D))
+        self.assertEqual(app.breaker_status(before, {}, False), [])
+        self.assertNotIn("return_ref", app.breaker_status(before, {"1":"A"}, False)[0])
+        self.assertFalse(app.change_tuning(False,0,"operator",1))
+        self.assertTrue(app.manual_return(1, rest["return_ref"], "operator"))
+        ref = app.return_reference(self.tuner.read(), 1)
+        self.assertTrue(app.manual_return(1, ref, "viewer"))
+        with patch.multiple(app, AUDIT_PROXY_SECRET="", SCHEDULING_OPERATORS={"operator","@local"},
+                            REMOTE_BIND_REQUIRES_OPERATOR=False):
+            self.assertTrue(app.manual_return(1, ref, "本机操作（未识别个人）"))
+        self.assertTrue(app.manual_return(2, ref, "operator"))
+        self.assertFalse(app.manual_return(1, ref, "operator"))
+        self.assertTrue(app.manual_return(1, ref, "operator"))
+        self.assertEqual(self.writes, [{"group_ids":[]}, {"group_ids":[19]}])
+        self.assertTrue(self.tuner.read()["paused"])
+        self.assertEqual(app.breaker_status(self.tuner.read(), {}, True), [])
+        rows = self.tuner.journal(1, membership_only=True)["rows"]
+        self.assertEqual([r["action"] for r in rows], ["return","remove"])
+        self.assertTrue(rows[0]["manual"])
+        self.assertEqual(rows[0]["actor"], "operator")
+        self.assertEqual(rows[0]["scheduled_return"], rows[1]["rest_until"])
+        self.assertEqual(rows[1]["original_group"],19)
+        self.assertEqual(rows[0]["verified_at"],self.tm)
+        self.assertEqual(self.tuner.journal(1, priority_only=True)["total"],0)
+
+    def test_manual_return_rechecks_scope_membership_pause_and_acknowledgement(self):
+        self.cycle(ev(self.tm+1))
+        ref = app.return_reference(self.tuner.read(), 1)
+        self.rows[1]["group_ids"] = [20]
+        self.assertTrue(app.manual_return(1, ref, "operator"))
+        self.rows[1]["group_ids"] = []
+        with patch.object(app,"TUNING_GROUPS",{20}):
+            self.assertTrue(app.manual_return(1, ref, "operator"))
+        with patch.object(app,"TUNING_ACCOUNTS",{2}):
+            self.assertTrue(app.manual_return(1, ref, "operator"))
+        with patch.object(app.EventBackend,"apply",side_effect=app.APIError("lost")) as write:
+            with self.assertRaises(app.APIError):
+                app.manual_return(1, ref, "operator")
+            self.assertTrue(app.manual_return(1, ref, "operator"))
+            self.cycle()
+            write.assert_called_once()
+        entry = app.breaker_status(self.tuner.read(),{"1":"A"},True)[0]
+        self.assertEqual(entry["phase"],"returning")
+        self.assertNotIn("return_ref",entry)
+        self.rows[1]["group_ids"] = [19]
+        self.cycle()
+        self.assertNotIn("rest",self.node())
+        self.cycle(ev(self.tm+1))
+        self.assertTrue(app.manual_return(1, ref, "operator"))
+        self.assertEqual(self.writes, [{"group_ids":[]},{"group_ids":[]}])
+
+    def test_manual_return_not_offered_for_deferred_removal_or_unconfirmed_write(self):
+        self.rows[3]["group_ids"]=[20]
+        self.cycle(ev(self.tm+1))
+        waiting=app.breaker_status(self.tuner.read(), {}, True)[0]
+        self.assertEqual(waiting["phase"], "waiting")
+        self.assertIsNone(waiting["until"])
+        self.assertNotIn("return_ref",waiting)
+        old = self.tuner.read()
+        old["event_policy"]["1"]["deferred"]["kind"] = "upstream503"
+        self.assertEqual(app.breaker_status(old, {}, True), [])
+        self.rows[3]["group_ids"]=[19]
+        with patch.object(app.EventBackend,"apply",side_effect=app.APIError("lost")):
+            self.cycle()
+        self.assertEqual(app.breaker_status(self.tuner.read(), {}, True)[0]["phase"],"removing")
+        self.assertIsNone(app.return_reference(self.tuner.read(),1))
+        self.assertFalse(self.writes)
+
     def test_synced_usage_adjusts_only_priority_and_never_reuses_an_old_window(self):
         snapshot = dict(sources={"usage": {"state":"ok"}}, usage_history={"state":"ok"}, usage_logs=[])
         cursors = {"usage":0}
@@ -586,6 +658,23 @@ class Integration(unittest.TestCase):
         self.assertTrue(app.rollout(2,19,1,"operator",[1,2])[0])
         self.assertFalse(self.writes)
         self.assertEqual(app.tuning_controls("operator")["members"],[1])
+
+    def test_preview_excludes_departed_member_before_limited_read_and_does_not_leak_errors(self):
+        self.setup_rollout()
+        self.rows[3]["group_ids"]=[]
+        original = app.EventBackend.detail
+        def restricted(backend, aid):
+            if aid==3:
+                raise app.APIError("private upstream response", status=403)
+            return original(backend,aid)
+        with patch.object(app.EventBackend,"detail",restricted):
+            args = (19,1,"operator",app.writer_ref())
+            self.assertEqual(app.full_scope(*args)[1],dict(eligible=[1,2,4],excluded=[3]))
+            self.rows[3]["group_ids"]=[19]
+            with self.assertRaisesRegex(app.ScopeReadError, "#3.*调参身份.*403") as err:
+                app.full_scope(*args)
+            self.assertNotIn("private",str(err.exception))
+        self.assertFalse(self.writes)
 
     def test_legacy_rollout_version_and_scope(self):
         self.setup_rollout()

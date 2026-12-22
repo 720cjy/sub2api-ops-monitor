@@ -153,6 +153,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   context.capture = (action, body) => posts.push([action, JSON.parse(JSON.stringify(body))]);
   vm.runInContext('state.tuning=policy; renderTuningStatus(policy); globalThis.originalPost=postTuning; postTuning=capture', context);
   assert.equal(get('scope-preview').disabled, false);
+  assert.match(get('rotation').textContent, /尚未开启.*核对名单并确认开启/);
   assert.equal(get('tuning-toggle').disabled, true);
   get('scope-preview').onclick();
   assert.deepEqual(posts.pop(), ['preview',{group_id:19,version:0,key_ref:'writer'}]);
@@ -191,7 +192,20 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('tuning-toggle').disabled, true);
   assert.match(logRow(6, 2), /&lt;script&gt;.*优先级升级.*6 → 2.*待核对/);
   const priority = vm.runInContext('journalRow(row, true)', context);
-  assert.match(html, /优先级调整日志/);
+  assert.match(html, /value="all" selected>全部调参记录/);
+  assert.match(html, /value="membership">移组与恢复/);
+  assert.match(html, /503 静置与恢复/);
+  context.activeRest = {account_id:'21',account_name:'<test>',group:19,
+    started_at:now/1000,until:now/1000+72*3600,phase:'resting',return_ref:'a'.repeat(24)};
+  const renderRest = () => vm.runInContext('restRow(activeRest,Date.now()/1000,false)',context);
+  assert.doesNotMatch(renderRest(),/手动恢复/);
+  vm.runInContext('state.tuning={can_control:true}',context);
+  assert.match(renderRest(),/&lt;test&gt;.*剩余 72 小时 0 分.*计划回组 2026-12-12 00:17:32.*手动恢复/);
+  context.activeRest.phase = 'returning';
+  assert.doesNotMatch(renderRest(),/手动恢复/);
+  assert.match(renderRest(),/回组待核对/);
+  assert.match(logRow(2,2,{kind:'policy',action:'return',manual:true,actor:'<x>',verified_at:now/1000}),
+    /手动恢复原分组.*&lt;x&gt;.*已恢复.*2026-12-09 00:17:32/);
   assert.match(priority, /优先级升级.*6 → 2/);
   assert.equal(priority.match(/<td[ >]/g).length, 6);
   assert.doesNotMatch(priority, /并发|<script>/);

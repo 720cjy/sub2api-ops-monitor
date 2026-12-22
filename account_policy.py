@@ -14,6 +14,7 @@ DAY = 24 * HOUR
 POLICY = "ttft_503"
 # Never reuse v0.1.22's status-only deferred removals as proof of overload.
 BREAKER_HIT = "503_exact_overload"
+BREAKER_RESTS = (BREAKER_HIT, "upstream503")
 POLL = 10
 OVERLAP = 60
 LAG = 0
@@ -250,6 +251,8 @@ def settle(tuner, state, aid, node, now):
             state["control_version"] += 1
     elif "rest" in saved:
         saved["rest"]["until"] = now + saved["rest"]["seconds"]
+        saved["rest"]["started_at"] = now
+        saved["rest"]["ref"] = intent["id"]
     if intent["action"] == "adjust":
         saved["changed"] = now
     record["verified_at"] = now
@@ -263,12 +266,15 @@ def may_adjust(score):
     return score and (score["behind"] >= 2 or (score["full"] and score["full"] == score["healthy"]))
 
 
-def process(tuner, state, backend, aid, events, end, groups, *, verify=False, score=None):
+def process(tuner, state, backend, aid, events, end, groups, *, verify=False, score=None, restore_actor=None):
     """Must hold tuning and rotation write locks. Persist intent before any mutation."""
     key = str(aid)
     node = state["event_policy"][key]
     now = backend.now()
     resting = node.get("rest")
+    if restore_actor is not None and (not restore_actor or verify or "intent" in node or not resting
+                                      or resting.get("kind") not in BREAKER_RESTS):
+        return "无可手动恢复的已确认 503 静置记录"
     if aid in state["holds"]:
         return "人工暂挂"
     if "intent" in node:
@@ -279,7 +285,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
             settle(tuner, state, aid, node, now)
             return ""
         return "写入结果待核对，未重发"
-    if resting and now < resting["until"]:
+    if resting and restore_actor is None and now < resting["until"]:
         return ""
     if not verify and not resting and end <= node["cursor"]:
         return ""
@@ -306,7 +312,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         planned["rest"] = dict(kind="verify", seconds=0, at=now, groups=before["groups"])
         action, reason, target = "remove", "核验移组，立即自动恢复", []
     elif resting:
-        action, reason = "return", "到期恢复原分组"
+        action, reason = "return", "手动恢复原分组" if restore_actor else "到期恢复原分组"
         target = resting["groups"]
         planned = None
     else:
@@ -337,6 +343,13 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
 
     record = dict(kind="policy", action=action, at=backend.now(), account_id=key, reason=reason,
                   previous=params(before), target=params(after))
+    if action in ("remove", "return"):
+        rest = resting if action == "return" else planned["rest"]
+        record.update(rest_kind=rest["kind"], original_group=rest["groups"][0])
+        if action == "return":
+            record["scheduled_return"] = rest["until"]
+            if restore_actor:
+                record.update(manual=True, actor=restore_actor)
     if state.get("pilot", {}).get("checking"):
         record["actor"] = state["pilot"]["operator"]
     intent = dict(id=ref, action=action, expected=after, before=before, next=planned, event=record)
