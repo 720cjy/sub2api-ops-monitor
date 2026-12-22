@@ -93,10 +93,15 @@ function cardOutput(state) {
 function cardUseHint(state) {
   if (state?.pending) return '正在核对重置卡，请稍候';
   if (cardBlocked(state)) return '上次用卡待核对，请先查询回执';
+  if (state?.justSubmitted) return '已提交用卡，请勿连点';
   if (state?.countLoading) return '正在查询卡数';
   if (state?.countSource === 'cached') return '缓存卡数仅供查看，用卡需要实时余额';
   if (currentCardCount(state) === 0) return '没有可用的重置卡';
-  return spendableCount(state) ? '核对余额并确认使用 1 张重置卡' : '请先查询实时可用卡数';
+  return spendableCount(state) ? '核验通过后立即使用 1 张重置卡。影子账号请改选母账号' : '请先查询实时可用卡数';
+}
+
+function cardUseDisabled(state) {
+  return Boolean(state?.pending || state?.justSubmitted || state?.countLoading || cardBlocked(state) || !spendableCount(state));
 }
 
 function resetCardControl(account) {
@@ -107,9 +112,9 @@ function resetCardControl(account) {
   const count = cardCountDisplay(state);
   return '<div class="reset-cards" data-card-count="'+account.id+'"><span class="reset-card-count" role="status" title="'+esc(count.title)+'">'+
     esc(count.label)+'</span><button type="button" data-card-action="use" data-account="'+account.id+
-    '" aria-label="为'+esc(account.name)+'使用重置卡"'+
+    '" aria-label="为'+esc(account.name)+'使用重置卡，核验通过后立即扣 1 张"'+
     (useUnavailable ? ' disabled' : '')+' title="'+esc(useUnavailable || cardUseHint(state))+'"'+
-    ' aria-disabled="'+Boolean(useUnavailable || state?.pending || state?.countLoading || cardBlocked(state) || !spendableCount(state))+'">使用重置卡</button>'+
+    ' aria-disabled="'+Boolean(useUnavailable || cardUseDisabled(state))+'">使用重置卡</button>'+
     '<button type="button" data-card-action="query" data-account="'+account.id+'" aria-label="'+esc(account.name)+
     ' 的重置卡查询" aria-disabled="'+Boolean(state?.pending)+'">重置卡查询</button>'+
     '<button type="button" data-card-action="acknowledge" data-account="'+account.id+'"'+
@@ -122,7 +127,7 @@ function showCardState(id, state) {
   if (cardLookups.get(id) !== state) return;
   const button = el('rows').querySelector('[data-card-action="use"][data-account="'+id+'"]');
   if (!button) return;
-  button.setAttribute('aria-disabled', String(button.disabled || state.pending || state.countLoading || cardBlocked(state) || !spendableCount(state)));
+  button.setAttribute('aria-disabled', String(button.disabled || cardUseDisabled(state)));
   if (!button.disabled) button.title = cardUseHint(state);
   const group = button.closest('.reset-cards');
   group.querySelector('[data-card-action="query"]').setAttribute('aria-disabled', String(state.pending));
@@ -357,15 +362,22 @@ async function postCard(id, body, state) {
   return result;
 }
 
+el('rows').addEventListener('keydown', event => {
+  if (event.repeat && event.key === 'Enter' && event.target.closest('button[data-card-action="use"]')) {
+    event.preventDefault();
+  }
+});
+
 el('rows').addEventListener('click', async event => {
   const button = event.target.closest('button[data-card-action]');
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
   const id = Number(button.dataset.account);
   const action = button.dataset.cardAction;
   const account = accounts.find(row => row.id === id);
+  const operator = currentOperator;
   const state = cardLookups.get(id) || {};
   if (!account?.reset_cards_supported || state.pending || (action !== 'query' && !canReviewCards)) return;
-  if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || state.countLoading || cardBlocked(state))) return;
+  if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || state.justSubmitted || state.countLoading || cardBlocked(state))) return;
   if (action === 'use' && !spendableCount(state)) {
     showCardState(id, state);
     updateVisibleCardCounts();
@@ -406,8 +418,8 @@ el('rows').addEventListener('click', async event => {
     state.message = state.countSummary;
     const active = accounts.find(row => row.id === id);
     if (!canReviewCards || cardReadonlyReason || cardBlocked(state) || !spendableCount(state)) return;
-    if (!active?.reset_cards_supported || active.reset_card_shadow || active.name !== account.name) {
-      state.message = '账号信息已变化，请刷新后核对';
+    if (operator !== currentOperator || !active?.reset_cards_supported || active.reset_card_shadow || active.name !== account.name) {
+      state.message = '操作员或账号信息已变化，请刷新后核对';
       return;
     }
     if (!result.use_token || !/^[0-9a-f]{32}$/.test(result.operation_id)) {
@@ -415,8 +427,12 @@ el('rows').addEventListener('click', async event => {
         ? '当前可用 0 张，无法使用重置卡' : '暂时无法使用重置卡，请检查写入权限';
       return;
     }
-    const shadowNote = result.shadow_unknown ? '该主站未提供影子账号标识。若为影子账号，请取消并选择母账号。' : '';
-    if (!confirm(shadowNote+'确定要为账号「'+account.name+'」使用 1 张重置卡？确认后将立即提交消费。')) return;
+    // A fast response can re-enable the row between the clicks of a double-click.
+    state.justSubmitted = true;
+    setTimeout(() => {
+      state.justSubmitted = false;
+      showCardState(id, state);
+    }, 1000);
     state.waitingFor = result.operation_id;
     state.message = '正在提交用卡…';
     showCardState(id, state);
@@ -1167,7 +1183,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   const access = el('action-access');
   access.textContent = [snapshot.current_operator && '当前操作员 '+snapshot.current_operator,
     schedulingEnabled ? '调度可操作' : '调度只读（'+(scheduleReadonlyReason || '未获授权')+'）',
-    canReviewCards && !cardReadonlyReason ? '可使用重置卡' : '用卡只读（'+(cardReadonlyReason || '未获授权')+'）'
+    canReviewCards && !cardReadonlyReason ? '可使用重置卡（点击即扣 1 张，影子账号请改选母账号）' : '用卡只读（'+(cardReadonlyReason || '未获授权')+'）'
   ].filter(Boolean).join(' · ');
   access.hidden = false;
   if (previouslyAuthorized && !canReviewCards) cardLookups.clear();
