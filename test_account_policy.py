@@ -280,7 +280,7 @@ class Integration(unittest.TestCase):
             TUNING_API_KEY="adm_sc_"+"a"*24+"_"+"c"*64,membership_key="full-read-only",
             TUNING_GROUPS={19},TUNING_ACCOUNTS={1},TUNING_READY=True,TUNING_ENABLED=True,
             ACCOUNT_SCHEDULING_ENABLED=True,SCHEDULING_OPERATORS={"operator"},
-            SCHEDULING_API_KEY="",AUDIT_PROXY_SECRET="synthetic",
+            SCHEDULING_API_KEY="",AUDIT_PROXY_SECRET="synthetic-proxy-secret-for-tests-only",
             MIN_GROUP_CAPACITY=1,MIN_GROUP_MODEL_CAPACITY=1))
         self.enterContext(patch.object(app.store.rotation,"ensure_storage"))
         self.enterContext(patch.object(app.store.rotation,"recent_failures",{}))
@@ -646,7 +646,10 @@ class Integration(unittest.TestCase):
 
     def test_operator_must_be_able_to_pause_policy(self):
         for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},
-                         {"SCHEDULING_OPERATORS":{"@local"}}, {"SCHEDULING_API_KEY":"wrong-key-type"}):
+                         {"SCHEDULING_OPERATORS":{"@local"}}, {"SCHEDULING_API_KEY":"wrong-key-type"},
+                         {"AUDIT_PROXY_SECRET":"too-short"}, {"SCHEDULING_OPERATORS":{"x"*121}},
+                         {"AUDIT_PROXY_SECRET":"", "SCHEDULING_OPERATORS":{"@local","operator"},
+                          "REMOTE_BIND_REQUIRES_OPERATOR":False}):
             with patch.multiple(app, **settings):
                 self.assertIn("授权操作员",self.cycle(ev(self.tm+1), ev(self.tm+2)))
                 self.assertFalse(app.tuning_controls("operator")["can_control"])
@@ -1040,6 +1043,9 @@ class Integration(unittest.TestCase):
         self.assertIn("暂无投产",self.cycle())
         self.assertFalse(app.change_rules(19,2,"operator",app.writer_ref(),[],dict(ttft=False,breaker=False)))
         self.assertFalse(app.change_scheduler(False,3,"operator"))
+        viewer = app.tuning_controls("viewer")
+        self.assertTrue(viewer["master_paused"])
+        self.assertNotIn("members", viewer)
         self.rows[1]["schedulable"]=True
         app.sync_roster()
         self.assertEqual(app.tuning_controls("operator")["members"],[])

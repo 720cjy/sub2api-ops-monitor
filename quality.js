@@ -243,22 +243,18 @@
       if (current !== generation) return;
       if (response.status === 401 || response.type === 'opaqueredirect' || response.redirected ||
           (response.status >= 300 && response.status < 400)) {
-        clear('访问已失效，请重新登录后核对调度');
+        expireAccess();
         return;
       }
       const result = await response.json().catch(() => {
-        if (response.status === 403 && current === generation) clear('访问已失效，请重新登录后核对调度');
+        if (response.status === 403 && current === generation) expireAccess();
         throw Error('无法确认调度结果');
       });
       if (current !== generation) return;
       const hold = result.tuning_hold === true ? ' · 自动调参已暂挂，可在账号页核对' : '';
-      if (response.status === 403 && !result.outcome) {
-        clear('调度授权或登录状态已变化，请刷新后核对');
-        return;
-      }
       if (response.status === 403 && result.outcome !== 'rejected') {
-        data.scheduling_enabled = false;
-        data.scheduling_readonly_reason = '操作权限已变化，请刷新核对';
+        expireAccess();
+        return;
       }
       if (scheduleClient.verified(id, response, result)) {
         row.schedulable = result.schedulable;
@@ -332,7 +328,17 @@
     for(const [filter,label] of [[model,'全部模型'],[group,'全部分组']])options(filter,label,new Map());
     el('message').textContent=message;
   }
-  document.addEventListener('ops-access-expired',()=>clear('访问已失效，请重新登录后刷新'));
+  function forgetAccess() {
+    uncertain.clear();
+    scheduleClient.save(uncertain);
+    clear('访问或调度权限已变化，请重新登录或刷新后核对调度');
+  }
+  function expireAccess() {
+    // The dashboard clears its other protected panels and emits ops-access-expired.
+    if (typeof clearDashboardAccess === 'function') clearDashboardAccess();
+    else forgetAccess();
+  }
+  document.addEventListener('ops-access-expired',forgetAccess);
   async function load() {
     if(panel.classList.contains('hidden') || pending || changing !== null)return;
     const current=++generation;
@@ -342,7 +348,7 @@
       const response=await fetch('/api/quality?view=recent-tps',{cache:'no-store',redirect:'manual',signal:controller.signal});
       if(current!==generation)return;
       if([401,403].includes(response.status)||response.type==='opaqueredirect'){
-        clear('访问已失效，请重新登录后刷新');return;
+        expireAccess();return;
       }
       if (response.status===503) {
         const failure=await response.json();
@@ -353,6 +359,16 @@
       const result=await response.json();
       if(current!==generation)return;
       if (!Array.isArray(result.rows)) throw Error('invalid sample');
+      // Match the account page on access loss. A temporary ledger outage is
+      // not a revocation, so retain the nonce for read-only reconciliation.
+      if (uncertain.size) {
+        const visible = new Set(result.rows.map(r=>r.id));
+        for (const id of uncertain.keys()) {
+          if (!visible.has(String(id)) || (result.scheduling_enabled !== true && !result.scheduling_unavailable))
+            uncertain.delete(id);
+        }
+        scheduleClient.save(uncertain);
+      }
       data=result;
       feedback=null;
       const grouping=new Map(),models=new Map();

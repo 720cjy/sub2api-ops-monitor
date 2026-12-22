@@ -693,7 +693,7 @@ function tuningSummary(account) {
   const at = tuning.changed_at ? ' · '+sampleFormatter.format(tuning.changed_at * 1000) : '';
   const status = '<small class="tuning-status">'+esc((current ? '并发 '+current.concurrency+' · 优先级 '+current.priority+source+' · ' : '')+
     (reason || '等待自动调参')+change+at+stats)+'</small>';
-  return status+(schedulingEnabled && (tuning.hold && !tuning.pending) && account.schedulable === true
+  return status+(schedulingEnabled && tuning.can_resume && tuning.hold && !tuning.pending && account.schedulable === true
     ? '<button type="button" class="tuning-resume" data-tuning-resume="'+account.id+'">核对并恢复自动调参</button>' : '');
 }
 
