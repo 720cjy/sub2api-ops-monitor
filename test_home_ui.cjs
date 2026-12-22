@@ -22,7 +22,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
     const classes = new Set((tag.match(/class="([^"]+)"/)?.[1] || '').split(/\s+/));
     return {classList:{add:key => classes.add(key), remove:key => classes.delete(key),
       contains:key => classes.has(key), toggle:(key, on) => on ? classes.add(key) : classes.delete(key)},
-      addEventListener() {}, replaceChildren() { this.innerHTML = ''; }};
+      addEventListener() {}, setAttribute(name, value) { this[name] = String(value); },
+      replaceChildren() { this.innerHTML = ''; }};
   }
   const tabs = [...html.matchAll(/<button\b[^>]*data-tab="([^"]+)"[^>]*>/g)]
     .map(([tag, tab]) => ({...element(tag), dataset:{tab}}));
@@ -151,12 +152,43 @@ test('the home page opens today’s request logs and still switches tabs and dat
   context.confirm = () => true;
   const posts = [];
   context.capture = (action, body) => posts.push([action, JSON.parse(JSON.stringify(body))]);
+  const toggle = get('tuning-toggle');
+  assert.match(html, /id="tuning-toggle" role="switch" aria-label="自动调参总开关"/);
+  assert.match(readFileSync(join(__dirname,'accounts.html'),'utf8'), /href="\/#tuning">自动调参总开关/);
+  vm.runInContext("renderTuningStatus({enabled:false,readonly:'本实例只读',control_url:'https://ops.example.org/#tuning'})",context);
+  assert.equal(toggle.disabled,true);
+  assert.equal(toggle['aria-checked'],'false');
+  assert.match(get('rotation').textContent,/本实例只读/);
+  assert.equal(get('tuning-link').href,'https://ops.example.org/#tuning');
+  assert.equal(get('tuning-link').hidden,false);
+  vm.runInContext("renderTuningStatus({enabled:false,control_url:'javascript:alert(1)'})",context);
+  assert.equal(get('tuning-link').hidden,true);
+  vm.runInContext('renderTuningStatus({...policy,can_control:false,running:true,master_on:true,active:true,member_count:1})',context);
+  assert.equal(toggle.disabled,true);
+  assert.equal(toggle['aria-checked'],'true');
+  vm.runInContext('renderTuningStatus({...policy,can_control:false,member_count:1})',context);
+  assert.equal(get('tuning-state').textContent,'已暂停');
+  assert.equal(toggle.disabled,true);
+  vm.runInContext('renderTuningStatus({...policy,running:true,active:false,master_on:true,member_count:1,members:[21]})',context);
+  assert.equal(get('tuning-state').textContent,'未生效');
+  assert.equal(toggle.disabled,false);
+  assert.equal(toggle['aria-checked'],'true');
+  vm.runInContext("renderTuningStatus({...policy,running:true,active:false,master_on:false,waiting:'调参任务待命，自动写入已暂停'})",context);
+  assert.equal(toggle['aria-checked'],'false');
+  assert.doesNotMatch(get('rotation').textContent,/已暂停/);
+  assert.equal(toggle.disabled,false);
   vm.runInContext('state.tuning=policy; renderTuningStatus(policy); globalThis.originalPost=postTuning; postTuning=capture', context);
   assert.equal(get('scope-preview').disabled, false);
-  assert.match(get('rotation').textContent, /尚未开启.*核对名单并确认开启/);
-  assert.equal(get('tuning-toggle').disabled, true);
-  get('scope-preview').onclick();
+  assert.match(get('rotation').textContent, /尚未开启.*总开关核对名单.*确认后才会开启/);
+  assert.equal(toggle.disabled, false);
+  toggle.onclick();
   assert.deepEqual(posts.pop(), ['preview',{group_id:19,version:0,key_ref:'writer'}]);
+  vm.runInContext('scopePreview={...scopeFields(policy),eligible:roster,excluded:[77]}; renderTuningStatus(policy)',context);
+  assert.equal(toggle['aria-checked'],'false');
+  assert.equal(toggle.disabled,true);
+  get('scope-cancel').onclick();
+  assert.equal(get('scope-options').hidden,true);
+  assert.equal(posts.length,0);
   vm.runInContext('scopePreview={...scopeFields(policy),eligible:roster,excluded:[77]}; renderTuningStatus(policy)',context);
   assert.equal(get('scope-options').hidden, false);
   assert.match(get('scope-excluded').textContent, /排除 1 个.*#77/);
@@ -172,6 +204,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.deepEqual(posts.pop(), ['start',{group_id:19,version:0,key_ref:'writer',members:context.roster,
     rules:{ttft:true,tps:true,breaker:false},auto_enroll:true}]);
   vm.runInContext('state.tuning={...policy,version:1,members:roster,member_count:46,running:true,active:true,confirmed_at:2}; renderTuningStatus(state.tuning)',context);
+  assert.equal(toggle['aria-checked'],'true');
   assert.equal(get('scope-options').hidden, true);
   assert.equal(get('scope-preview').disabled, true);
   assert.match(get('rotation').textContent, /分组 19.*已纳入 46 个账号.*首字自动调档开.*TPS 调档与静置关.*503 静置移组开/);
@@ -185,8 +218,39 @@ test('the home page opens today’s request logs and still switches tabs and dat
   get('rule-save').onclick();
   assert.deepEqual(posts.pop(), ['rules',{group_id:19,version:1,key_ref:'writer',members:context.roster,
     rules:{ttft:false,tps:true,breaker:true}}]);
-  get('tuning-toggle').onclick();
+  let prompt = '';
+  context.confirm = message => {prompt=message;return false;};
+  vm.runInContext("state.tuning.resting_count=2;renderTuningStatus(state.tuning)",context);
+  toggle.onclick();
+  assert.match(prompt,/2 个账号静置中.*到期回组/);
+  assert.equal(posts.length,0);
+  assert.equal(toggle['aria-checked'],'true');
+  context.confirm = () => true;
+  toggle.onclick();
   assert.deepEqual(posts.pop(), ['control',{version:1,running:false}]);
+  vm.runInContext('state.tuning={...state.tuning,master_on:false,running:false,active:false,version:2};renderTuningStatus(state.tuning)',context);
+  assert.equal(toggle['aria-checked'],'false');
+  assert.equal(get('tuning-state').textContent,'已暂停');
+  assert.equal(toggle.disabled,false);
+  toggle.onclick();
+  assert.deepEqual(posts.pop(),['control',{version:2,running:true,members:context.roster}]);
+  assert.equal(toggle['aria-checked'],'false');
+  vm.runInContext('state.tuning.unconfirmed=true;renderTuningStatus(state.tuning)',context);
+  assert.equal(toggle.disabled,true);
+  toggle.onclick();
+  assert.equal(posts.length,0);
+  vm.runInContext('state.tuning.unconfirmed=false;renderTuningStatus(state.tuning)',context);
+  get('rule-tps').checked=true;
+  get('rule-tps').onchange();
+  assert.equal(toggle.disabled,true);
+  assert.equal(get('rule-save').disabled,false);
+  vm.runInContext('state.tuning={...state.tuning,version:3,auto_enroll:true,members:[],member_count:0}; renderTuningStatus(state.tuning)',context);
+  toggle.onclick();
+  assert.deepEqual(posts.pop(),['control',{version:3,running:true,members:[]}]);
+  vm.runInContext('controlBusy=true;renderTuningStatus(state.tuning)',context);
+  toggle.onclick();
+  assert.equal(posts.length,0);
+  vm.runInContext('controlBusy=false',context);
   vm.runInContext('postTuning=originalPost; state.tuning=undefined; renderTuningStatus({enabled:true})',context);
   assert.equal(get('rule-switches').hidden, true);
   assert.equal(get('scope-members').textContent, '');

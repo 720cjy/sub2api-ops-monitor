@@ -20,6 +20,15 @@ def ev(t, kind=policy.BREAKER_HIT, ref=None):
 
 
 class Rules(unittest.TestCase):
+    def test_read_only_navigation_never_embeds_secrets_or_non_https_locations(self):
+        for origin in ("", "http://ops.example.org", "//ops.example.org", "https://ops.example.org:99999",
+                       "https://user:pass@ops.example.org", "https://ops.example.org/?token=secret",
+                       "https://ops.example.org/api", "https://ops.example.org#fragment", "javascript:alert(1)"):
+            with patch.dict(app.os.environ,OPS_ACCOUNT_TUNING_CONTROL_URL=origin):
+                self.assertIsNone(app.tuning_control_url())
+        with patch.dict(app.os.environ,OPS_ACCOUNT_TUNING_CONTROL_URL="https://ops.example.org:9443/"):
+            self.assertEqual(app.tuning_control_url(),"https://ops.example.org:9443/#tuning")
+
     def test_first_503_only_group_changes_and_watch_is_not_needed(self):
         n, p, _ = policy.advance(policy.fresh(0), 2, [ev(1),ev(1)], 2)
         self.assertEqual((p, n["rest"]["seconds"]), (2, 72*H))
@@ -334,6 +343,9 @@ class Integration(unittest.TestCase):
 
     def test_manual_return_is_single_use_audited_and_does_not_resume_a_paused_policy(self):
         self.cycle(ev(self.tm+1))
+        self.assertEqual(app.tuning_controls("operator")["resting_count"],1)
+        self.assertFalse(app.tuning_controls("operator")["unconfirmed"])
+        self.assertNotIn("resting_count",app.tuning_controls("viewer"))
         before = self.tuner.read()
         rest = app.breaker_status(before, {}, True)[0]
         self.assertEqual((rest["phase"], rest["started_at"], rest["until"]), ("resting", self.tm, self.tm+3*D))
@@ -657,6 +669,9 @@ class Integration(unittest.TestCase):
     def test_manual_drift_or_shrunk_scope_never_overwritten(self):
         self.cycle(ev(self.tm+1),ev(self.tm+2))
         with patch.object(app,"TUNING_GROUPS",{20}):
+            controls = app.tuning_controls("operator")
+            self.assertTrue(controls["master_on"])
+            self.assertFalse(controls["active"])
             self.assertTrue(self.cycle(wait=3*D))
         self.rows[1]["group_ids"]=[20]
         self.assertTrue(self.cycle())
@@ -673,6 +688,7 @@ class Integration(unittest.TestCase):
     def test_unknown_outcome_is_checked_without_resend(self):
         with patch.object(app.EventBackend,"apply",side_effect=app.APIError("unknown")) as write:
             self.assertTrue(self.cycle(ev(self.tm+1),ev(self.tm+2)))
+            self.assertTrue(app.tuning_controls("operator")["unconfirmed"])
             self.assertTrue(self.cycle())
             write.assert_called_once()
         self.rows[1].update(group_ids=[])
@@ -1020,6 +1036,7 @@ class Integration(unittest.TestCase):
             row["schedulable"]=False
         app.sync_roster()
         self.assertEqual(app.tuning_controls("operator")["members"],[])
+        self.assertTrue(app.tuning_controls("operator")["master_on"])
         self.assertIn("暂无投产",self.cycle())
         self.assertFalse(app.change_rules(19,2,"operator",app.writer_ref(),[],dict(ttft=False,breaker=False)))
         self.assertFalse(app.change_scheduler(False,3,"operator"))

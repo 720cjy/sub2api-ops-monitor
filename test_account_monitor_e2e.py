@@ -234,7 +234,7 @@ def running_upstream(key=TEST_KEY):
 def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduling_operators=None,
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
                     proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None, reset_key=None,
-                    enable_tuning=False):
+                    enable_tuning=False, control_url=None):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -259,6 +259,8 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
             config["OPS_ACCOUNT_RESET_CARDS_API_KEY"] = reset_key
         if enable_tuning:
             config["OPS_ACCOUNT_TUNING_ENABLED"] = "true"
+        if control_url:
+            config["OPS_ACCOUNT_TUNING_CONTROL_URL"] = control_url
         if tuning_accounts is not None:
             config.update(OPS_ACCOUNT_TUNING_ENABLED="true", OPS_ACCOUNT_TUNING_ACCOUNT_IDS=tuning_accounts,
                           OPS_ACCOUNT_TUNING_GROUP_IDS="19", OPS_ACCOUNT_TUNING_API_KEY="adm_sc_"+"a"*24+"_"+"c"*64)
@@ -296,6 +298,18 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
 
 
 class IntegratedAccountMonitorTests(unittest.TestCase):
+    def test_control_link_is_navigation_only_on_read_only_replica(self):
+        with running_monitor(overload=False, control_url="https://ops.example.org/",
+                             scheduling=True, scheduling_operators=IDENTITY["X-Ops-Operator"]) as (base, upstream):
+            headers = account_write_headers(base)
+            view = json.loads(fetch(base+"/api/status",headers=headers)[2])["tuning"]
+            self.assertFalse(view["enabled"] or view["master_on"] or view["can_control"])
+            self.assertEqual(view["control_url"], "https://ops.example.org/#tuning")
+            for action in ("control","rules","all/start","all/preview"):
+                self.assertEqual(fetch(base+"/api/tuning/"+action,headers=headers,
+                                       data={"running": True, "version": 0})[0],403)
+            self.assertFalse(upstream.write_log)
+
     def test_all_group_activation_switches_and_restart_use_no_probe_writes(self):
         with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
             upstream.allow_tuning_reads = True
@@ -310,6 +324,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         operator = account_write_headers(base)
                         url = base + "/api/tuning/"
                         status = json.loads(fetch(base+"/api/status",headers=operator)[2])["tuning"]
+                        self.assertFalse(status["master_on"])
                         if ids != "all":
                             self.assertEqual(status["registered"],49)
                             continue
@@ -342,6 +357,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         self.assertNotIn(PRIVATE_FIELD, failed["error"])
                         upstream.detail_status.clear()
                         started = post("all/start", start)
+                        self.assertTrue(started["master_on"])
                         self.assertTrue(started["active"] and started["auto_enroll"])
                         self.assertEqual(started["rules"],rules)
                         post("all/start",start,409)
@@ -351,13 +367,20 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         post("rules",dict(change,members=[21]),409)
                         self.assertEqual(post("rules", change)["rules"], change["rules"])
                         post("rules",change,409)
-                        self.assertFalse(post("control",dict(version=2,running=False))["running"])
-                        self.assertTrue(post("control",dict(version=3,running=True,members=[21,22]))["active"])
+                        paused = post("control",dict(version=2,running=False))
+                        self.assertFalse(paused["running"] or paused["master_on"])
+                        self.assertEqual(paused["rules"],change["rules"])
+                        post("control",dict(version=3,running=True,members=[21]),409)
+                        post("control",dict(version=2,running=True,members=[21,22]),409)
+                        resumed = post("control",dict(version=3,running=True,members=[21,22]))
+                        self.assertTrue(resumed["active"] and resumed["master_on"])
+                        self.assertEqual(resumed["rules"],change["rules"])
                         rows = json.loads(fetch(url+"logs",headers=viewer)[2])["rows"]
                         self.assertTrue(all("actor" not in r and "members" not in r for r in rows))
                     with running_monitor(**config) as (base, _):
                         status = json.loads(fetch(base+"/api/status",headers=IDENTITY)[2])["tuning"]
                         self.assertTrue(status["active"])
+                        self.assertTrue(status["master_on"])
                         self.assertEqual(status["members"],[21,22])
                         self.assertEqual(status["rules"],change["rules"])
                         self.assertEqual(status["version"],4)
@@ -510,6 +533,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                     reply = json.loads(response[2])
                     self.assertEqual(reply["running"],enabled)
                     self.assertFalse(reply["active"])
+                    self.assertFalse(reply["master_on"])
                     self.assertEqual(reply["version"],version+1)
                     self.assertEqual(fetch(url,headers=operator,data=body)[0],409)
                 rows = json.loads(fetch(base+"/api/tuning/logs",headers=operator)[2])["rows"]

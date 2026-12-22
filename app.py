@@ -3220,9 +3220,23 @@ def tuning_display(row, state, snapshot):
             "selected": row["id"] in selected_accounts(state.get("pilot", {}))}
 
 
+def tuning_control_url():
+    """Optional navigation from a read-only replica. Never forward requests or credentials."""
+    origin = os.getenv("OPS_ACCOUNT_TUNING_CONTROL_URL", "").strip()
+    if not re.fullmatch(r"https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/?", origin):
+        return None
+    try:
+        if urllib.parse.urlsplit(origin).port == 0:
+            return None
+    except ValueError:
+        return None
+    return origin.rstrip("/") + "/#tuning"
+
+
 def tuning_controls(actor):
     if not TUNING_ENABLED:
-        return {"can_control": False, "readonly": "服务端未启用自动调参"}
+        return {"can_control": False, "master_on": False, "control_url": tuning_control_url(),
+                "readonly": "本实例未启用自动调参。请在有调参权限的 Monitor 上操作。"}
     if not policy_control_available():
         return {"can_control": False, "readonly": "自动调参需要可暂停调参的授权操作员"}
     if not TUNING_READY:
@@ -3239,12 +3253,18 @@ def tuning_controls(actor):
     valid = (follows_group(pilot) if pilot.get("auto_enroll") else
              bool(ids and pilot_matches(pilot, ids[0]) and set(ids) <= registered_accounts(state)))
     active = running and compatible and scope_confirmed(pilot) and valid
-    info = {"running": running, "active": active, "version": state.get("control_version", 0),
+    # A fresh scheduler runs in standby. It has no approved roster and must show OFF.
+    # Keep pause available if a previously authorized running roster loses its scope.
+    info = {"running": running, "active": active, "master_on": bool(running and pilot and not pilot.get("checking")),
+            "version": state.get("control_version", 0),
             "rules": policy_flags(state), "member_count": len(ids),
             "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
     if allowed:
         group = next(iter(TUNING_GROUPS)) if len(TUNING_GROUPS) == 1 else None
+        nodes = state.get("event_policy", {}).values()
         info.update(pilot_id=None if pilot.get("confirmed_at") else pilot.get("id"), group_id=group,
+                    resting_count=sum("rest" in node for node in nodes),
+                    unconfirmed=bool(state["trial"] or any("intent" in node for node in nodes)),
                     can_verify=bool(group and writer_ref() and not TUNING_ALL),
                     can_follow=bool(group and TUNING_ALL and writer_ref() and can_return_account(actor)),
                     auto_enroll=follows_group(pilot), roster=roster_status if follows_group(pilot) else {},
