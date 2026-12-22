@@ -77,6 +77,7 @@ async function page({receipt = null, enabled = true, badgeSection = 'stopped', v
   }
   assert.match(html(), /使用重置卡/);
   return {click, html, requests, pendingBadge, access: () => element('action-access').textContent,
+    redraw: () => vm.runInContext('render()', context),
     refresh: (force=false) => vm.runInContext(force ? 'refreshAccounts(true)' : 'refreshAccounts()', context)};
 }
 
@@ -91,6 +92,27 @@ test('live inventory and operator identity do not grant spending permission', as
   reason = '';
   await ui.refresh();
   assert.match(ui.access(), /可使用重置卡/);
+  assert.match(ui.html(), /title="核对余额并确认使用 1 张重置卡" aria-disabled="false"/);
+});
+
+test('a changed account or cancelled confirmation cannot spend an available card', async () => {
+  let current = account, release, confirmations = 0;
+  const pending = new Promise(resolve => {release = resolve;});
+  const ui = await page({onList:() => ({accounts:[current]}),
+    onPrepare:async () => {
+      await pending;
+      return Response.json({source:'live', available_count:1, use_token:'one-use-token', operation_id:operationId});
+    }, onConfirm:() => { confirmations++; return false; }});
+  const first = ui.click('use');
+  current = {...account, name:'Renamed'};
+  await ui.refresh();
+  release();
+  await first;
+  assert.equal(confirmations, 0);
+  assert.match(ui.html(), /账号信息已变化/);
+  await ui.click('use');
+  assert.equal(confirmations, 1);
+  assert.ok(ui.requests.every(([method]) => method === 'GET'));
 });
 
 test('lost POST without a receipt keeps the recovery instructions despite denied quota read', async () => {
@@ -171,6 +193,33 @@ test('an unverified cached row discards its previous receipt and an explicit loo
   snapshot = {reset_card_operations:{}};
   await ui.refresh();
   assert.doesNotMatch(ui.html(), /回执中的操作提示/);
+});
+
+test('manual lookup keeps the card controls in place and supersedes a slower background count', async () => {
+  const pending = [];
+  const ui = await page({hidden:false, initialCount:null,
+    countResponse:() => new Promise(resolve => pending.push(resolve))});
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const loading = () => {
+    ui.redraw();
+    const html = ui.html();
+    assert.match(html, />重置卡：查询中<\/span>.*>使用重置卡<\/button>.*>重置卡查询<\/button>/);
+    assert.match(html, /<output><\/output>/);
+  };
+  loading();
+  const lookup = ui.click('query');
+  await settle();
+  loading();
+  assert.equal(pending.length, 2);
+  pending[1]({source:'live', available_count:12, checked_at:'2026-12-10T02:00:00Z'});
+  await lookup;
+  assert.match(ui.html(), /title="可用 12 张 · 查询于 [^"]+">重置卡：12 张<\/span>/);
+  assert.match(ui.html(), /<output><\/output>/);
+  pending[0]({source:'live', available_count:0});
+  await settle();
+  ui.redraw();
+  assert.match(ui.html(), /重置卡：12 张/);
+  assert.ok(ui.requests.every(([method]) => method === 'GET'));
 });
 
 test('a verified zero is shown below quota sample and prevents a spend', async () => {

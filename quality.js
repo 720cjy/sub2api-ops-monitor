@@ -39,6 +39,9 @@
     #quality-panel .q-empty{color:var(--muted)}
     #quality-panel .q-low{color:var(--amber)}
     #quality-panel .q-priority{display:inline-block;min-width:30px;padding:2px 8px;text-align:center;border-radius:6px;background:var(--hub-accent-bg);color:var(--hub-accent)}
+    #quality-panel select.q-priority{width:56px;height:34px;border:1px solid var(--hub-line);font:inherit;font-weight:650;cursor:pointer}
+    #quality-panel select.q-priority:is(:hover,:focus-visible){border-color:var(--hub-accent)}
+    #quality-panel select.q-priority:disabled{cursor:wait;opacity:.7}
     #quality-panel .q-switch{display:inline-flex;align-items:center;gap:6px;min-height:38px;border:0;padding:0;background:transparent;color:var(--muted);font:inherit;cursor:pointer}
     #quality-panel .q-switch i{display:block;width:36px;height:20px;border-radius:15px;padding:3px;background:var(--hub-muted)}
     #quality-panel .q-switch i:before{content:'';display:block;width:14px;height:14px;border-radius:50%;background:var(--hub-surface)}
@@ -153,7 +156,7 @@
     const valid = Number.isSafeInteger(id) && id > 0 && String(id) === r.id;
     const enabled = data.scheduling_enabled === true && valid;
     const reason = valid ? data.scheduling_readonly_reason || '当前调度只读' : '账号 ID 无法精确表示';
-    if (changing === r.id) return '<small role="status">核对中…</small>';
+    if (changing?.schedule === r.id) return '<small role="status">核对中…</small>';
     const disabled = changing !== null || !enabled ? ' disabled' : '';
     if (typeof r.schedulable !== 'boolean' || uncertain.has(id)) {
       return enabled ? `<button type="button" class="q-link q-check" data-schedule="${id}" data-check="read"
@@ -164,9 +167,25 @@
       aria-label="${esc(r.name)} #${esc(r.id)} 的账号调度" aria-checked="${r.schedulable}" title="${esc(title)}"${disabled}>
       <i aria-hidden="true"></i>${r.schedulable?'开':'关'}</button>`;
   }
+  function canAdjust(r) {
+    const id = Number(r.id);
+    return data.scheduling_enabled === true && r.schedulable === true && !uncertain.has(id) &&
+      Number.isSafeInteger(id) && id > 0 && String(id) === r.id && !r.priority_pending &&
+      Number.isInteger(r.priority) && r.priority >= 1 && r.priority <= 4 && /^[a-f0-9]{24}$/.test(r.priority_ref);
+  }
+  function priorityCell(r) {
+    if (changing?.priority === r.id) return '<small role="status">核对中…</small>';
+    if (r.priority_pending) return '<small>待核对</small>';
+    if (!Number.isSafeInteger(r.priority) || r.priority < 0) return '—';
+    if (!canAdjust(r)) return '<b class="q-priority">'+r.priority+'</b>';
+    const options = [1,2,3,4].map(n=>'<option value="'+n+'"'+(r.priority===n?' selected':'')+'>'+n+'</option>');
+    return `<select class="q-priority" data-priority="${r.id}" aria-label="${esc(r.name)} #${r.id} 的优先级"
+      title="选择后立即调档，1 最高，4 最低"${changing !== null?' disabled':''}>${options.join('')}</select>`;
+  }
   function render() {
     if (!data) return;
-    el('access').textContent = data.scheduling_enabled === true ? '可操作调度' :
+    el('access').textContent = data.scheduling_enabled === true ? '调度开关立即生效，影响所有分组'+
+      (data.rows.some(canAdjust) ? ' · 手动调档后仍可自动调参' : '') :
       '调度只读'+(data.scheduling_readonly_reason ? ' · '+data.scheduling_readonly_reason : '');
     el('refresh').disabled = changing !== null;
     const q = search.value.trim().toLowerCase();
@@ -201,11 +220,10 @@
     const visible = rows.slice((page-1)*pageSize,page*pageSize);
     el('rows').innerHTML = visible.map(r=>{
       const open = selected===r.id, recent = r.samples[0];
-      const priority = Number.isSafeInteger(r.priority) && r.priority >= 0 ? '<b class="q-priority">'+r.priority+'</b>' : '—';
       const note = feedback?.id === r.id ? `<span class="q-feedback${feedback.warn?' warn':''}" role="status">${esc(feedback.text)}${feedback.review?' <a href="/accounts">前往账号页</a>':''}</span>` : '';
       return `<tr><td><b>${esc(r.name)}</b><small>#${esc(r.id)} · ${r.groups.map(g=>esc(g.name)).join('、') || '分组不可见'}</small>${note}</td>
         <td data-label="调度">${scheduleCell(r)}</td>
-        <td data-label="当前优先级">${priority}</td>
+        <td data-label="当前优先级">${priorityCell(r)}</td>
         <td data-label="平均 TPS"><b class="q-value q-${band(r.average_tps)}">${speed(r.average_tps)}</b>
           <small>${recent ? '有效 '+r.valid+' / '+r.samples.length+' 条' : '暂无请求'}</small></td>
         <td data-label="单次 TPS · 较早到最新">${bars(r.samples)}</td>
@@ -225,7 +243,7 @@
     let request = uncertain.get(id)?.request, body;
     if (!check) {
       if (uncertain.has(id)) return;
-      body = scheduleClient.change(id, row.name, row.schedulable);
+      body = scheduleClient.change(id, row.schedulable);
       if (!body) return;
       request = body.operation_id;
       uncertain.set(id, {request});
@@ -235,7 +253,7 @@
     const current = ++generation;
     pending?.abort();
     pending = null;
-    changing = key;
+    changing = {schedule:key};
     feedback = null;
     render();
     try {
@@ -258,6 +276,7 @@
       }
       if (scheduleClient.verified(id, response, result)) {
         row.schedulable = result.schedulable;
+        if (result.tuning_hold || !result.schedulable) delete row.priority_ref;
         uncertain.delete(id);
         feedback = {id:key, warn:!response.ok, text:(result.error || '调度已确认')+hold};
       } else if (!check && result.outcome === 'not_sent') {
@@ -280,6 +299,55 @@
       }
     }
   }
+  el('rows').addEventListener('change',async e=>{
+    const select = e.target, key = select.dataset.priority;
+    if (!key || !data || select.disabled || changing !== null) return;
+    const row = data.rows.find(r=>r.id === key);
+    const target = Number(select.value);
+    if (!row || !canAdjust(row) || ![1,2,3,4].includes(target) || target === row.priority) return;
+    const current = ++generation;
+    pending?.abort();
+    pending = null;
+    changing = {priority:key};
+    feedback = null;
+    render();
+    try {
+      const response = await fetch('/api/accounts/'+key+'/priority', {
+        method:'POST', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(45000),
+        headers:{'Content-Type':'application/json','X-Ops-Token':document.querySelector('meta[name="ops-write-token"]').content},
+        body:JSON.stringify({expected:row.priority, priority:target, priority_ref:row.priority_ref})
+      });
+      if (current !== generation) return;
+      if ([401,403].includes(response.status) || response.type==='opaqueredirect' || response.redirected) {
+        clear('优先级授权或登录状态已变化，请刷新核对');
+        return;
+      }
+      const result = await response.json();
+      if (current !== generation) return;
+      if (response.ok && result.id === Number(key) && result.outcome === 'confirmed' && result.priority === target) {
+        feedback = {id:key, text:'优先级已确认 '+row.priority+' → '+target};
+        row.priority = target;
+        row.priority_ref = result.priority_ref;
+      } else if ([400,409].includes(response.status)) {
+        if (result.outcome === 'conflict' && result.id === Number(key) && [1,2,3,4].includes(result.priority))
+          row.priority = result.priority;
+        delete row.priority_ref;
+        feedback = {id:key, warn:true, text:result.error || '未调档，请刷新核对'};
+      } else {
+        throw Error('未确认');
+      }
+    } catch {
+      if (current !== generation) return;
+      row.priority_pending = true;
+      feedback = {id:key, warn:true, text:'优先级未确认，请刷新并核对调参日志', review:true};
+    } finally {
+      if (current === generation) {
+        changing = null;
+        render();
+        el('rows').querySelector('[data-priority="'+key+'"]')?.focus?.({preventScroll:true});
+      }
+    }
+  });
   el('rows').addEventListener('click',e=>{
     const button = e.target.closest?.('button[data-schedule]') || e.target;
     if (button.dataset.schedule) return schedule(button);

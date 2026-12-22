@@ -284,6 +284,9 @@ def settle(tuner, state, aid, node, now):
             if field in node:
                 saved[field] = max(node[field], saved.get(field, 0))
     if intent["action"] == "return":
+        # Keep both confirmed timestamps even when the removal rolls out of the journal.
+        if node["rest"].get("started_at"):
+            record["rest_started_at"] = node["rest"]["started_at"]
         saved = fresh(now)
         # Returning an old rest is not consent to start a new scheduling policy.
         if node.get("policy") != POLICY:
@@ -304,6 +307,11 @@ def settle(tuner, state, aid, node, now):
         saved["rest"]["ref"] = intent["id"]
     if intent["action"] == "adjust":
         saved["changed"] = now
+        if record.get("manual"):
+            # Restart performance sampling without losing unprocessed 503 events.
+            saved.update(ttft_since=now, tps_since=now)
+            saved.pop("score", None)
+            saved.pop("tps_slow_at", None)
     record["verified_at"] = now
     if "rest" in saved:
         record["rest_until"] = saved["rest"]["until"]
@@ -327,7 +335,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         if not set(intent["before"]["groups"] or intent["expected"]["groups"]) <= groups:
             return "原分组不在试点内，待核对"
         if backend.matches(aid, intent["expected"]):
-            settle(tuner, state, aid, node, now)
+            settle(tuner, state, aid, node, backend.now())
             return ""
         return "写入结果待核对，未重发"
     if resting and restore_actor is None and now < resting["until"]:
@@ -392,8 +400,6 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         if rule == "tps":
             checkpoint(tuner, state, aid, planned, "TPS 未调档，等待新样本 · 备用容量不足或状态已变化")
         return "备用容量不足或状态已变化"
-    ref = secrets.token_hex(16)
-
     def params(x):
         return dict(priority=x["priority"], concurrency=x["concurrency"])
 
@@ -412,9 +418,15 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         record.update(sample_at=score["at"], low_tps=score["low_tps"])
     if state.get("pilot", {}).get("checking"):
         record["actor"] = state["pilot"]["operator"]
-    intent = dict(id=ref, action=action, expected=after, before=before, next=planned, event=record)
+    return dispatch(tuner, state, backend, aid, node, before, after, planned, record)
+
+
+def dispatch(tuner, state, backend, aid, node, before, after, planned, record):
+    """Both operator and automatic writes require durable intent and exact readback."""
+    ref = secrets.token_hex(16)
+    intent = dict(id=ref, action=record["action"], expected=after, before=before, next=planned, event=record)
     pending = dict(node, intent=intent)
-    checkpoint(tuner, state, aid, pending, reason+"，结果待核对", (ref, record))
+    checkpoint(tuner, state, aid, pending, record["reason"]+"，结果待核对", (ref, record))
     backend.apply(aid, before, after)
     if backend.matches(aid, after):
         settle(tuner, state, aid, pending, backend.now())

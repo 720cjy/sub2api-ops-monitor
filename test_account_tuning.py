@@ -61,6 +61,31 @@ class TuningTests(unittest.TestCase):
         self.assertEqual(change["verified_at"], self.end + 120)
         self.assertEqual(revert["verified_at"], self.clock)
 
+    def test_rest_history_pairs_exact_legacy_events_before_paging_and_skips_unverified_writes(self):
+        state = self.tuner.read()
+        kind = "tps_slow_10m"
+        def record(ref, action, at, **values):
+            event = dict(kind="policy", account_id="21", original_group=19, rest_kind=kind,
+                         at=at, action=action, verified_at=at, **values)
+            self.tuner.save(state, event=(ref, event))
+        record("remove1","remove",10,rest_until=610)
+        record("return1","return",25,scheduled_return=610,manual=True)
+        record("remove2","remove",50,rest_until=650)
+        record("return2","return",650,scheduled_return=650)
+        record("unmatched","return",800,scheduled_return=801)
+        record("standalone","return",900,scheduled_return=920,rest_started_at=320)
+        record("pending","return",None,scheduled_return=1000)
+        with patch.object(tuning, "JOURNAL_PAGE_SIZE", 2):
+            _, first = self.tuner.rest_history(1, [kind])
+            self.assertEqual(first["total"], 4)
+            self.assertEqual(first["rows"][0]["rest_started_at"],320)
+            self.assertNotIn("rest_started_at",first["rows"][1])
+            _, last = self.tuner.rest_history(99, [kind])
+            self.assertEqual(last["page"], 2)
+            self.assertEqual([r["rest_started_at"] for r in last["rows"]], [50,10])
+            self.assertTrue(last["rows"][1]["manual"])
+            self.assertEqual(self.tuner.rest_history(1, ["503_exact_overload"])[1]["total"],0)
+
     def test_priority_distribution_counts_only_enabled_accounts_in_numeric_order(self):
         rows = [{"schedulable": True, "priority": p} for p in (10, 2, 0, 2, True, -5, "3")]
         rows.append({"schedulable": True})

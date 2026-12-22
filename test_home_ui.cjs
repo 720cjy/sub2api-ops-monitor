@@ -40,7 +40,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
     assert.deepEqual([...panels.keys()].filter(key => !panels.get(key).classList.contains('hidden')), [id]);
   }
   assertTab('logs');
-  assert.deepEqual(tabs.map(b => b.dataset.tab), ['upstream','request','logs','rotation-board','journal']);
+  assert.deepEqual(tabs.map(b => b.dataset.tab), ['upstream','request','logs','rotation-board','journal','rests']);
   assert.doesNotMatch(html, /本页请求成功率|success-rate/);
   assert.match(html, /<details class="legacy-records">/);
 
@@ -79,7 +79,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.doesNotMatch(html, /api\/rotation\/(settings|toggle)/);
   assert.doesNotMatch(html, /并发与优先级|并发和优先级|window-rules/);
   vm.runInContext("renderTuningStatus({enabled:true, waiting:'等待完整采样'})", context);
-  assert.match(get('rotation').textContent, /首字调档.*TPS.*10 分钟.*503 \+ 指定过载文案才移组 72 小时.*并发不变.*等待完整采样/);
+  assert.match(get('rotation').textContent, /等待完整采样/);
+  assert.match(html, /首字自动调档[\s\S]*TPS 调档与静置[\s\S]*10 分钟[\s\S]*503 静置移组[\s\S]*72 小时/);
   get('timeline-select').value = '6';
   const onChange = select.match(/onchange="([^"]+)"/)[1];
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
@@ -149,7 +150,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
     group_id:19,version:0,key_ref:'writer',all_group:true,can_follow:true,members:[],rules:{ttft:true,breaker:true}};
   context.policy = policy;
   context.roster = Array.from({length:46}, (_,i) => 11+i);
-  context.confirm = () => true;
+  context.confirm = () => assert.fail('automatic tuning must not open a dialog');
   const posts = [];
   context.capture = (action, body) => posts.push([action, JSON.parse(JSON.stringify(body))]);
   const toggle = get('tuning-toggle');
@@ -210,25 +211,36 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(toggle['aria-checked'],'true');
   assert.equal(get('scope-options').hidden, true);
   assert.equal(get('scope-preview').disabled, true);
-  assert.match(get('rotation').textContent, /分组 19.*已纳入 46 个账号.*首字自动调档开.*TPS 调档与静置关.*503 静置移组开/);
+  assert.equal(get('tuning-group').textContent,'分组 19');
+  assert.equal(get('tuning-included').textContent,'46');
+  assert.equal(get('rotation').textContent,'');
+  assert.equal(get('scope-saved').hidden,true);
+  get('scope-count').onclick();
+  assert.equal(get('scope-saved').hidden,false);
+  assert.match(get('scope-info').textContent,/46 个账号.*授权标识 writer/);
+  assert.match(get('rule-notice').textContent,/首字自动调档开.*TPS 调档与静置关.*503 静置移组开/);
+  vm.runInContext('Object.assign(state.tuning,{auto_enroll:true,roster:{checked:Date.now()/1000,operating:47,excluded:1},last_evaluated_at:new Date().toISOString()});renderTuningStatus(state.tuning)',context);
+  assert.equal(get('tuning-operating').textContent,'47');
+  assert.equal(get('tuning-excluded').textContent,'1');
+  assert.equal(get('tuning-excluded')['data-alert'],'true');
+  assert.equal(get('roster-time').textContent,'00:17:32');
+  assert.equal(get('evaluation-time').textContent,'00:17:32');
+  assert.equal(get('scope-saved').hidden,false);
+  assert.doesNotMatch(html,/id="rule-save"/);
   assert.equal(get('rule-tps').checked,false);
   get('rule-tps').checked=true;
   get('rule-tps').onchange();
-  assert.equal(get('rule-save').disabled,false);
+  assert.deepEqual(posts.pop(), ['rules',{group_id:19,version:1,key_ref:'writer',members:context.roster,
+    rules:{ttft:true,tps:true,breaker:true}}]);
+  vm.runInContext('state.tuning.rules={ttft:true,tps:true,breaker:true};renderTuningStatus(state.tuning)',context);
   get('rule-ttft').checked=false;
   get('rule-ttft').onchange();
-  assert.equal(get('rule-save').disabled,false);
-  get('rule-save').onclick();
   assert.deepEqual(posts.pop(), ['rules',{group_id:19,version:1,key_ref:'writer',members:context.roster,
     rules:{ttft:false,tps:true,breaker:true}}]);
-  let prompt = '';
-  context.confirm = message => {prompt=message;return false;};
   vm.runInContext("state.tuning.resting_count=2;renderTuningStatus(state.tuning)",context);
-  toggle.onclick();
-  assert.match(prompt,/2 个账号静置中.*到期回组/);
+  assert.match(get('rotation').textContent,/2 个账号静置中.*到期回组/);
   assert.equal(posts.length,0);
   assert.equal(toggle['aria-checked'],'true');
-  context.confirm = () => true;
   toggle.onclick();
   assert.deepEqual(posts.pop(), ['control',{version:1,running:false}]);
   vm.runInContext('state.tuning={...state.tuning,master_on:false,running:false,active:false,version:2};renderTuningStatus(state.tuning)',context);
@@ -243,20 +255,24 @@ test('the home page opens today’s request logs and still switches tabs and dat
   toggle.onclick();
   assert.equal(posts.length,0);
   vm.runInContext('state.tuning.unconfirmed=false;renderTuningStatus(state.tuning)',context);
-  get('rule-tps').checked=true;
+  get('rule-tps').checked=false;
   get('rule-tps').onchange();
-  assert.equal(toggle.disabled,true);
-  assert.equal(get('rule-save').disabled,false);
+  assert.deepEqual(posts.pop(), ['rules',{group_id:19,version:2,key_ref:'writer',members:context.roster,
+    rules:{ttft:true,tps:false,breaker:true}}]);
+  assert.equal(toggle['aria-checked'],'false');
   vm.runInContext('state.tuning={...state.tuning,version:3,auto_enroll:true,members:[],member_count:0}; renderTuningStatus(state.tuning)',context);
   toggle.onclick();
   assert.deepEqual(posts.pop(),['control',{version:3,running:true,members:[]}]);
   vm.runInContext('controlBusy=true;renderTuningStatus(state.tuning)',context);
   toggle.onclick();
+  get('rule-ttft').onchange();
   assert.equal(posts.length,0);
   vm.runInContext('controlBusy=false',context);
   vm.runInContext('postTuning=originalPost; state.tuning=undefined; renderTuningStatus({enabled:true})',context);
   assert.equal(get('rule-switches').hidden, true);
   assert.equal(get('scope-members').textContent, '');
+  assert.equal(get('scope-saved').hidden,true);
+  assert.equal(get('scope-info').textContent,'');
   assert.match(logRow(4,4,{kind:'scope',action:'rules',group:19,rules:policy.rules}),/修改策略开关.*503 静置移组开/);
   assert.match(logRow(4,4,{kind:'scope',count:2,members:[11,12]}), /保存名单.*#11、#12/);
   assert.match(logRow(4,4,{kind:'scope',action:'sync',group:19,count:45,added:[77],removed:[12]}),
@@ -274,17 +290,45 @@ test('the home page opens today’s request logs and still switches tabs and dat
   context.activeRest = {account_id:'21',account_name:'<test>',group:19,
     started_at:now/1000,until:now/1000+72*3600,phase:'resting',return_ref:'a'.repeat(24)};
   const renderRest = () => vm.runInContext('restRow(activeRest,Date.now()/1000,false)',context);
-  assert.doesNotMatch(renderRest(),/手动恢复/);
+  assert.doesNotMatch(renderRest(),/解除静置/);
   vm.runInContext('state.tuning={can_control:true}',context);
-  assert.match(renderRest(),/&lt;test&gt;.*剩余 72 小时 0 分.*计划回组 2026-12-12 00:17:32.*手动恢复/);
+  assert.match(renderRest(),/&lt;test&gt;.*剩余 72 小时 0 分.*计划恢复 2026-12-12 00:17:32.*解除静置/);
   context.activeRest.rest_kind = 'tps_slow_10m';
   context.activeRest.until = now/1000+600;
-  assert.match(renderRest(),/TPS 低速 · 10 分钟.*剩余 10 分.*计划回组 2026-12-09 00:27:32.*手动恢复/);
+  assert.match(renderRest(),/TPS 低速 · 10 分钟.*剩余 10 分.*计划恢复 2026-12-09 00:27:32.*解除静置/);
   assert.doesNotMatch(renderRest(),/503|72 小时/);
   assert.match(logRow(4,4,{kind:'policy',action:'remove',rest_kind:'tps_slow_10m',reason:'低速 3/10',sample_at:now/1000}),
     /TPS 低速.*移组静置.*低速 3\/10.*采样截至 2026-12-09 00:17:32/);
+  const restored = {...context.activeRest, manual:true, actor:'<operator>',rest_started_at:now/1000,
+    scheduled_return:now/1000+600, verified_at:now/1000+36,original_group:19};
+  const previousFetch = context.fetch;
+  context.fetch = async url => {
+    assert.equal(url, '/api/tuning/logs?page=1&kind=rest');
+    return {ok:true,json:async()=>({page:1,total:1,rows:[restored],rests:[context.activeRest],now:now/1000})};
+  };
+  tabs.find(b=>b.dataset.tab==='rests').onclick();
+  await new Promise(setImmediate);
+  assertTab('rests');
+  const button = id => ({dataset:{returnId:id,returnRef:id.repeat(12),returnGroup:'19'}});
+  const left = button('21'), right = button('22');
+  const clickReturn = button => get('rest-list').onclick({target:{closest:()=>button}});
+  await clickReturn(left);
+  assert.equal(left.textContent, '确认回组');
+  await clickReturn(right);
+  assert.equal(left.textContent, '解除静置');
+  assert.equal(right.textContent, '确认回组');
+  await get('rests-refresh').onclick();
+  assert.equal(right.textContent, '解除静置');
+  assert.equal(get('return-note').textContent, '');
+  assert.match(get('rest-list').innerHTML, /开始静置 2026-12-09 00:17:32.*计划恢复 2026-12-09 00:27:32.*解除静置/);
+  assert.match(get('rests-body').innerHTML, /&lt;test&gt;.*原分组 19.*TPS 低速.*00:17:32.*00:27:32.*00:18:08.*手动恢复.*&lt;operator&gt;/);
+  assert.doesNotMatch(get('rests-body').innerHTML, /<operator>|data-return/);
+  assert.match(vm.runInContext('recoveryRow({kind:"hidden"})',context),/账号当前不可见/);
+  assert.match(vm.runInContext('recoveryRow({rest_kind:"503_exact_overload"})',context),/503 过载.*自动恢复/);
+  tabs.find(b=>b.dataset.tab==='logs').onclick();
+  context.fetch = previousFetch;
   context.activeRest.phase = 'returning';
-  assert.doesNotMatch(renderRest(),/手动恢复/);
+  assert.doesNotMatch(renderRest(),/解除静置/);
   assert.match(renderRest(),/回组待核对/);
   assert.match(logRow(2,2,{kind:'policy',action:'return',manual:true,actor:'<x>',verified_at:now/1000}),
     /手动恢复原分组.*&lt;x&gt;.*已恢复.*2026-12-09 00:17:32/);
@@ -333,6 +377,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('production-count').textContent, '—');
   assert.equal(get('priorities').innerHTML, '—');
   assert.equal(get('logs-body').innerHTML, '');
+  assert.equal(get('rests-body').innerHTML, '');
+  assert.equal(get('rest-list').innerHTML, '');
   assert.equal(chart.innerHTML, '');
   assert.deepEqual(events, ['ops-access-expired']);
 

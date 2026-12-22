@@ -19,11 +19,8 @@ const scheduleClient = (() => {
       sessionStorage.setItem(key, JSON.stringify(pairs));
     } catch { /* Keep the in-memory record until this page closes. */ }
   }
-  function change(id, name, expected) {
+  function change(id, expected) {
     if (typeof expected !== 'boolean' || !Number.isSafeInteger(id) || id < 1) return null;
-    const action = expected ? '暂停' : '开启';
-    if (!confirm('确认'+action+'账号「'+name+'」#'+id+' 的调度？此操作会影响该账号所在的所有分组。'+
-        (expected ? '参与自动调参的账号可能同时被暂挂。' : '开启后该账号可能立即接单。'))) return null;
     const nonce = crypto.getRandomValues(new Uint8Array(16));
     return {schedulable:!expected, expected, operation_id:Array.from(nonce, b=>b.toString(16).padStart(2,'0')).join('')};
   }

@@ -67,12 +67,39 @@ async function page(onRequest, storage = new Map(), clock = {}) {
     const event = {target:{closest:s => s === 'button[data-view-account]' ? trigger : null}};
     for (const listener of listeners) await listener(event);
   }
-  return {click, fold, viewAccount, cardQuery, html, requests, prompts, element,
+  async function resume() {
+    const button = {dataset:{tuningResume:'21'}};
+    const event = {target:{closest:s => s === 'button[data-tuning-resume]' ? button : null}};
+    for (const listener of listeners) await listener(event);
+  }
+  return {click, fold, viewAccount, cardQuery, resume, html, requests, prompts, element,
     setHidden(hidden) { context.document.hidden = hidden; clock.onVisibility(); },
     meta:() => element('meta').textContent,
     nextDelay:() => vm.runInContext('nextRefresh - Date.now()', context),
     refresh:() => vm.runInContext('refreshAccounts()', context)};
 }
+
+test('resuming a held account needs no dialog and ignores pending or already resumed rows', async () => {
+  let pending = true, hold = true;
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[{...status(true), name:'Fixture', groups:[],
+      tuning:{can_resume:true, hold, pending}}],updated_at:new Date().toISOString(),scheduling_enabled:true});
+    assert.equal(url, '/api/accounts/21/tuning/resume');
+    assert.equal(options.headers['X-Ops-Token'], 'page-token');
+    hold = false;
+    return Response.json({resumed:true});
+  });
+  await ui.resume();
+  assert.equal(hold,true);
+  pending = false;
+  await ui.refresh();
+  assert.match(ui.html(),/data-tuning-resume="21"/);
+  await ui.resume();
+  await ui.resume();
+  assert.equal(hold,false);
+  assert.equal(ui.requests.filter(r=>r.method==='POST').length,1);
+  assert.equal(ui.prompts.length,0);
+});
 
 test('a failed manual collection retries a recent stale snapshot within a minute', async () => {
   const ui = await page(() => Response.json({accounts:[], stale:true,
@@ -95,7 +122,7 @@ for (const code of [401, 302]) {
     waiting = true;
     const refresh = ui.refresh();
     await ui.click();
-    assert.match(ui.prompts[0], /所有分组/);
+    assert.equal(ui.prompts.length, 0);
     assert.match(ui.meta(), /重新登录/);
     list.resolve(Response.json({accounts:[{...status(true), name:'过期的账号', groups:[]}],
       updated_at:new Date().toISOString(), scheduling_enabled:true}));
@@ -516,12 +543,29 @@ test('daily rates use Beijing even in a different browser zone and expire on res
   }
 });
 
+test('account rows stop at current parameters and the snapshot time, keeping tuning evidence in details', async () => {
+  const now = Date.now();
+  const row = {...status(true), name:'Fixture', email:'ops@example.test', proxy_name:'IP_TEST',
+    proxy_expires_at:new Date(now + 26*86400000).toISOString(), groups:[], concurrency:5, priority:4,
+    tuning:{selected:true, current:{concurrency:1,priority:1}, verified_at:now/1000, source:'目录快照',
+      tps_enabled:true, score:{at:now/1000, full:0, low_tps:0, tps_count:0, tps_new:0}, notice:'<tag>'}};
+  const ui = await page(() => Response.json({accounts:[row],updated_at:new Date(now).toISOString()}));
+  await ui.fold('normal');
+  assert.match(ui.html(), /ops@example\.test.*IP_TEST.*IP 剩余 26 天.*并发 1 · 优先级 1.*目录快照 <time>[^<]+<\/time><\/small><\/td>/);
+  assert.doesNotMatch(ui.html(), /采样截至|首字同类样本不足|本次 TPS 新样本|低于 15 tok|&lt;tag/);
+  await ui.viewAccount(row.id);
+  const details = ui.element('detail-content').innerHTML;
+  assert.match(details, /优先级<\/dt><dd>1<.*&lt;tag&gt;.*采样截至.*首字同类样本不足.*本次 TPS 新样本 0\/10/);
+  assert.doesNotMatch(details, /<tag>/);
+});
+
 test('desktop detail uses escaped snapshot fields, updates in place and clears on fold or filter', async () => {
   const row = {...status(true), name:'<img src=x>', email:'<svg>', proxy_name:'<i>', groups:['<b>'],
     priority:0, concurrency:4, used_7d_percent:22, cache_hit_rate_today:81, reset_card_shadow:'private-receipt'};
   const storage = new Map();
   const ui = await page(() => Response.json({accounts:[row],updated_at:new Date().toISOString()}), storage);
   await ui.fold('normal');
+  assert.match(ui.html(), /并发 4 · 优先级 0.*目录快照 <time>/);
   await ui.viewAccount(row.id);
   const dialog = ui.element('account-detail'), details = ui.element('detail-content');
   assert.equal(dialog.open, true);
