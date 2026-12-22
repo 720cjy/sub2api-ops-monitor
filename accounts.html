@@ -214,6 +214,7 @@ th { color: #506278; background: #edf2f7; font-size: 12px; font-weight: 650; }
 #account-list :is(#action-access, .schedule-notice) { margin: 0 17px 8px; }
 #account-list .quick-filters { padding: 2px 17px 13px; gap: 8px; align-items: center; }
 .tuning-info { margin-left: auto; color: var(--hub-muted); font-size: 13px; overflow-wrap: anywhere; }
+.tuning-info a { display: inline-block; color: var(--hub-accent); padding: 4px 0; font-weight: 600; }
 .tuning-info button, .tuning-resume { background: var(--hub-accent-bg); color: var(--hub-accent); border: 1px solid var(--hub-line); border-radius: 5px; padding: 4px 8px; }
 #account-list :is(th,td) { padding: 8px 9px; }
 #account-table { min-width: 992px; }
@@ -307,6 +308,7 @@ body:has(#account-detail:modal) { overflow: hidden; }
 }
 </style>
   <link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script>
+  <script defer src="/schedule.js"></script>
   <script defer src="/accounts.js"></script>
 </head>
 <body>
@@ -356,7 +358,7 @@ body:has(#account-detail:modal) { overflow: hidden; }
       <div class="quick-filters" aria-label="快捷筛选">
         <button type="button" class="quick-filter" data-quick-filter="quota-high" aria-pressed="false" title="近 7 天额度已用至少 90%">额度即将用完</button>
         <button type="button" class="quick-filter" data-quick-filter="proxy-expiring" aria-pressed="false" title="代理将在 3 天内到期或已到期">代理即将到期</button>
-        <div class="tuning-info"><small id="tuning-health" role="status"></small> <button type="button" id="tuning-review" hidden></button></div>
+        <div class="tuning-info"><small id="tuning-health" role="status"></small> <button type="button" id="tuning-review" hidden></button> <a href="/#tuning">自动调参总开关</a></div>
       </div>
       <div class="scroll" tabindex="0" role="region" aria-label="账号统计表，可横向滚动">
         <table id="account-table" aria-labelledby="account-list-title">

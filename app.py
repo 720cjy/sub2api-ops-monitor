@@ -128,9 +128,24 @@ def can_schedule_accounts(actor: str) -> bool:
             and account_operator_allowed(actor, SCHEDULING_OPERATORS))
 
 
+def schedule_readonly_reason(actor):
+    if not ACCOUNT_MONITOR_ENABLED or not ACCOUNT_SCHEDULING_ENABLED:
+        return "服务端未开启账号调度写入"
+    if SCHEDULING_API_KEY and not SCHEDULING_API_KEY.startswith("adm_sc_"):
+        return "调度写入密钥需要使用主站受限管理密钥"
+    return "" if can_schedule_accounts(actor) else "当前登录身份未获调度授权"
+
+
+def named_tuning_operator(actor):
+    # Match Handler.operator even when checking a configured or saved name in a worker.
+    # The loopback @local exception applies only to ordinary account operations.
+    return (len(AUDIT_PROXY_SECRET) >= 32 and isinstance(actor, str) and 0 < len(actor) <= 120
+            and actor.isprintable() and actor == actor.strip() and actor != "@local" and can_schedule_accounts(actor))
+
+
 def policy_control_available():
     # A pilot able to remove memberships must also have an authorized stop control.
-    return any(actor != "@local" and can_schedule_accounts(actor) for actor in SCHEDULING_OPERATORS)
+    return any(named_tuning_operator(actor) for actor in SCHEDULING_OPERATORS)
 
 
 def priority_distribution(accounts):
@@ -1691,8 +1706,8 @@ class Store:
                          **(tuning_status if TUNING_ENABLED else {})}
         return tag, sanitize(out)
 
-    def recent_tps_snapshot(self):
-        """Read the existing usage cache. No account probes, additional upstream calls or tuning."""
+    def recent_tps_snapshot(self, actor=None):
+        """Compute TPS locally. Verify recent scheduling receipts outside the snapshot locks."""
         with self.quality_lock:
             stamp = time.time()
             with self.lock:
@@ -1710,13 +1725,17 @@ class Store:
                     return {"error": "账号目录不完整，已隐藏旧数据"}
             rows = quality.recent_tps(usage_logs, accounts, stamp - DATA_RETENTION_HOURS * 3600, stamp)
             result = sanitize(dict(rows=rows, generated_at=stamp,
+                                   directory_updated_at=parse_time(directory["updated_at"]),
                                    updated_at=parse_time(usage_source["updated_at"]),
                                    retention_hours=DATA_RETENTION_HOURS, complete=history == "ok"))
-            with self.lock:
-                if (self.value["sources"]["accounts"] is not directory
-                        or self.value["sources"]["usage"] is not usage_source):
-                    return {"error": "数据正在更新，请稍后刷新"}
-            return result
+        if actor is not None:
+            recent_tps_controls(result, actor)
+        # Visibility may have changed during aggregation or the bounded detail reads.
+        with self.lock:
+            if (self.value["sources"]["accounts"] is not directory
+                    or self.value["sources"]["usage"] is not usage_source):
+                return {"error": "数据正在更新，请稍后刷新"}
+        return result
 
     def quality_snapshot(self, *, review=False) -> dict[str, Any]:
         with self.quality_lock:
@@ -2613,13 +2632,12 @@ def breaker_status(state, names, authorized):
     return sorted(rows, key=lambda row: (row["until"] or math.inf, row["account_id"]))
 
 
-def can_return_account(actor):
-    return bool(TUNING_ENABLED and TUNING_READY and AUDIT_PROXY_SECRET and actor
-                and actor != "@local" and can_schedule_accounts(actor))
+def can_control_tuning(actor):
+    return TUNING_ENABLED and TUNING_READY and named_tuning_operator(actor)
 
 
 def manual_return(aid, ref, actor):
-    if not can_return_account(actor):
+    if not can_control_tuning(actor):
         return "当前操作员无恢复权限"
     with account_tuner.ledger._account_lock("event-policy"), tuning_write_lock, store.rotation.lock:
         state = account_tuner.read()
@@ -2700,7 +2718,7 @@ def eligible_subset(backend, group, candidates, holds):
 def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, auto_enroll=False):
     """Preview or atomically start the exact current eligible set. No account mutations."""
     global tuning_status, roster_status
-    if auto_enroll and (not TUNING_ALL or not can_return_account(actor)):
+    if auto_enroll and (not TUNING_ALL or not can_control_tuning(actor)):
         return "新增投产账号自动纳入需要整组授权及具名操作员", {}
 
     def ready(state):
@@ -2764,7 +2782,7 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, au
 def follows_group(pilot):
     """A configuration change alone must never expand an old snapshot or a pilot."""
     return bool(pilot.get("auto_enroll") is True and TUNING_ALL and pilot.get("confirmed_at")
-                and not pilot.get("checking") and can_return_account(pilot.get("approved_by"))
+                and not pilot.get("checking") and can_control_tuning(pilot.get("approved_by"))
                 and TUNING_GROUPS == {pilot.get("group")} and writer_ref() and pilot.get("writer") == writer_ref()
                 and (selected_accounts(pilot) or (pilot.get("members") == [] and "id" not in pilot)))
 
@@ -3204,7 +3222,7 @@ def tuning_cycle(stamp):
         return event_cycle(stamp)
 
 
-def tuning_display(row, state, snapshot):
+def tuning_display(row, state, snapshot, *, can_resume=False):
     summary = dict(state["accounts"].get(str(row["id"]), {}))
     sampled = snapshot.get("directory_started_at") or parse_time(snapshot.get("updated_at")) or 0
     verified = summary.get("verified_at") or summary.get("changed_at") or 0
@@ -3215,14 +3233,28 @@ def tuning_display(row, state, snapshot):
     if not state.get("paused") and row["id"] in selected_accounts(state.get("pilot", {})) and (
             summary.get("reason", "").startswith("移组核验通过")):
         summary["reason"] = "已纳入自动调参"
-    return {**summary, "hold": row["id"] in state["holds"],
+    return {**summary, "hold": row["id"] in state["holds"], "can_resume": can_resume,
             "tps_enabled": policy_flags(state).get("tps") is True,
             "selected": row["id"] in selected_accounts(state.get("pilot", {}))}
 
 
+def tuning_control_url():
+    """Optional navigation from a read-only replica. Never forward requests or credentials."""
+    origin = os.getenv("OPS_ACCOUNT_TUNING_CONTROL_URL", "").strip()
+    if not re.fullmatch(r"https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/?", origin):
+        return None
+    try:
+        if urllib.parse.urlsplit(origin).port == 0:
+            return None
+    except ValueError:
+        return None
+    return origin.rstrip("/") + "/#tuning"
+
+
 def tuning_controls(actor):
     if not TUNING_ENABLED:
-        return {"can_control": False, "readonly": "服务端未启用自动调参"}
+        return {"can_control": False, "master_on": False, "control_url": tuning_control_url(),
+                "readonly": "本实例未启用自动调参。请在有调参权限的 Monitor 上操作。"}
     if not policy_control_available():
         return {"can_control": False, "readonly": "自动调参需要可暂停调参的授权操作员"}
     if not TUNING_READY:
@@ -3231,7 +3263,7 @@ def tuning_controls(actor):
         state = account_tuner.read()
     except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
         return {"can_control": False, "readonly": "调参记录暂不可读"}
-    allowed = can_schedule_accounts(actor)
+    allowed = named_tuning_operator(actor)
     pilot = state.get("pilot", {})
     running = not state.get("paused", False)
     ids = selected_accounts(pilot)
@@ -3239,14 +3271,22 @@ def tuning_controls(actor):
     valid = (follows_group(pilot) if pilot.get("auto_enroll") else
              bool(ids and pilot_matches(pilot, ids[0]) and set(ids) <= registered_accounts(state)))
     active = running and compatible and scope_confirmed(pilot) and valid
-    info = {"running": running, "active": active, "version": state.get("control_version", 0),
+    # A fresh scheduler runs in standby. It has no approved roster and must show OFF.
+    # Keep pause available if a previously authorized running roster loses its scope.
+    has_roster = bool(pilot and not pilot.get("checking"))
+    info = {"running": running, "active": active, "master_on": running and has_roster,
+            "master_paused": not running and has_roster,
+            "version": state.get("control_version", 0),
             "rules": policy_flags(state), "member_count": len(ids),
             "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
     if allowed:
         group = next(iter(TUNING_GROUPS)) if len(TUNING_GROUPS) == 1 else None
+        nodes = state.get("event_policy", {}).values()
         info.update(pilot_id=None if pilot.get("confirmed_at") else pilot.get("id"), group_id=group,
+                    resting_count=sum("rest" in node for node in nodes),
+                    unconfirmed=bool(state["trial"] or any("intent" in node for node in nodes)),
                     can_verify=bool(group and writer_ref() and not TUNING_ALL),
-                    can_follow=bool(group and TUNING_ALL and writer_ref() and can_return_account(actor)),
+                    can_follow=bool(group and TUNING_ALL and writer_ref() and can_control_tuning(actor)),
                     auto_enroll=follows_group(pilot), roster=roster_status if follows_group(pilot) else {},
                     members=list(ids), registered=None if TUNING_ALL else len(TUNING_ACCOUNTS),
                     all_group=TUNING_ALL, confirmed_at=pilot.get("confirmed_at") if valid else None,
@@ -3305,7 +3345,7 @@ def read_html() -> str:
     # Read per request so UI edits show up on a browser refresh without restarting.
     html = (ROOT / "index.html").read_text(encoding="utf-8")
     return html.replace("__ACCOUNT_NAV_HIDDEN__", "" if ACCOUNT_MONITOR_ENABLED else "hidden").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN).replace(
-        "</body>", '<script src="/quality.js"></script></body>')
+        "</body>", '<script src="/schedule.js"></script><script src="/quality.js"></script></body>')
 
 
 def query_number(query: dict[str, list[str]], key: str) -> float | None:
@@ -3338,6 +3378,35 @@ def schedule_pending(account_id, operation, observed=None):
     return result
 
 
+def recent_tps_controls(result, actor):
+    """Keep schedule changes ahead of a cached poll without exposing private receipts."""
+    reason = schedule_readonly_reason(actor)
+    result.update(scheduling_enabled=False, scheduling_readonly_reason=reason)
+    if reason:
+        return
+    # Browser writes require an exact numeric ID. Larger IDs remain viewable.
+    visible = {int(r["id"]): r for r in result["rows"]
+               if re.fullmatch(r"[1-9][0-9]{0,15}", r["id"]) and int(r["id"]) < 2**53}
+    try:
+        changes = schedule_journal.changes({"directory_started_at": result["directory_updated_at"],
+                                            "accounts": [{"id": aid} for aid in visible]})
+    except (*account_monitor.CARD_STORE_ERRORS, ValueError, KeyError, TypeError):
+        result["scheduling_readonly_reason"] = "调度记录不可读取，暂时无法更改调度"
+        result["scheduling_unavailable"] = True
+        return
+    # Only recent/unfinished changes need the same bounded, live access check as /accounts.
+    if changes:
+        pending = [aid for aid, change in changes.items() if "schedule_operation_id" in change]
+        settled = [aid for aid, change in changes.items() if "schedule_operation_id" not in change]
+        access, live = account_monitor.receipt_access(chain(pending, settled))
+        for aid, change in changes.items():
+            visible[aid]["schedulable"] = (live.get(aid, {}).get("schedulable")
+                                            if "schedule_operation_id" not in change else None)
+        denied = {str(aid) for aid, status in access.items() if status == "denied"}
+        result["rows"] = [row for row in result["rows"] if row["id"] not in denied]
+    result["scheduling_enabled"] = True
+
+
 def read_pause_backups(client, protected, resting, excluded, platform, deadline):
     backups = {gid: {} for gid in protected}
     for page in range(1, min(MAX_API_PAGES, STOCK_SCAN_MAX_READS) + 1):
@@ -3359,6 +3428,33 @@ def read_pause_backups(client, protected, resting, excluded, platform, deadline)
         if not batch or (page >= pages if pages else len(batch) < (meta.get("page_size") or PAGE_SIZE)):
             break
     return backups
+
+
+def check_tuned_pause(account_id, row):
+    """Called under the tuning and rotation locks before reserving a manual pause."""
+    state = account_tuner.read()
+    if account_id not in registered_accounts(state) and not TUNING_GROUPS.intersection(group_ids_for(row)):
+        return
+    store.rotation.ensure_storage()
+    backend = EventBackend()
+    # A live directory can still list accounts with unsettled operations, a
+    # deferred 503 removal or a recent slow batch. They cannot cover this pause.
+    rules = policy_flags(state)
+    stamp = time.time()
+    backend.excluded_backups = {
+        key for key, node in state.get("event_policy", {}).items()
+        if "rest" in node or "intent" in node
+        or (rules["breaker"] and account_policy.pending_overload(node))
+        or (rules.get("tps") and account_policy.slow_backup(node, None, stamp))
+    }
+    # Scoped detail omits model mappings. Keep discovery scoped and
+    # use the same full read-only detail checks as automatic tuning.
+    scoped = backend.detail(account_id)
+    full = read_account(backend.membership_reader, str(account_id))
+    if (not backend.full_groups_match(account_id, scoped, full=full)
+            or scoped.get("schedulable") is not True or full.get("schedulable") is not True
+            or not backend.backups(account_id, full, detail_reader=backend.membership_reader)):
+        raise RotationConflict("无法确认该账号暂停后的逐模型备用容量")
 
 
 def begin_schedule_change(client, account_id, row, operation_id, desired, membership_version):
@@ -3489,15 +3585,8 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
             if desired == expected:
                 return 200, {**observe(row), "outcome": "verified"}
             try:
-                if TUNING_ENABLED and desired is False:
-                    if TUNING_READY and (account_id in registered_accounts() or TUNING_GROUPS.intersection(group_ids_for(row))):
-                        with store.rotation.lock:
-                            store.rotation.ensure_storage()
-                            tuning_client = Client(BASE_URL, TUNING_API_KEY)
-                            authoritative = read_account(tuning_client, str(account_id))
-                            backend = TuningBackend(tuning_client, {})
-                            if not backend.full_groups_match(account_id, authoritative) or not backend.backups(account_id, authoritative):
-                                raise RotationConflict("无法确认该账号暂停后的逐模型备用容量")
+                if TUNING_ENABLED and TUNING_READY and desired is False:
+                    check_tuned_pause(account_id, row)
                 intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired, membership_version)
             except RotationConflict as exc:
                 audit("capacity_blocked")
@@ -3692,16 +3781,10 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = account_monitor.snapshot(force=force)
         except account_monitor.SnapshotUnavailable as exc:
             return self.send_json(503, {"error": str(exc)})
-        can_schedule = can_schedule_accounts(actor)
+        readonly_reason = schedule_readonly_reason(actor)
+        can_schedule = not readonly_reason
         schedule_error = ""
         schedule_changes = {}
-        readonly_reason = ""
-        if not ACCOUNT_SCHEDULING_ENABLED:
-            readonly_reason = "服务端未开启账号调度写入"
-        elif SCHEDULING_API_KEY and not SCHEDULING_API_KEY.startswith("adm_sc_"):
-            readonly_reason = "调度写入密钥需要使用主站受限管理密钥"
-        elif not can_schedule:
-            readonly_reason = "当前登录身份未获调度授权"
         if can_schedule:
             try:
                 schedule_changes = schedule_journal.changes(snapshot)
@@ -3760,12 +3843,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 tuning = account_tuner.read()
                 registered = registered_accounts(tuning)
-                if can_schedule:
+                can_manage = can_schedule and named_tuning_operator(actor)
+                if can_manage:
                     review = account_tuner.review_ticket(tuning)
                     if not review:
                         review = account_policy.ticket(tuning, registered)
-                rows = [{**row, "tuning": tuning_display(row, tuning, snapshot)} if row["id"] in registered
-                        else row for row in rows]
+                rows = [{**row, "tuning": tuning_display(row, tuning, snapshot, can_resume=can_manage)}
+                        if row["id"] in registered else row for row in rows]
             except (*account_monitor.CARD_STORE_ERRORS, ValueError):
                 notes.append("自动调参状态暂不可读取")
         self.send_json(200, {**snapshot, "tuning_review": review, "tuning_health": tuning_status if TUNING_ENABLED else None, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
@@ -3804,9 +3888,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(403, {"error": str(exc)})
         if parsed.path in {"/", "/index.html"}:
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
-        if parsed.path == "/quality.js":
-            return self.send_bytes(200, (ROOT / "quality.js").read_bytes(), "application/javascript; charset=utf-8")
-        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css", "/usage.js"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
+        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css", "/usage.js", "/quality.js", "/schedule.js"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
             content_type = "text/css" if parsed.path.endswith(".css") else "application/javascript"
             return self.send_bytes(200, (ROOT / parsed.path[1:]).read_bytes(), content_type + "; charset=utf-8")
         if parsed.path in {"/api/usage", "/api/usage/catalog"}:
@@ -3898,8 +3980,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(503, {"error": "调参记录暂不可读"})
             with store.lock:
                 names = store.account_names if store.value["sources"]["accounts"]["state"] == "ok" else {}
-            authorized = can_schedule_accounts(actor)
-            result["rests"] = breaker_status(tuning, names, can_return_account(actor))
+            authorized = named_tuning_operator(actor)
+            result["rests"] = breaker_status(tuning, names, can_control_tuning(actor))
             result["paused"] = bool(tuning.get("paused"))
             result["now"] = time.time()
             for row in result["rows"]:
@@ -3921,7 +4003,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, sanitize(result))
         if parsed.path == "/api/quality":
             if query.get("view") == ["recent-tps"]:
-                result = store.recent_tps_snapshot()
+                result = store.recent_tps_snapshot(actor)
             else:
                 result = store.quality_snapshot(review=query.get("view") == ["accounts"])
             return self.send_json(503 if "error" in result else 200, result)
@@ -3994,7 +4076,7 @@ class Handler(BaseHTTPRequestHandler):
                               "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
         if parsed.path == "/api/tuning/return":
-            if not can_return_account(actor):
+            if not can_control_tuning(actor):
                 return self.send_json(403, {"error": "当前操作员无恢复权限"})
             payload = self.read_write_payload()
             aid, ref = payload.get("account_id"), payload.get("return_ref")
@@ -4013,7 +4095,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(409, {"error": error})
             return self.send_json(200, {"restored": True, "account_id": aid})
         if parsed.path in ("/api/tuning/all/preview", "/api/tuning/all/start", "/api/tuning/rules"):
-            if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
+            if not can_control_tuning(actor):
                 return self.send_json(403, {"error": "当前操作员无调参权限"})
             payload = self.read_write_payload()
             action = parsed.path.rsplit("/", 1)[1]
@@ -4058,7 +4140,7 @@ class Handler(BaseHTTPRequestHandler):
                 reason = "未能完整读取分组和账号数据" if action == "preview" else "无法完整核对账号、采样或策略记录"
                 return self.send_json(503, {"error": reason+"，请刷新确认状态"})
         if parsed.path in ("/api/tuning/preview", "/api/tuning/rollout"):
-            if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
+            if not can_control_tuning(actor):
                 return self.send_json(403, {"error": "当前操作员无调参权限"})
             payload = self.read_write_payload()
             preview = parsed.path.endswith("/preview")
@@ -4078,7 +4160,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(409, {"error": error})
             return self.send_json(200, {"eligible": allowed} if preview else tuning_controls(actor))
         if parsed.path in ("/api/tuning/control", "/api/tuning/verify"):
-            if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
+            if not can_control_tuning(actor):
                 return self.send_json(403, {"error": "服务端未就绪或当前操作员无调参权限"})
             payload = self.read_write_payload()
             verify = parsed.path.endswith("/verify")
@@ -4116,7 +4198,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(503, {"error": "核验或写入未确认，请核对账号、调参权限和操作日志，勿重复提交"})
             return self.send_json(200, tuning_controls(actor))
         if TUNING_ENABLED and parsed.path == "/api/tuning/close-review":
-            if not can_schedule_accounts(actor):
+            if not named_tuning_operator(actor):
                 return self.send_json(403, {"error": "当前操作员未获授权核对调参"})
             payload = self.read_write_payload()
             if (set(payload) != {"account_id", "operation_id"} or type(payload["account_id"]) is not int
@@ -4136,7 +4218,7 @@ class Handler(BaseHTTPRequestHandler):
         resume_tuning = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,17})/tuning/resume", parsed.path)
         if TUNING_ENABLED and resume_tuning:
             account_id = int(resume_tuning[1])
-            if not can_schedule_accounts(actor) or account_id not in registered_accounts():
+            if not named_tuning_operator(actor) or account_id not in registered_accounts():
                 return self.send_json(403, {"error": "当前操作员未获授权恢复自动调参"})
             if self.read_write_payload() != {}:
                 return self.send_json(400, {"error": "恢复自动调参不接受附加参数"})

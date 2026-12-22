@@ -27,15 +27,28 @@
     #quality-panel th,#quality-panel td{padding:12px 10px;border-block:1px solid var(--line);text-align:left;white-space:normal;overflow-wrap:anywhere;vertical-align:middle;color:var(--text)}
     #quality-panel th{padding-block:9px;background:var(--hub-subtle);color:var(--muted);font-size:12px;font-weight:600}
     #quality-panel th:first-child{width:20%}
-    #quality-panel th:nth-child(2){width:13%}
-    #quality-panel th:nth-child(3){width:17%}
-    #quality-panel th:nth-child(4){width:15%}
-    #quality-panel th:nth-child(6){width:78px}
+    #quality-panel th:nth-child(2){width:88px}
+    #quality-panel th:nth-child(3){width:82px}
+    #quality-panel th:nth-child(4){width:11%}
+    #quality-panel th:nth-child(5){width:15%}
+    #quality-panel th:nth-child(6){width:13%}
+    #quality-panel th:last-child{width:76px}
     #quality-panel :is(td,th):first-child{padding-left:18px}
     #quality-panel small{display:block;color:var(--muted);font-size:12px;margin-top:3px}
     #quality-panel .q-value{font-size:18px;color:var(--blue)}
     #quality-panel .q-empty{color:var(--muted)}
     #quality-panel .q-low{color:var(--amber)}
+    #quality-panel .q-priority{display:inline-block;min-width:30px;padding:2px 8px;text-align:center;border-radius:6px;background:var(--hub-accent-bg);color:var(--hub-accent)}
+    #quality-panel .q-switch{display:inline-flex;align-items:center;gap:6px;min-height:38px;border:0;padding:0;background:transparent;color:var(--muted);font:inherit;cursor:pointer}
+    #quality-panel .q-switch i{display:block;width:36px;height:20px;border-radius:15px;padding:3px;background:var(--hub-muted)}
+    #quality-panel .q-switch i:before{content:'';display:block;width:14px;height:14px;border-radius:50%;background:var(--hub-surface)}
+    #quality-panel .q-switch[aria-checked=true]{color:var(--hub-success)}
+    #quality-panel .q-switch[aria-checked=true] i{background:var(--hub-success)}
+    #quality-panel .q-switch[aria-checked=true] i:before{transform:translateX(16px)}
+    #quality-panel button:disabled{cursor:not-allowed;opacity:.7}
+    #quality-panel .q-feedback{display:block;margin-top:4px;color:var(--hub-success);font-size:12px}
+    #quality-panel .q-feedback.warn{color:var(--amber)}
+    #quality-panel .q-check{padding:5px;font-size:12px}
     #quality-panel .q-bars{display:flex;align-items:end;height:32px;gap:3px;max-width:145px}
     #quality-panel .q-bars i{border-radius:3px 3px 1px 1px;background:var(--blue);width:8%;min-width:3px}
     #quality-panel .q-bars .q-low{background:var(--amber)}
@@ -54,7 +67,7 @@
       #quality-panel tr{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--line);padding:10px 14px;gap:8px}
       #quality-panel td,#quality-panel td:first-child{border:0;padding:0;min-width:0}
       #quality-panel td[data-label]::before{content:attr(data-label);display:block;font-size:12px;color:var(--muted)}
-      #quality-panel td:nth-child(5),#quality-panel td[colspan]{grid-column:1/-1}
+      #quality-panel td:nth-child(7),#quality-panel td[colspan]{grid-column:1/-1}
       #quality-panel td:last-child:not([colspan]){grid-row:1;grid-column:2;justify-self:end}
       #quality-panel td:first-child{align-self:center}
       #quality-panel tr.q-details{background:var(--hub-subtle)}
@@ -75,7 +88,7 @@
   panel.id = 'quality-panel';
   panel.className = 'panel hidden';
   panel.innerHTML = `
-    <div class="head"><div><h2>近 10 条请求的平均 TPS<span>只读</span></h2>
+    <div class="head"><div><h2>近 10 条请求的平均 TPS<span id="quality-access"></span></h2>
       <p id="quality-message" aria-live="polite">正在读取用量记录</p>
       <small id="quality-coverage"></small></div>
       <button class="q-link" type="button" id="quality-refresh">刷新数据</button></div>
@@ -92,7 +105,8 @@
         <option value="slow">平均 TPS 从低到高</option><option value="fast">平均 TPS 从高到低</option></select></label>
       <span id="quality-filter-count"></span>
     </div>
-    <table aria-label="账号最近请求速度"><thead><tr><th>账号 / 分组</th><th>平均 TPS<small>tok/s</small></th>
+    <table aria-label="账号调度与最近请求速度"><thead><tr><th>账号 / 分组</th>
+      <th>调度</th><th>当前优先级<small>越小越优先</small></th><th>平均 TPS<small>tok/s</small></th>
       <th>单次 TPS<small>较早 → 最新</small></th><th>低于 20 tok/s<small>次数 / 有效样本</small></th>
       <th>最近请求</th><th>详情</th></tr></thead>
       <tbody id="quality-rows"></tbody></table>
@@ -108,6 +122,8 @@
   const prev = el('prev'), next = el('next'), jump = el('page'), go = el('go'), info = el('info');
   const pageSize = 20;
   let data = null, page = 1, generation = 0, selected = null, pending = null;
+  const uncertain = scheduleClient.load();
+  let changing = null, feedback = null;
   const band = n => !Number.isFinite(n) ? 'empty' : n < 20 ? 'low' : 'normal';
   const speed = n => Number.isFinite(n) && n < 20 && n.toFixed(2)==='20.00' ? '&lt;20' : fmt(n,2);
   function bars(samples) {
@@ -127,13 +143,32 @@
       <span>输出 ${fmt(s.output)} token</span><span>总耗时 ${fmt(s.duration_ms)} ms</span>
       <span>首字 ${fmt(s.first_ms)} ms</span><b class="q-${band(s.tps)}">${speed(s.tps)} tok/s</b>
     </li>`).join('');
-    return `<tr class="q-details"><td colspan="6">
+    return `<tr class="q-details"><td colspan="8">
       <strong>最近 ${r.samples.length} 条成功请求 · 最新在前</strong>
       <small>有效 TPS ${r.valid} 条 · 平均首字 ${fmt(r.average_first_ms)} ms。缺失或无效的数值不参与对应平均。</small>
       <ol>${lines}</ol></td></tr>`;
   }
+  function scheduleCell(r) {
+    const id = Number(r.id);
+    const valid = Number.isSafeInteger(id) && id > 0 && String(id) === r.id;
+    const enabled = data.scheduling_enabled === true && valid;
+    const reason = valid ? data.scheduling_readonly_reason || '当前调度只读' : '账号 ID 无法精确表示';
+    if (changing === r.id) return '<small role="status">核对中…</small>';
+    const disabled = changing !== null || !enabled ? ' disabled' : '';
+    if (typeof r.schedulable !== 'boolean' || uncertain.has(id)) {
+      return enabled ? `<button type="button" class="q-link q-check" data-schedule="${id}" data-check="read"
+        aria-label="核对 ${esc(r.name)} 的调度"${disabled}>核对调度</button>` : '<small>待核对</small>';
+    }
+    const title = enabled ? (r.schedulable ? '暂停' : '开启')+'该账号所有分组的调度' : reason;
+    return `<button type="button" class="q-switch" role="switch" data-schedule="${esc(r.id)}"
+      aria-label="${esc(r.name)} #${esc(r.id)} 的账号调度" aria-checked="${r.schedulable}" title="${esc(title)}"${disabled}>
+      <i aria-hidden="true"></i>${r.schedulable?'开':'关'}</button>`;
+  }
   function render() {
     if (!data) return;
+    el('access').textContent = data.scheduling_enabled === true ? '可操作调度' :
+      '调度只读'+(data.scheduling_readonly_reason ? ' · '+data.scheduling_readonly_reason : '');
+    el('refresh').disabled = changing !== null;
     const q = search.value.trim().toLowerCase();
     const all = data.rows;
     const rows = all.filter(r=>(!state.value || state.value===band(r.average_tps)) &&
@@ -166,7 +201,11 @@
     const visible = rows.slice((page-1)*pageSize,page*pageSize);
     el('rows').innerHTML = visible.map(r=>{
       const open = selected===r.id, recent = r.samples[0];
-      return `<tr><td><b>${esc(r.name)}</b><small>#${esc(r.id)} · ${r.groups.map(g=>esc(g.name)).join('、') || '分组不可见'}</small></td>
+      const priority = Number.isSafeInteger(r.priority) && r.priority >= 0 ? '<b class="q-priority">'+r.priority+'</b>' : '—';
+      const note = feedback?.id === r.id ? `<span class="q-feedback${feedback.warn?' warn':''}" role="status">${esc(feedback.text)}${feedback.review?' <a href="/accounts">前往账号页</a>':''}</span>` : '';
+      return `<tr><td><b>${esc(r.name)}</b><small>#${esc(r.id)} · ${r.groups.map(g=>esc(g.name)).join('、') || '分组不可见'}</small>${note}</td>
+        <td data-label="调度">${scheduleCell(r)}</td>
+        <td data-label="当前优先级">${priority}</td>
         <td data-label="平均 TPS"><b class="q-value q-${band(r.average_tps)}">${speed(r.average_tps)}</b>
           <small>${recent ? '有效 '+r.valid+' / '+r.samples.length+' 条' : '暂无请求'}</small></td>
         <td data-label="单次 TPS · 较早到最新">${bars(r.samples)}</td>
@@ -174,9 +213,76 @@
         <td data-label="最近请求">${time(recent?.at)}<small>${esc(recent?.model || '')}</small></td>
         <td>${recent ? '<button class="q-link" type="button" data-account="'+esc(r.id)+'" aria-expanded="'+open+'">'+(open?'收起':'明细')+'</button>' : '—'}</td></tr>
         ${open && recent ? details(r) : ''}`;
-    }).join('') || '<tr><td colspan="6">没有符合筛选条件的账号</td></tr>';
+    }).join('') || '<tr><td colspan="8">没有符合筛选条件的账号</td></tr>';
+  }
+  async function schedule(button) {
+    const key = button.dataset.schedule, id = Number(key);
+    if (button.disabled || changing !== null || data?.scheduling_enabled !== true ||
+        !Number.isSafeInteger(id) || id < 1 || String(id) !== key) return;
+    const row = data.rows.find(r=>r.id === key);
+    if (!row) return;
+    const check = button.dataset.check === 'read';
+    let request = uncertain.get(id)?.request, body;
+    if (!check) {
+      if (uncertain.has(id)) return;
+      body = scheduleClient.change(id, row.name, row.schedulable);
+      if (!body) return;
+      request = body.operation_id;
+      uncertain.set(id, {request});
+      scheduleClient.save(uncertain);
+    }
+    // An older poll cannot overwrite this operation, even if its response arrives later.
+    const current = ++generation;
+    pending?.abort();
+    pending = null;
+    changing = key;
+    feedback = null;
+    render();
+    try {
+      const response = await scheduleClient.send(id, body, request);
+      if (current !== generation) return;
+      if (response.status === 401 || response.type === 'opaqueredirect' || response.redirected ||
+          (response.status >= 300 && response.status < 400)) {
+        expireAccess();
+        return;
+      }
+      const result = await response.json().catch(() => {
+        if (response.status === 403 && current === generation) expireAccess();
+        throw Error('无法确认调度结果');
+      });
+      if (current !== generation) return;
+      const hold = result.tuning_hold === true ? ' · 自动调参已暂挂，可在账号页核对' : '';
+      if (response.status === 403 && result.outcome !== 'rejected') {
+        expireAccess();
+        return;
+      }
+      if (scheduleClient.verified(id, response, result)) {
+        row.schedulable = result.schedulable;
+        uncertain.delete(id);
+        feedback = {id:key, warn:!response.ok, text:(result.error || '调度已确认')+hold};
+      } else if (!check && result.outcome === 'not_sent') {
+        uncertain.delete(id);
+        feedback = {id:key, warn:true, text:result.error || '未更改调度'};
+      } else {
+        row.schedulable = null;
+        feedback = {id:key, warn:true, review:check, text:(check ? '仍未确认，请在账号页核对' : '调度未确认，请核对')+hold};
+      }
+    } catch {
+      if (current !== generation) return;
+      row.schedulable = null;
+      feedback = {id:key, warn:true, text:'连接中断，请核对调度'};
+    } finally {
+      if (current === generation) {
+        changing = null;
+        scheduleClient.save(uncertain);
+        render();
+        el('rows').querySelector('[data-schedule="'+id+'"]')?.focus?.({preventScroll:true});
+      }
+    }
   }
   el('rows').addEventListener('click',e=>{
+    const button = e.target.closest?.('button[data-schedule]') || e.target;
+    if (button.dataset.schedule) return schedule(button);
     const id=e.target.dataset.account;
     if (!id || !data) return;
     selected=selected===id?null:id;
@@ -208,6 +314,9 @@
     pending?.abort();
     pending=null;
     data=null;
+    changing=feedback=null;
+    el('access').textContent='';
+    el('refresh').disabled=false;
     selected=null;
     page=jump.value=1;
     info.textContent=el('filter-count').textContent=el('note').textContent=el('coverage').textContent='';
@@ -219,9 +328,19 @@
     for(const [filter,label] of [[model,'全部模型'],[group,'全部分组']])options(filter,label,new Map());
     el('message').textContent=message;
   }
-  document.addEventListener('ops-access-expired',()=>clear('访问已失效，请重新登录后刷新'));
+  function forgetAccess() {
+    uncertain.clear();
+    scheduleClient.save(uncertain);
+    clear('访问或调度权限已变化，请重新登录或刷新后核对调度');
+  }
+  function expireAccess() {
+    // The dashboard clears its other protected panels and emits ops-access-expired.
+    if (typeof clearDashboardAccess === 'function') clearDashboardAccess();
+    else forgetAccess();
+  }
+  document.addEventListener('ops-access-expired',forgetAccess);
   async function load() {
-    if(panel.classList.contains('hidden') || pending)return;
+    if(panel.classList.contains('hidden') || pending || changing !== null)return;
     const current=++generation;
     const controller = pending = new AbortController();
     const timeout = setTimeout(()=>controller.abort(), 25000);
@@ -229,7 +348,7 @@
       const response=await fetch('/api/quality?view=recent-tps',{cache:'no-store',redirect:'manual',signal:controller.signal});
       if(current!==generation)return;
       if([401,403].includes(response.status)||response.type==='opaqueredirect'){
-        clear('访问已失效，请重新登录后刷新');return;
+        expireAccess();return;
       }
       if (response.status===503) {
         const failure=await response.json();
@@ -240,7 +359,18 @@
       const result=await response.json();
       if(current!==generation)return;
       if (!Array.isArray(result.rows)) throw Error('invalid sample');
+      // Match the account page on access loss. A temporary ledger outage is
+      // not a revocation, so retain the nonce for read-only reconciliation.
+      if (uncertain.size) {
+        const visible = new Set(result.rows.map(r=>r.id));
+        for (const id of uncertain.keys()) {
+          if (!visible.has(String(id)) || (result.scheduling_enabled !== true && !result.scheduling_unavailable))
+            uncertain.delete(id);
+        }
+        scheduleClient.save(uncertain);
+      }
       data=result;
+      feedback=null;
       const grouping=new Map(),models=new Map();
       for (const r of data.rows) {
         for (const g of r.groups) grouping.set(g.id,g.name+' #'+g.id);
@@ -248,8 +378,9 @@
       }
       options(group,'全部分组',grouping);
       options(model,'全部模型',models);
-      el('message').textContent='每个账号取最近 10 条成功请求，逐条用输出 token 数除以总耗时（秒），再对有效值取算术平均。';
-      el('coverage').textContent='用量同步于 '+time(data.updated_at)+' · 最多回看 '+fmt(data.retention_hours)+' 小时 · 筛选只影响账号列表，均值不随顶部时间轴变化。';
+      el('message').textContent='最近 10 条成功请求含短回复，逐条计算输出 token 数 ÷ 总耗时（秒），取有效值的算术平均。20 tok/s 仅供看板参考。'+
+        'TPS 自动调档只看近 1 小时内输出至少 128 个 token 的新样本，每批 10 条中至少 3 条低于 15 tok/s 才触发降档或静置判断。';
+      el('coverage').textContent='账号目录 '+time(data.directory_updated_at)+' · 用量 '+time(data.updated_at)+' · 最多回看 '+fmt(data.retention_hours)+' 小时 · 均值不随筛选或顶部时间轴变化。';
       el('note').textContent=data.complete?'':'用量历史尚未完整同步，仅统计已同步的请求。';
       render();
     } catch {

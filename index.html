@@ -15,8 +15,19 @@
 .rotation-log .event-date,.rotation-log .event-group{display:block}
 .rotation-log .event-actor{display:block;margin-top:3px;color:var(--muted)}
 
-.tuning-strip{padding:10px 15px;gap:12px;flex-wrap:wrap;justify-content:space-between}
-.tuning-strip>div:first-child{flex:1 1 22rem}
+.tuning-strip{padding:10px 15px;gap:12px;flex-wrap:wrap;justify-content:space-between;scroll-margin-top:16px}
+.tuning-summary{flex:1 1 20rem;min-width:0}
+#tuning-toggle{display:inline-flex;gap:10px;align-items:center;min-height:44px;padding:8px 12px;font-size:14px;background:var(--hub-surface);color:var(--hub-text);border-color:var(--hub-line)}
+#tuning-toggle:enabled:hover,#tuning-toggle:focus-visible{border-color:var(--hub-accent)}
+#tuning-toggle:disabled{opacity:1;color:var(--hub-muted)}
+#tuning-toggle .track{display:block;border-radius:20px;padding:3px;width:40px;box-sizing:border-box;background:var(--hub-muted)}
+#tuning-toggle .track:before{content:'';display:block;width:16px;height:16px;border-radius:50%;background:var(--hub-surface)}
+#tuning-toggle[aria-checked=true] .track{background:var(--hub-primary)}
+#tuning-toggle[aria-checked=true] .track:before{transform:translateX(18px)}
+#tuning-state{font-size:12px;color:var(--hub-muted)}
+#tuning-toggle[aria-checked=true] #tuning-state,#tuning-link{color:var(--hub-accent)}
+#tuning-link{display:inline-block;overflow-wrap:anywhere;max-width:100%}
+@media(max-width:680px){#tuning-toggle{width:100%}#tuning-state{margin-left:auto}}
 .policy-actions,.rule-switches{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .tuning-strip [hidden]{display:none!important}
 .rule-switches label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--text);padding:5px 0}
@@ -30,6 +41,8 @@
 #scope-options small,#scope-saved div{display:block;color:var(--muted);font-size:12px}
 #scope-saved summary{cursor:pointer}
 #scope-start{margin-top:7px;background:var(--hub-primary);color:var(--hub-primary-text)}
+#scope-options #scope-start{white-space:normal}
+#scope-cancel{margin-top:7px}
 #scope-excluded{color:var(--amber)}
 .tuning-strip #rotation{display:block;line-height:1.7;overflow-wrap:anywhere}
 .tuning-strip button{position:static;transform:none;white-space:nowrap;font-weight:600}
@@ -86,8 +99,15 @@
   </nav>
   <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
 </aside><main class="wrap"><header class="top"><div><div class="eyebrow">SUB2API / OPS MONITOR</div><h1 class="title">运维监控</h1><p class="subtitle">上游错误、请求错误与实时请求日志</p></div><div class="actions"><div class="status"><span id="dot" class="dot"></span><span id="connection">正在连接</span></div><div class="timeline-controls"><span>时间轴</span><select id="timeline-select" onchange="changeTimeline(this.value)"><option value="today" selected>今天</option><option value="yesterday">昨天</option><option value="1">最近 1 小时</option><option value="6">最近 6 小时</option><option value="12">最近 12 小时</option><option value="24">最近 24 小时</option><option value="168">最近一周</option><option value="custom">自定义</option></select><input id="timeline-start" class="timeline-custom" type="datetime-local" onchange="customTimeline()"><span id="timeline-to" class="timeline-custom">至</span><input id="timeline-end" class="timeline-custom" type="datetime-local" onchange="customTimeline()"></div><button class="button" onclick="manualRefresh()">刷新数据</button></div></header><div id="errors"></div><div id="sync-sources" class="sync-sources" aria-label="数据同步状态"></div>
-<div class="rotation tuning-strip">
-  <div><span id="rotation" aria-live="polite">正在读取调参状态</span><span id="tuning-message" role="status"></span></div>
+<div class="rotation tuning-strip" id="tuning">
+  <button type="button" id="tuning-toggle" role="switch" aria-label="自动调参总开关" aria-checked="false" aria-describedby="rotation tuning-message" disabled>
+    <span class="track" aria-hidden="true"></span>自动调参<span id="tuning-state">读取中</span>
+  </button>
+  <div class="tuning-summary">
+    <span id="rotation" aria-live="polite">正在读取调参状态</span>
+    <a id="tuning-link" target="_blank" rel="noopener noreferrer" hidden>前往调参控制台</a>
+    <span id="tuning-message" role="status"></span>
+  </div>
   <div class="policy-actions">
     <div class="rule-switches" id="rule-switches" hidden>
       <label><input type="checkbox" role="switch" id="rule-ttft" disabled>首字自动调档</label>
@@ -95,8 +115,7 @@
       <label><input type="checkbox" role="switch" id="rule-breaker" disabled>503 静置移组</label>
       <button type="button" id="rule-save" hidden disabled>保存开关</button>
     </div>
-    <button type="button" id="scope-preview" disabled>核对全部账号</button>
-    <button type="button" id="tuning-toggle" hidden disabled aria-describedby="rotation">全局暂停</button>
+    <button type="button" id="scope-preview" hidden disabled>核对全部账号</button>
   </div>
   <details id="scope-saved" hidden><summary id="scope-count"></summary><div id="scope-members"></div></details>
   <div id="scope-options" hidden>
@@ -296,9 +315,16 @@ function scopeFields(t) {
 function currentScope(t, draft) {
   return draft && draft.version === t.version && draft.group_id === t.group_id && draft.key_ref === t.key_ref;
 }
+function masterOn(t) {
+  // Older servers report running=true even on a new installation without a roster.
+  return t.master_on ?? Boolean(t.running && !t.checking && (t.active || t.member_count || t.confirmed_at || t.verified_at));
+}
 function renderTuningStatus(tuning = {}, rotation = {}) {
-  const ready = tuning.policy === 'ttft_503' && tuning.can_control === true;
+  const ready = tuning.enabled === true && tuning.policy === 'ttft_503' && tuning.can_control === true &&
+    Number.isSafeInteger(tuning.version) && typeof tuning.running === 'boolean';
   const bound = Boolean(tuning.verified_at || tuning.confirmed_at);
+  const on = masterOn(tuning);
+  const paused = tuning.master_paused ?? (tuning.running === false && (bound || tuning.member_count || tuning.auto_enroll));
   const members = tuning.members || [];
   const rules = {tps:false,...(tuning.rules || {ttft:true,breaker:true})};
   if (!ready || !currentScope(tuning, scopePreview)) scopePreview = null;
@@ -307,11 +333,20 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
       tps:tuning.rules?.tps ?? (!bound && !members.length && !tuning.checking)}} : null;
   const draft = ruleDraft?.rules || rules;
   const changed = ruleNames.some(name => draft[name] !== rules[name]);
-  const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ?
-    (tuning.active ? '策略运行中' : '自动写入已暂停') :
-    tuning.running === false ? '全局已暂停' : '自动调参未就绪'];
+  const canPreview = Boolean(ready && tuning.group_id && tuning.key_ref && !tuning.pending && !tuning.checking &&
+    !on && (!tuning.all_group || tuning.can_follow));
+  if (!canPreview) scopePreview = null;
+  const inactiveRules = !ruleNames.some(name => rules[name]);
+  const status = [];
+  if (tuning.enabled === undefined) status.push('等待服务器返回调参状态');
+  else if (tuning.enabled === false) status.push(tuning.readonly || '本实例未启用自动调参');
+  else if (on) status.push(!tuning.active ? '总开关已开，策略未生效，请核对授权' :
+    inactiveRules ? '三项规则全关，仅核对回执和到期恢复' : '策略运行中');
+  else if (paused) status.push('已暂停自动调档、移组和到期回组');
+  else if (!ready && !tuning.readonly) status.push('自动调参未就绪');
   if (ready && tuning.group_id) status.push('分组 '+tuning.group_id);
-  if (ready && !bound && !members.length && !tuning.checking) status.push('尚未开启，勾选规则后需核对名单并确认开启');
+  if (scopePreview) status.push('请核对名单和规则，确认后才会开启');
+  else if (canPreview && !bound && !members.length) status.push('尚未开启，点击总开关核对名单，确认后才会开启');
   if (ready && tuning.auto_enroll) {
     status.push(tuning.running ? '每分钟自动纳入新增投产账号' : '新增账号同步已暂停');
     const r = tuning.roster || {};
@@ -320,35 +355,43 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   } else if (ready && tuning.can_follow && !bound) status.push('全组开启后自动纳入新增投产账号');
   else if (ready && bound) status.push('固定名单，不自动扩展');
   if (tuning.member_count) status.push('已纳入 '+tuning.member_count+' 个账号');
-  if (tuning.rules && (bound || tuning.member_count)) status.push(ruleText(rules));
-  else if (tuning.enabled) status.push('首字调档 · TPS 低速 4 档再慢静置 10 分钟 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
+  if (tuning.rules && (bound || tuning.member_count || on)) status.push(ruleText(rules));
+  else if (tuning.enabled && !tuning.readonly) status.push('首字调档 · TPS 在 4 档再次低速静置 10 分钟 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
   if (ready) {
     if (!tuning.group_id || !tuning.key_ref) status.push('请配置一个分组和有效的调参密钥');
     else if (tuning.checking) status.push('旧版移组核验待恢复');
-    else if (!bound && !members.length) status.push(tuning.all_group ? '范围为组内全部账号' : '登记名单共 '+tuning.registered+' 个账号');
-    else if (!bound) status.push('授权已变化，请核对记录');
-    if (tuning.pending) status.push('有静置或待核对记录');
+    else if (tuning.all_group && !tuning.can_follow && !bound) status.push('整组开启需要已认证的具名调度操作员');
+    else if (!bound && !members.length && !tuning.all_group) status.push('登记名单共 '+tuning.registered+' 个账号');
+    else if (!bound && members.length) status.push('授权已变化，请核对记录');
+    if (tuning.resting_count) status.push('静置中 '+tuning.resting_count+' 个账号');
+    if (tuning.unconfirmed) status.push('请先核对未确认的操作');
+    else if (tuning.pending && !tuning.resting_count) status.push('有静置或待核对记录');
     if (tuning.key_ref) status.push('授权标识 '+tuning.key_ref);
-    if (changed && bound && !scopePreview) status.push('开关修改待保存');
+    if (changed && bound && !scopePreview) status.push(on ? '开关修改待保存' : '请先保存规则修改，再恢复调参');
   }
   if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
-  if (tuning.error || (tuning.running !== false && tuning.waiting)) status.push(tuning.error || tuning.waiting);
-  if (tuning.enabled && tuning.readonly && !tuning.error) status.push(tuning.readonly);
+  if (tuning.error || (tuning.running !== false && !canPreview && tuning.waiting)) status.push(tuning.error || tuning.waiting);
+  if (tuning.enabled && tuning.readonly) status.push(tuning.readonly);
   if (rotation.storage_error) status.push('旧版恢复记录异常：' + rotation.storage_error);
   const pending = new Set([...(rotation.pending || []), ...(rotation.active || [])].map(x => x.key)).size;
   $('legacy-count').textContent = pending ? '（待处理 '+pending+' 个）' : '';
   if (pending) status.push('调度策略中有 '+pending+' 个旧版记录待处理');
   $('rotation').textContent = status.join(' · ');
   const toggle = $('tuning-toggle'), preview = $('scope-preview'), save = $('rule-save');
-  const canPreview = ready && tuning.group_id && tuning.key_ref && !tuning.pending && !tuning.checking &&
-    !(tuning.running && (members.length || bound));
-  if (!canPreview) scopePreview = null;
-  preview.hidden = !ready || Boolean(tuning.running && (members.length || bound));
+  const link = $('tuning-link');
+  link.hidden = !(tuning.enabled === false && tuning.control_url?.startsWith('https://'));
+  link.href = link.hidden ? '' : tuning.control_url;
+  toggle.setAttribute('aria-checked', String(on));
+  toggle.disabled = !ready || controlBusy || Boolean(scopePreview) || tuning.checking === true ||
+    (!on && (bound ? changed || tuning.unconfirmed === true : !canPreview));
+  $('tuning-state').textContent = controlBusy ? '处理中' : scopePreview ? '待确认' :
+    tuning.enabled === undefined ? '读取中' : tuning.enabled === false ? '只读' :
+    on ? (tuning.active ? '已开启' : '未生效') : paused ? '已暂停' : ready ? '未开启' : '不可操作';
+  toggle.title = toggle.disabled ? $('rotation').textContent : on ? '暂停自动调参' :
+    bound ? '恢复已确认名单的自动调参' : '先核对投产名单，再确认开启';
+  preview.hidden = !canPreview || (!bound && !scopePreview && !members.length);
   preview.disabled = controlBusy || !canPreview;
   preview.textContent = scopePreview ? '重新核对名单' : '核对全部账号';
-  toggle.hidden = !ready || (!members.length && !bound) || Boolean(scopePreview);
-  toggle.disabled = toggle.hidden || controlBusy || (!tuning.running && (!bound || changed));
-  toggle.textContent = tuning.running ? '全局暂停' : tuning.auto_enroll ? '恢复全组调参' : '恢复原名单';
   $('rule-switches').hidden = !ready || !(bound || canPreview);
   for (const name of ruleNames) {
     const input = $('rule-'+name);
@@ -375,12 +418,13 @@ for (const name of ruleNames) {
     renderTuningStatus(state.tuning, state.rotation);
   };
 }
-$('scope-preview').onclick = () => {
+function previewTuningScope() {
   const t = state.tuning;
   if (controlBusy || !t?.can_control || $('scope-preview').disabled) return;
   scopePreview = null;
   return postTuning('preview', scopeFields(t), t);
-};
+}
+$('scope-preview').onclick = previewTuningScope;
 $('scope-cancel').onclick = () => {
   if (controlBusy) return;
   scopePreview = ruleDraft = null;
@@ -405,9 +449,15 @@ $('rule-save').onclick = () => {
 $('tuning-toggle').onclick = () => {
   const t = state.tuning;
   if (controlBusy || !t?.can_control || $('tuning-toggle').disabled) return;
-  const running = !t.running;
-  if (!confirm(running ? (t.auto_enroll ? '确认恢复全组调参并自动纳入新增投产账号？' : '确认恢复原名单中的 '+t.members.length+' 个账号？')+ruleNotice(t.rules) :
-      '全局暂停会同时暂停到期回组。如只需停止新移组，请关闭「TPS 调档与静置」和「503 静置移组」并保存。确认全局暂停？')) return;
+  const running = !masterOn(t);
+  if (running && !(t.confirmed_at || t.verified_at)) return previewTuningScope();
+  const count = t.members.length;
+  const rests = t.resting_count ? '当前有 '+t.resting_count+' 个账号静置中。' : '';
+  if (!confirm(running ?
+      '确认恢复分组 '+t.group_id+' 的自动调参？当前名单 '+count+' 个账号。'+
+      (t.auto_enroll ? '恢复后自动纳入新增投产账号。' : '')+rests+'到期账号将优先回组。'+ruleNotice(t.rules) :
+      '确认暂停自动调参？当前名单 '+count+' 个账号。'+rests+
+      '暂停期间停止自动调档、移组和到期回组，保留名单和已保存规则。账号调度状态不变。')) return;
   const body = {version:t.version,running};
   if (running) {
     body.members = t.members;
@@ -424,7 +474,7 @@ async function postTuning(action, body, tuning) {
       preview:'/api/tuning/all/preview',start:'/api/tuning/all/start'}[action];
     const response = await opsPost(url, {redirect:'manual', cache:'no-store',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-    if (response.type === 'opaqueredirect' || response.status === 401) {
+    if (response.type === 'opaqueredirect' || [401,403].includes(response.status)) {
       clearDashboardAccess();
       return;
     }
@@ -443,7 +493,7 @@ async function postTuning(action, body, tuning) {
   } finally {
     controlBusy = false;
     renderTuningStatus(state.tuning, state.rotation);
-    await loadData();
+    if (state.tuning?.can_control) await loadData();
   }
 }
 
@@ -488,7 +538,6 @@ $('rest-list').onclick = async event => {
     const response = await opsPost('/api/tuning/return', {redirect:'manual',cache:'no-store',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:id,return_ref:ref})});
     if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
-      ++statusGeneration;
       clearDashboardAccess();
       return;
     }
@@ -566,11 +615,7 @@ async function loadJournal(page = journalPage) {
     const response = await fetch('/api/tuning/logs?page='+page+(kind==='all'?'':'&kind='+kind), {cache:'no-store', redirect:'manual'});
     if (generation !== journalGeneration) return;
     if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
-      ++statusGeneration;
       clearDashboardAccess();
-      $('errors').textContent = '访问已失效，请重新登录后刷新';
-      document.querySelector('.actions > .button')?.classList.remove('loading');
-      document.querySelector('.wrap')?.classList.remove('loading');
       return;
     }
     if (!response.ok) throw Error('暂时无法读取调参日志，请刷新重试');
@@ -662,9 +707,13 @@ async function readLogPage(target, renew = false) {
   }
 }
 function clearDashboardAccess() {
+  ++statusGeneration;
   state = {};
   needsFullLoad = true;
   render();
+  $('errors').innerHTML = '<div class="error">访问或操作权限已变化，请重新登录或刷新后核对</div>';
+  document.querySelector('.actions > .button')?.classList.remove('loading');
+  document.querySelector('.wrap')?.classList.remove('loading');
   // Invalidate an outstanding log page before clearing its protected rows.
   ++logGeneration;
   logPage = logPages = 1;

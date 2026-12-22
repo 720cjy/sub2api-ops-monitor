@@ -20,6 +20,15 @@ def ev(t, kind=policy.BREAKER_HIT, ref=None):
 
 
 class Rules(unittest.TestCase):
+    def test_read_only_navigation_never_embeds_secrets_or_non_https_locations(self):
+        for origin in ("", "http://ops.example.org", "//ops.example.org", "https://ops.example.org:99999",
+                       "https://user:pass@ops.example.org", "https://ops.example.org/?token=secret",
+                       "https://ops.example.org/api", "https://ops.example.org#fragment", "javascript:alert(1)"):
+            with patch.dict(app.os.environ,OPS_ACCOUNT_TUNING_CONTROL_URL=origin):
+                self.assertIsNone(app.tuning_control_url())
+        with patch.dict(app.os.environ,OPS_ACCOUNT_TUNING_CONTROL_URL="https://ops.example.org:9443/"):
+            self.assertEqual(app.tuning_control_url(),"https://ops.example.org:9443/#tuning")
+
     def test_first_503_only_group_changes_and_watch_is_not_needed(self):
         n, p, _ = policy.advance(policy.fresh(0), 2, [ev(1),ev(1)], 2)
         self.assertEqual((p, n["rest"]["seconds"]), (2, 72*H))
@@ -271,7 +280,7 @@ class Integration(unittest.TestCase):
             TUNING_API_KEY="adm_sc_"+"a"*24+"_"+"c"*64,membership_key="full-read-only",
             TUNING_GROUPS={19},TUNING_ACCOUNTS={1},TUNING_READY=True,TUNING_ENABLED=True,
             ACCOUNT_SCHEDULING_ENABLED=True,SCHEDULING_OPERATORS={"operator"},
-            SCHEDULING_API_KEY="",AUDIT_PROXY_SECRET="synthetic",
+            SCHEDULING_API_KEY="",AUDIT_PROXY_SECRET="synthetic-proxy-secret-for-tests-only",
             MIN_GROUP_CAPACITY=1,MIN_GROUP_MODEL_CAPACITY=1))
         self.enterContext(patch.object(app.store.rotation,"ensure_storage"))
         self.enterContext(patch.object(app.store.rotation,"recent_failures",{}))
@@ -334,6 +343,9 @@ class Integration(unittest.TestCase):
 
     def test_manual_return_is_single_use_audited_and_does_not_resume_a_paused_policy(self):
         self.cycle(ev(self.tm+1))
+        self.assertEqual(app.tuning_controls("operator")["resting_count"],1)
+        self.assertFalse(app.tuning_controls("operator")["unconfirmed"])
+        self.assertNotIn("resting_count",app.tuning_controls("viewer"))
         before = self.tuner.read()
         rest = app.breaker_status(before, {}, True)[0]
         self.assertEqual((rest["phase"], rest["started_at"], rest["until"]), ("resting", self.tm, self.tm+3*D))
@@ -632,9 +644,31 @@ class Integration(unittest.TestCase):
         self.cycle(wait=600)
         self.assertEqual(self.rows[5]["group_ids"],[19])
 
+    def test_manual_pause_does_not_count_an_unhealthy_or_unsettled_backup(self):
+        self.enroll_all(2)
+        state = self.tuner.read()
+        state["rules"]["tps"] = True
+        with patch.object(app, "API_KEY", "full-read-only"), \
+                patch.object(app, "begin_schedule_change", return_value=None) as reserve:
+            for evidence in (dict(tps_slow_at=self.tm-1), dict(deferred=dict(kind=policy.BREAKER_HIT, at=self.tm)),
+                             dict(intent=dict(action="remove")), dict(rest=dict(groups=[19]))):
+                with self.subTest(evidence=evidence):
+                    state["event_policy"]["2"] = dict(policy.fresh(self.tm), **evidence)
+                    self.tuner.save(state)
+                    status, result = app.account_schedule(1, "operator", expected=True, desired=False)
+                    self.assertEqual((status, result["outcome"]), (409, "not_sent"))
+                    reserve.assert_not_called()
+            state["event_policy"]["2"] = dict(policy.fresh(self.tm), tps_slow_at=self.tm-H)
+            self.tuner.save(state)
+            app.account_schedule(1, "operator", expected=True, desired=False)
+            reserve.assert_called_once()
+
     def test_operator_must_be_able_to_pause_policy(self):
         for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},
-                         {"SCHEDULING_OPERATORS":{"@local"}}, {"SCHEDULING_API_KEY":"wrong-key-type"}):
+                         {"SCHEDULING_OPERATORS":{"@local"}}, {"SCHEDULING_API_KEY":"wrong-key-type"},
+                         {"AUDIT_PROXY_SECRET":"too-short"}, {"SCHEDULING_OPERATORS":{"x"*121}},
+                         {"AUDIT_PROXY_SECRET":"", "SCHEDULING_OPERATORS":{"@local","operator"},
+                          "REMOTE_BIND_REQUIRES_OPERATOR":False}):
             with patch.multiple(app, **settings):
                 self.assertIn("授权操作员",self.cycle(ev(self.tm+1), ev(self.tm+2)))
                 self.assertFalse(app.tuning_controls("operator")["can_control"])
@@ -657,6 +691,9 @@ class Integration(unittest.TestCase):
     def test_manual_drift_or_shrunk_scope_never_overwritten(self):
         self.cycle(ev(self.tm+1),ev(self.tm+2))
         with patch.object(app,"TUNING_GROUPS",{20}):
+            controls = app.tuning_controls("operator")
+            self.assertTrue(controls["master_on"])
+            self.assertFalse(controls["active"])
             self.assertTrue(self.cycle(wait=3*D))
         self.rows[1]["group_ids"]=[20]
         self.assertTrue(self.cycle())
@@ -673,6 +710,7 @@ class Integration(unittest.TestCase):
     def test_unknown_outcome_is_checked_without_resend(self):
         with patch.object(app.EventBackend,"apply",side_effect=app.APIError("unknown")) as write:
             self.assertTrue(self.cycle(ev(self.tm+1),ev(self.tm+2)))
+            self.assertTrue(app.tuning_controls("operator")["unconfirmed"])
             self.assertTrue(self.cycle())
             write.assert_called_once()
         self.rows[1].update(group_ids=[])
@@ -1020,9 +1058,13 @@ class Integration(unittest.TestCase):
             row["schedulable"]=False
         app.sync_roster()
         self.assertEqual(app.tuning_controls("operator")["members"],[])
+        self.assertTrue(app.tuning_controls("operator")["master_on"])
         self.assertIn("暂无投产",self.cycle())
         self.assertFalse(app.change_rules(19,2,"operator",app.writer_ref(),[],dict(ttft=False,breaker=False)))
         self.assertFalse(app.change_scheduler(False,3,"operator"))
+        viewer = app.tuning_controls("viewer")
+        self.assertTrue(viewer["master_paused"])
+        self.assertNotIn("members", viewer)
         self.rows[1]["schedulable"]=True
         app.sync_roster()
         self.assertEqual(app.tuning_controls("operator")["members"],[])

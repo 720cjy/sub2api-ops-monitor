@@ -5,23 +5,12 @@ let scheduleReadonlyReason = "";
 let cardReadonlyReason = "";
 let schedulingEnabled = false, canReviewCards = false, tuningReview = null;
 const schedulePending = new Set();
-const scheduleUncertain = new Map();
+const scheduleUncertain = scheduleClient.load();
 const scheduleRevisions = new Map();
 const scheduleServerRevisions = new Map();
 let scheduleRevision = 0;
-const scheduleSessionKey = 'ops-schedule-pending-v1';
-try {
-  for (const [id, request] of JSON.parse(sessionStorage.getItem(scheduleSessionKey) || '[]')) {
-    if (Number.isSafeInteger(id) && /^[0-9a-f]{32}$/.test(request))
-      scheduleUncertain.set(id, {request});
-  }
-} catch { /* Browser storage may be unavailable. Server intents remain durable. */ }
-
 function saveScheduleRequests() {
-  try {
-    const entries = Array.from(scheduleUncertain, ([id, entry]) => [id, entry.request]).filter(([, id]) => id);
-    sessionStorage.setItem(scheduleSessionKey, JSON.stringify(entries));
-  } catch { /* The current page still retains the request ID. */ }
+  scheduleClient.save(scheduleUncertain);
 }
 const cardLookups = new Map();
 const visibleCards = new Set();
@@ -588,7 +577,6 @@ el('rows').addEventListener('click', async event => {
   const current = scheduleUncertain.get(id);
   const startingRevision = scheduleServerRevisions.get(id) || 0;
   const previous = account.schedulable;
-  const desired = !previous;
   const initialState = {schedulable:previous, status:account.status, status_category:account.status_category, healthy:account.healthy};
   let request = current?.request;
   let body;
@@ -598,24 +586,16 @@ el('rows').addEventListener('click', async event => {
     body = {acknowledge_operation_id:current.serverId};
   } else if (!check) {
     if (current || (privateAccessPartial && !verifiedScheduleAccounts.has(id)) || typeof previous !== 'boolean') return;
-    if (!confirm('确认'+(desired?'开启':'暂停')+'账号「'+account.name+'」的调度？此操作会影响该账号所在的所有分组。')) return;
-    request = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-    body = {schedulable:desired, expected:previous, operation_id:request};
+    body = scheduleClient.change(id, account.name, previous);
+    if (!body) return;
+    request = body.operation_id;
     scheduleUncertain.set(id, {request});
     saveScheduleRequests();
   }
   schedulePending.add(id);
   button.disabled = true;
-  let path = '/api/accounts/'+id+'/schedulable';
-  if (!body && request) path += '?operation_id='+encodeURIComponent(request);
-  const options = {method:body ? 'POST' : 'GET', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(45000),
-    headers:{'X-Ops-Token':writeToken}};
-  if (body) {
-    options.headers['Content-Type'] = 'application/json';
-    options.body = JSON.stringify(body);
-  }
   try {
-    const response = await fetch(path, options);
+    const response = await scheduleClient.send(id, body, request);
     if (loginExpired(response)) {
       discardSnapshot('访问已失效，请重新登录后核对调度状态', true);
       return;
@@ -640,9 +620,7 @@ el('rows').addEventListener('click', async event => {
       const observed = typeof result.observed_schedulable === 'boolean'
         ? '主站当前显示调度'+(result.observed_schedulable?'开启':'暂停')+'，早先的请求仍可能生效。' : '';
       scheduleNotice(id, observed+'调度结果待核对。'+holdNote, true);
-    } else if (result.id === id && typeof result.schedulable === 'boolean' &&
-               ((response.ok && ['confirmed','verified'].includes(result.outcome)) ||
-                ['conflict','rejected'].includes(result.outcome))) {
+    } else if (scheduleClient.verified(id, response, result)) {
       for (const key of ['schedulable', 'status', 'status_category', 'healthy']) row[key] = result[key];
       verifiedScheduleAccounts.add(id);
       scheduleUncertain.delete(id);
@@ -715,7 +693,7 @@ function tuningSummary(account) {
   const at = tuning.changed_at ? ' · '+sampleFormatter.format(tuning.changed_at * 1000) : '';
   const status = '<small class="tuning-status">'+esc((current ? '并发 '+current.concurrency+' · 优先级 '+current.priority+source+' · ' : '')+
     (reason || '等待自动调参')+change+at+stats)+'</small>';
-  return status+(schedulingEnabled && (tuning.hold && !tuning.pending) && account.schedulable === true
+  return status+(schedulingEnabled && tuning.can_resume && tuning.hold && !tuning.pending && account.schedulable === true
     ? '<button type="button" class="tuning-resume" data-tuning-resume="'+account.id+'">核对并恢复自动调参</button>' : '');
 }
 

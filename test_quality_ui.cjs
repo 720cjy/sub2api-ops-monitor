@@ -3,6 +3,7 @@ const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const script = ['schedule.js', 'quality.js'].map(file => readFileSync(join(__dirname, file), 'utf8')).join('\n');
 
 test('quality pages contain 20 filtered rows, keep position on refresh and clear on expiry', async () => {
   const elements = {};
@@ -26,7 +27,7 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
     querySelector:()=>tabs, createElement:element, head:{appendChild(){}},
     addEventListener(name,handler){expire=handler;},
   };
-  vm.runInNewContext(readFileSync(join(__dirname,'quality.js'),'utf8'), {
+  vm.runInNewContext(script, {
     document, AbortController, setInterval(fn){load=fn;}, Option:function(){},
     setTimeout(fn){timeout=fn;},clearTimeout(){},
     fetch:async(url,options)=>{
@@ -39,6 +40,7 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   const info = () => get('#quality-info').textContent;
   await load();
   assert.equal(count(),20);
+  assert.match(get('#quality-message').textContent,/20 tok\/s 仅供看板参考.*128 个 token.*3 条低于 15 tok\/s/);
   assert.match(get('#quality-rows').innerHTML,/&lt;b&gt;test/);
   get('#quality-rows').click({target:{dataset:{account:'0'}}});
   assert.match(get('#quality-rows').innerHTML,/最新在前/);
@@ -108,4 +110,157 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   assert.equal(count(),0);
   assert.equal(info(),'');
   assert.equal(get('#quality-page').disabled,true);
+});
+
+function scheduleView(options = {}) {
+  const elements = new Map();
+  function get(id) {
+    if (!elements.has(id)) elements.set(id, {
+      value:'', dataset:{}, classList:{contains:()=>false}, querySelector:get,
+      replaceChildren(){this.innerHTML='';}, addEventListener(name, fn){this[name]=fn;},
+    });
+    return elements.get(id);
+  }
+  const tabs = {appendChild(){},parentElement:{appendChild(){}}};
+  const calls = [], prompts = [], storage = options.storage || new Map();
+  const row = {id:'21',name:'A <B>',priority:0,schedulable:true,groups:[],samples:[],valid:0,...options.row};
+  const view = {rows:[row],scheduling_enabled:options.enabled ?? true, scheduling_readonly_reason:'服务端只读'};
+  let load, expire;
+  vm.runInNewContext(script, {
+    document:{
+      querySelector:selector=>selector==='.tabs'?tabs:{content:'test-token'}, createElement:get, head:{appendChild(){}},
+      addEventListener(name, fn){expire=fn;},
+    },
+    crypto:require('node:crypto').webcrypto, AbortController, AbortSignal,
+    sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
+    setInterval(fn){load=fn;},setTimeout(){},clearTimeout(){},
+    confirm(message){prompts.push(message);return !options.cancel;},
+    fetch:async(url,init)=>{
+      if (url==='/api/quality?view=recent-tps') return options.poll ? options.poll() : Response.json(view);
+      calls.push([url,init]);
+      return options.action(url,init);
+    },
+  });
+  const rows=get('#quality-rows');
+  return {load, expire, calls, prompts, view, html:()=>rows.innerHTML,
+    click:(check='')=>rows.click({target:{dataset:{schedule:row.id,check}}})};
+}
+
+test('TPS schedule displays zero, forbids unsafe ids or read-only writes, and honors cancellation', async () => {
+  for (const options of [{enabled:false},{cancel:true},{row:{id:'9007199254740993'}},{row:{schedulable:null}}]) {
+    const ui=scheduleView(options);
+    await ui.load();
+    assert.match(ui.html(), /class="q-priority">0</);
+    assert.doesNotMatch(ui.html(), /A <B>/);
+    if (options.enabled===false) assert.match(ui.html(), /title="服务端只读" disabled/);
+    if (options.row?.schedulable===null) assert.match(ui.html(), /核对调度/);
+    await ui.click();
+    assert.equal(ui.prompts.length,options.cancel?1:0);
+    assert.equal(ui.calls.length,0);
+  }
+});
+
+test('TPS schedule uses the original flag and token once, ignoring a late poll and duplicate clicks', async () => {
+  let reply, finishPoll;
+  const options={action:()=>new Promise(resolve=>{reply=resolve;})};
+  const ui=scheduleView(options);
+  await ui.load();
+  options.poll=()=>new Promise(resolve=>{finishPoll=resolve;});
+  const previous=ui.load();
+  const writing=ui.click();
+  await ui.click();
+  await ui.load();
+  assert.equal(ui.calls.length,1);
+  assert.match(ui.prompts[0],/#21.*所有分组/);
+  assert.match(ui.html(),/核对中/);
+  const [path, init]=ui.calls[0], body=JSON.parse(init.body);
+  assert.equal(path,'/api/accounts/21/schedulable');
+  assert.equal(init.method,'POST');
+  assert.equal(init.headers['X-Ops-Token'],'test-token');
+  assert.match(body.operation_id,/^[0-9a-f]{32}$/);
+  assert.deepEqual(body,{expected:true,schedulable:false,operation_id:body.operation_id});
+  reply(Response.json({id:21,schedulable:false,outcome:'confirmed',tuning_hold:true}));
+  await writing;
+  finishPoll(Response.json(ui.view));
+  await previous;
+  assert.match(ui.html(), /aria-checked="false"/);
+  assert.match(ui.html(), /自动调参已暂挂/);
+});
+
+test('an interrupted switch survives reload, checks by nonce and never resends the change', async () => {
+  const storage=new Map();
+  const failed=scheduleView({storage,action:()=>{throw Error('offline');}});
+  await failed.load();
+  await failed.click();
+  assert.match(failed.html(),/核对调度/);
+  const nonce=JSON.parse(failed.calls[0][1].body).operation_id;
+  const retry=scheduleView({storage,action:()=>Response.json({id:21,schedulable:false,outcome:'verified'})});
+  await retry.load();
+  await retry.click();
+  assert.equal(retry.calls.length,0);
+  await retry.click('read');
+  assert.equal(retry.calls.length,1);
+  assert.equal(retry.calls[0][0],'/api/accounts/21/schedulable?operation_id='+nonce);
+  assert.equal(retry.calls[0][1].method,'GET');
+  assert.equal(retry.calls[0][1].headers['X-Ops-Token'],'test-token');
+  assert.match(retry.html(),/aria-checked="false"/);
+  assert.equal(storage.get('ops-schedule-pending-v1'),'[]');
+});
+
+test('TPS conflicts reflect the server state and an expired session discards late replies', async () => {
+  let reply;
+  const options={action:()=>Response.json({id:21,schedulable:false,outcome:'conflict',error:'状态已变化 <tag>'},{status:409})};
+  const ui=scheduleView(options);
+  await ui.load();
+  await ui.click();
+  assert.match(ui.html(), /aria-checked="false"/);
+  assert.match(ui.html(), /状态已变化 &lt;tag&gt;/);
+  options.action=()=>new Promise(resolve=>{reply=resolve;});
+  const change=ui.click();
+  ui.expire();
+  reply(Response.json({id:21,schedulable:true,outcome:'confirmed'}));
+  await change;
+  assert.equal(ui.html(),'');
+});
+
+test('TPS schedule fails closed when operator authorization changes', async () => {
+  for (const response of [
+    Response.json({outcome:'not_sent',error:'当前操作员无调度写入权限'},{status:403}),
+    Response.json({error:'登录失效'},{status:403}),
+    new Response('<html>login</html>',{status:403}),
+  ]) {
+    const storage = new Map();
+    const ui=scheduleView({storage,action:()=>response});
+    await ui.load();
+    await ui.click();
+    await ui.click();
+    assert.equal(ui.calls.length,1);
+    assert.equal(storage.get('ops-schedule-pending-v1'), '[]');
+    if (ui.html()) assert.match(ui.html(), /disabled/);
+  }
+});
+
+test('TPS drops private request IDs on sign-out or loss of visibility but keeps them on outages', async () => {
+  const key = 'ops-schedule-pending-v1';
+  for (const change of ['expired','readonly','removed']) {
+    const storage = new Map();
+    const options = {storage, action:()=>{throw Error('offline');}};
+    const ui = scheduleView(options);
+    await ui.load();
+    await ui.click();
+    const nonce = JSON.parse(ui.calls[0][1].body).operation_id;
+    options.poll=()=>Response.json({error:'同步失败'},{status:503});
+    await ui.load();
+    assert.deepEqual(JSON.parse(storage.get(key)), [[21,nonce]]);
+    options.poll=()=>Response.json({...ui.view,scheduling_enabled:false,scheduling_unavailable:true});
+    await ui.load();
+    assert.deepEqual(JSON.parse(storage.get(key)), [[21,nonce]]);
+    if (change==='expired') ui.expire();
+    else {
+      options.poll=()=>Response.json(change==='readonly' ? {...ui.view,scheduling_enabled:false} : {...ui.view,rows:[]});
+      await ui.load();
+    }
+    assert.equal(storage.get(key),'[]');
+    assert.doesNotMatch(ui.html(),/核对调度/);
+  }
 });
