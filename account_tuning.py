@@ -132,13 +132,16 @@ class Tuning:
             SELECT seq FROM tuning_journal WHERE site=? ORDER BY seq DESC LIMIT 1 OFFSET ?)""",
                    (self.ledger.site, self.ledger.site, JOURNAL_LIMIT))
 
-    def journal(self, page, *, priority_only=False):
+    def journal(self, page, *, priority_only=False, membership_only=False):
         # Filter before count and pagination. Other audit events remain in the same ledger.
         where = "site=?"
         if priority_only:
             where += """ AND json_type(record, '$.previous.priority') = 'integer'
                          AND json_type(record, '$.target.priority') = 'integer'
                          AND json_extract(record, '$.previous.priority') != json_extract(record, '$.target.priority')"""
+        elif membership_only:
+            where += """ AND json_extract(record, '$.kind') = 'policy'
+                         AND json_extract(record, '$.action') IN ('remove','return')"""
         with self.ledger._db() as db:
             self._journal_schema(db)
             db.execute("BEGIN")

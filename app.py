@@ -299,7 +299,13 @@ def page_meta(value: Any) -> dict[str, int]:
 
 
 class APIError(RuntimeError):
-    pass
+    def __init__(self, *args, status=None):
+        super().__init__(*args)
+        self.status = status
+
+
+class ScopeReadError(RuntimeError):
+    """Safe to show to a named operator. Never include the upstream error body."""
 
 
 class HistoryPageLimit(APIError):
@@ -459,7 +465,7 @@ class Client:
                         and result.get("operation_id") == path.rsplit("/", 1)[1]):
                     raise OperationNotRecorded("主站尚无此操作的回执") from None
             detail = redact_text(raw_error)
-            raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
+            raise APIError(f"HTTP {exc.code} {path}: {detail}", status=exc.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise APIError(f"连接失败 {path}: {reason}") from None
@@ -2408,8 +2414,21 @@ class EventBackend(TuningBackend):
             if any(str(entry["account_id"]) == str(aid) and entry["status"] != "ready"
                    for entry in store.rotation.entries.values()):
                 return None
-        row = self.detail(aid)
-        full = read_account(self.membership_reader, str(aid))
+        # A scoped writer may no longer see an account that left the group.
+        # First establish ineligibility from the independent membership reader.
+        source = "完整成员"
+        try:
+            full = read_account(self.membership_reader, str(aid))
+            if candidate and (set(group_ids_for(full)) != groups or full.get("status") != "active"
+                              or full.get("schedulable") is not True):
+                return None
+            source = "调参身份"
+            row = self.detail(aid)
+        except APIError as exc:
+            if not candidate:
+                raise
+            code = f"（HTTP {exc.status}）" if type(exc.status) is int else ""
+            raise ScopeReadError(f"账号 #{aid} 的{source}读取失败{code}，请检查读取权限、分组和主站连接") from None
         params = account_tuning.parameters(full)
         if (not params or not 1 <= params["priority"] <= 4 or params != account_tuning.parameters(row)
                 or any(r.get("platform") != "openai" or r.get("type") != "oauth"
@@ -2457,8 +2476,11 @@ class EventBackend(TuningBackend):
         state = account_tuner.read()
         pilot = state.get("pilot", {})
         pending = state.get("event_policy", {}).get(str(aid), {}).get("intent", {})
+        # Pausing stops the scheduler. Only an explicit, journaled return may bypass it.
+        manual_return = (pending.get("action") == "return" and pending.get("event", {}).get("manual") is True
+                         and not before["groups"] and after["groups"] == [pilot.get("group")])
         if (not pilot_matches(pilot, aid) or not (pilot.get("checking") or
-                (scope_confirmed(pilot) and state.get("paused") is False))
+                (scope_confirmed(pilot) and (state.get("paused") is False or manual_return)))
                 or pending.get("expected") != after or pending.get("before") != before
                 or before["concurrency"] != after["concurrency"]
                 or (before["groups"] or after["groups"]) != [pilot["group"]]):
@@ -2534,6 +2556,70 @@ def eligible_member(backend, aid, group):
 def policy_flags(state):
     # Existing deployments used both policies together.
     return state.get("rules", {"ttft": True, "breaker": True})
+
+
+def return_reference(state, aid):
+    """Bind a click to one confirmed rest, its authorized scope and the control revision."""
+    pilot = state.get("pilot", {})
+    node = state.get("event_policy", {}).get(str(aid), {})
+    rest = node.get("rest", {})
+    until = rest.get("until")
+    if (not TUNING_ENABLED or not TUNING_READY or not scope_confirmed(pilot) or pilot.get("checking") or state.get("trial")
+            or not pilot_matches(pilot, aid) or aid in state["holds"] or "intent" in node
+            or rest.get("kind") not in account_policy.BREAKER_RESTS
+            or rest.get("groups") != [pilot["group"]] or type(until) not in (int, float)
+            or not math.isfinite(until) or until <= 0):
+        return None
+    binding = [aid, pilot["writer"], state.get("control_version", 0), rest]
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def breaker_status(state, names, authorized):
+    # The bounded journal may already have rotated out the original removal.
+    # Never infer which operations are still live from a page of historical events.
+    rows = []
+    for key, node in state.get("event_policy", {}).items():
+        intent = node.get("intent", {})
+        removing = intent.get("action") == "remove"
+        if not removing and "rest" not in node and not account_policy.pending_overload(node):
+            continue
+        rest = intent["next"]["rest"] if removing else node.get("rest") or node.get("deferred") or {}
+        if rest.get("kind") not in account_policy.BREAKER_RESTS:
+            continue
+        aid = int(key)
+        # A removed account can disappear from a scoped directory. Only the operator
+        # already authorized for that exact roster may still see its ID, never a cached name.
+        if key not in names and not (authorized and pilot_matches(state.get("pilot", {}), aid)):
+            continue
+        phase = ("removing" if removing else "returning" if intent.get("action") == "return"
+                 else "waiting" if "rest" not in node else "held" if aid in state["holds"] else "resting")
+        row = dict(account_id=key, account_name=names.get(key), phase=phase, hit_at=rest.get("at"),
+                   started_at=rest.get("started_at"), until=rest.get("until"))
+        if authorized:
+            row["group"] = state.get("pilot", {}).get("group")
+            if phase == "resting":
+                row["return_ref"] = return_reference(state, aid)
+        rows.append(row)
+    return sorted(rows, key=lambda row: (row["until"] or math.inf, row["account_id"]))
+
+
+def can_return_account(actor):
+    return bool(TUNING_ENABLED and TUNING_READY and AUDIT_PROXY_SECRET and actor
+                and actor != "@local" and can_schedule_accounts(actor))
+
+
+def manual_return(aid, ref, actor):
+    if not can_return_account(actor):
+        return "当前操作员无恢复权限"
+    with account_tuner.ledger._account_lock("event-policy"), tuning_write_lock, store.rotation.lock:
+        state = account_tuner.read()
+        if not ref or return_reference(state, aid) != ref:
+            return "静置记录、授权或开关已变化，请刷新后核对"
+        store.rotation.ensure_storage()
+        result = account_policy.process(account_tuner, state, EventBackend(), aid, (), 0, TUNING_GROUPS,
+                                        restore_actor=redact_text(actor))
+        tuning_wakeup.set()
+        return result
 
 
 def group_candidates(client, group):
@@ -3649,21 +3735,27 @@ class Handler(BaseHTTPRequestHandler):
             if len(pages) != 1 or not re.fullmatch(r"[1-9][0-9]{0,4}", pages[0]):
                 return self.send_json(400, {"error": "无效的日志页码"})
             kind = query.get("kind", ["all"])
-            if kind not in (["priority"], ["all"]):
+            if kind not in (["priority"], ["membership"], ["all"]):
                 return self.send_json(400, {"error": "无效的日志类型"})
             if not TUNING_ENABLED and not account_tuner.ledger.database.exists():
                 return self.send_json(200, {"page": 1, "total": 0, "rows": []})
             try:
-                result = account_tuner.journal(int(pages[0]), priority_only=kind == ["priority"])
+                result = account_tuner.journal(int(pages[0]), priority_only=kind == ["priority"],
+                                                membership_only=kind == ["membership"])
+                tuning = account_tuner.read()
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError):
                 return self.send_json(503, {"error": "调参记录暂不可读"})
             with store.lock:
                 names = store.account_names if store.value["sources"]["accounts"]["state"] == "ok" else {}
             authorized = can_schedule_accounts(actor)
+            result["rests"] = breaker_status(tuning, names, can_return_account(actor))
+            result["paused"] = bool(tuning.get("paused"))
+            result["now"] = time.time()
             for row in result["rows"]:
                 if not authorized:
                     row.pop("actor", None)
                     row.pop("reviewer", None)
+                    row.pop("original_group", None)
                 if not authorized or any(str(i) not in names for i in row.get("members", [])):
                     row.pop("members", None)
                 if "account_id" not in row:
@@ -3749,6 +3841,25 @@ class Handler(BaseHTTPRequestHandler):
             print(json.dumps({**audit, "at": now(), "outcome": result["outcome"],
                               "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
+        if parsed.path == "/api/tuning/return":
+            if not can_return_account(actor):
+                return self.send_json(403, {"error": "当前操作员无恢复权限"})
+            payload = self.read_write_payload()
+            aid, ref = payload.get("account_id"), payload.get("return_ref")
+            if (set(payload) != {"account_id", "return_ref"} or not isinstance(aid, str)
+                    or not re.fullmatch(r"[1-9][0-9]{0,17}", aid)
+                    or not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{24}", ref)):
+                return self.send_json(400, {"error": "请从当前静置列表选择账号"})
+            try:
+                error = manual_return(int(aid), ref, actor)
+            except BlockingIOError:
+                return self.send_json(409, {"error": "正在处理调参，请刷新静置列表后再试"})
+            except (RuntimeError, *account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError,
+                    AttributeError, HTTPException):
+                return self.send_json(503, {"error": "恢复结果未确认，请刷新核对回执和权限，勿重复提交"})
+            if error:
+                return self.send_json(409, {"error": error})
+            return self.send_json(200, {"restored": True, "account_id": aid})
         if parsed.path in ("/api/tuning/all/preview", "/api/tuning/all/start", "/api/tuning/rules"):
             if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
                 return self.send_json(403, {"error": "当前操作员无调参权限"})
@@ -3781,9 +3892,14 @@ class Handler(BaseHTTPRequestHandler):
                 if error:
                     return self.send_json(409, {"error": error})
                 return self.send_json(200, result if action == "preview" else tuning_controls(actor))
-            except (RuntimeError, *account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError,
+            except ScopeReadError as exc:
+                return self.send_json(503, {"error": str(exc)})
+            except (*account_monitor.CARD_STORE_ERRORS, RotationStorageError):
+                return self.send_json(503, {"error": "调参账本或静置记录不可用，请核对存储状态"})
+            except (RuntimeError, ValueError, TypeError, KeyError,
                     AttributeError, HTTPException):
-                return self.send_json(503, {"error": "无法完整核对账号、采样或策略记录，请刷新确认状态"})
+                reason = "未能完整读取分组和账号数据" if action == "preview" else "无法完整核对账号、采样或策略记录"
+                return self.send_json(503, {"error": reason+"，请刷新确认状态"})
         if parsed.path in ("/api/tuning/preview", "/api/tuning/rollout"):
             if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
                 return self.send_json(403, {"error": "当前操作员无调参权限"})

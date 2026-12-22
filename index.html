@@ -46,7 +46,7 @@
 .legacy-records summary,#rotation-board>p{font-size:13px;padding:12px 18px;margin:0;color:var(--muted)}
 .legacy-records summary,#rotation-board a{cursor:pointer;color:var(--blue)}
 #journal .head{flex-wrap:wrap;gap:10px}
-#journal .head>div{flex:1 1 420px}
+#journal .head>div{flex:1 1 auto;max-width:100%}
 #journal .table{min-width:800px}
 #event-rules .table{min-width:0}
 #event-rules>p{padding:10px 15px 13px;font-size:12px;line-height:1.6}
@@ -62,6 +62,19 @@
 #journal-body td{white-space:normal;overflow-wrap:anywhere;max-width:250px}
 #journal-body small{display:block;margin-top:4px;color:var(--muted)}
 #journal-body .event-date{display:block}
+#journal-body td.time{white-space:nowrap}
+#rest-board{padding:16px 20px;border-bottom:1px solid #8796ac44;background:color-mix(in srgb,var(--hub-primary) 4%,transparent)}
+#rest-board h3{font-size:15px;margin:0}
+#rest-board p,#rest-board small{color:var(--muted);font-size:13px;line-height:1.6;margin:4px 0 0;display:block}
+#rest-board #return-note:not(:empty){color:var(--hub-primary);font-weight:600;margin-top:10px}
+#rest-list{max-height:320px;overflow:auto}
+.rest-item{display:grid;grid-template-columns:minmax(145px,1fr) 1fr 1.2fr auto;gap:14px;align-items:center;
+  padding:12px 0;border-top:1px solid #8796ac44;font-size:14px;overflow-wrap:anywhere}
+.rest-item:first-child{margin-top:12px}
+.rest-item button{padding:8px 14px;font:inherit;color:var(--hub-primary);background:transparent;border:1px solid currentColor;border-radius:8px;cursor:pointer}
+.rest-item button:hover{color:var(--hub-primary-text);background:var(--hub-primary)}
+.rest-item button:disabled{opacity:.6;cursor:wait}
+@media(max-width:760px){.rest-item{grid-template-columns:1fr 1fr;gap:10px}.rest-item button{justify-self:end}}
 .pager{flex-wrap:wrap}
 </style><link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script></head><body><aside class="hub-nav">
   <div class="hub-brand"><span class="brand-mark" data-icon="pulse"></span>Sub2API</div>
@@ -95,7 +108,7 @@
 <section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
-<button class="tab" data-tab="journal">优先级调整日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules">
+<button class="tab" data-tab="journal">调参日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules">
 <div class="head"><div><h2>首字调度与 503 独立熔断</h2>
 <p>全部符合条件的账号按各自的请求独立判断，并发不变。约每 10 秒检查一次，开启静置移组后，首次同时命中状态码和完整过载文案即尝试移组。每次移组前逐模型核对备用容量。</p>
 <p>首字按同模型、服务档位和推理强度分开统计，取一小时内最近 10 条有效流式请求。至少 3 个其他账号共 30 条同类请求才作比较。</p></div></div>
@@ -111,12 +124,19 @@
 <section id="rotation-log"><div class="head"><div><h2>历史静置日志</h2><p>查看升级前的静置记录及后续恢复结果。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation"><div class="head"><div><h2>旧版待恢复</h2><p>升级前已离组的账号可按原记录提前恢复。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section>
 </details></section>
 <section id="journal" class="panel hidden">
-  <div class="head"><div><h2>优先级调整日志</h2>
-    <p>优先级数字越小越优先。待核对的目标值尚未确认生效。按操作时间倒序，从最近 5,000 条调参记录中筛选，不受时间轴影响。</p>
+  <div id="rest-board">
+    <h3>503 静置与恢复</h3>
+    <p id="rest-summary">正在读取当前静置记录…</p>
+    <div id="rest-list"></div>
+    <p id="return-note" role="status"></p>
+  </div>
+  <div class="head"><div><h2>调参操作记录</h2>
+    <p>按北京时间倒序显示最近 5,000 条调参记录，不受时间轴影响。仅记录本服务的操作，待核对的写入尚未确认生效。</p>
   </div>
     <select id="journal-kind" class="filter" aria-label="日志范围">
-      <option value="priority" selected>仅优先级调整</option>
-      <option value="all">全部调参记录</option>
+      <option value="all" selected>全部调参记录</option>
+      <option value="priority">仅优先级调整</option>
+      <option value="membership">移组与恢复</option>
     </select>
   </div>
   <div class="scroll"><table class="table">
@@ -282,6 +302,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
     (tuning.active ? '策略运行中' : '自动写入已暂停') :
     tuning.running === false ? '全局已暂停' : '自动调参未就绪'];
   if (ready && tuning.group_id) status.push('分组 '+tuning.group_id);
+  if (ready && !bound && !members.length && !tuning.checking) status.push('尚未开启，勾选规则后需核对名单并确认开启');
   if (tuning.member_count) status.push('已纳入 '+tuning.member_count+' 个账号');
   if (tuning.rules && tuning.member_count) status.push(ruleText(rules));
   if (!tuning.member_count && tuning.enabled) status.push('首字调档 · TPS 仅预警 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
@@ -401,7 +422,7 @@ async function postTuning(action, body, tuning) {
     }
   } catch (error) {
     scopePreview = null;
-    $('tuning-message').textContent = '操作未确认，请刷新核对。'+error.message;
+    $('tuning-message').textContent = (action === 'preview' ? '核对未通过，未开启策略。' : '操作未确认，请刷新核对。')+error.message;
   } finally {
     controlBusy = false;
     renderTuningStatus(state.tuning, state.rotation);
@@ -410,8 +431,61 @@ async function postTuning(action, body, tuning) {
 }
 
 let journalGeneration = 0, journalPage = 1;
+let returning = false;
+function beijingTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds >= 1e11) return '—';
+  return new Date((seconds+8*3600)*1000).toISOString().slice(0,19).replace('T',' ');
+}
+function restRow(row, now, paused) {
+  const labels = {removing:'移组待核对', returning:'回组待核对', waiting:'待复核，尚未移组', held:'人工暂挂'};
+  const minutes = Math.ceil((row.until-now)/60);
+  const remaining = minutes > 0 ? '剩余 '+Math.floor(minutes/60)+' 小时 '+minutes%60+' 分' : '已到期，等待回组';
+  const status = labels[row.phase] || (paused ? '已暂停自动回组' : remaining);
+  const action = row.return_ref && row.phase === 'resting' && state.tuning?.can_control
+    ? '<button type="button" data-return-id="'+esc(row.account_id)+'" data-return-ref="'+esc(row.return_ref)+
+      '" data-return-group="'+esc(row.group)+'"'+(returning?' disabled':'')+'>手动恢复</button>' : '';
+  return '<div class="rest-item"><div><b>'+esc(row.account_name || '账号')+'</b><small>#'+esc(row.account_id)+
+    (row.group ? ' · 原分组 '+esc(row.group) : '')+'</small></div><div>'+beijingTime(row.started_at || row.hit_at)+
+    '<small>'+(row.started_at?'确认移组':'命中 503')+'</small></div><div><b>'+status+'</b><small>'+
+    (row.until ? '计划回组 '+beijingTime(row.until) : '移组回读确认后开始计时')+'</small></div>'+action+'</div>';
+}
+function showRests(result) {
+  const rows = result.rests || [];
+  const paused = result.paused || state.tuning?.running === false;
+  const count = rows.filter(row => row.until).length;
+  $('rest-summary').textContent = (rows.length ? '已静置 '+count+' 个 · 待移组 '+(rows.length-count)+' 个 · 北京时间。' :
+    '当前没有可见的 503 静置记录。')+(paused ? ' 全局暂停中，自动移组和到期回组均暂停。' :
+    ' 确认移组后静置 72 小时，到期自动核对并恢复原组。');
+  $('rest-list').innerHTML = rows.map(row=>restRow(row,result.now,paused)).join('');
+}
+$('rest-list').onclick = async event => {
+  const button = event.target.closest('button[data-return-id]');
+  if (!button || returning || !state.tuning?.can_control) return;
+  const {returnId:id,returnRef:ref,returnGroup:group} = button.dataset;
+  if (!confirm('确认将账号 #'+id+' 立即恢复到原分组 '+group+'？恢复后可能立即接单。仅恢复分组，不修改优先级、并发或全局开关。')) return;
+  returning = button.disabled = true;
+  const note = $('return-note');
+  note.textContent = '正在核对原分组和账号状态…';
+  try {
+    const response = await opsPost('/api/tuning/return', {redirect:'manual',cache:'no-store',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:id,return_ref:ref})});
+    if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
+      ++statusGeneration;
+      clearDashboardAccess();
+      return;
+    }
+    const result = await response.json();
+    note.textContent = response.ok && result.restored && result.account_id === id
+      ? '账号 #'+id+' 已确认恢复到分组 '+group : result.error || '恢复结果未确认，请核对回执';
+  } catch {
+    note.textContent = '恢复结果未确认，请刷新核对回执，勿重复提交';
+  } finally {
+    returning = false;
+    if (state.tuning?.can_control) await loadJournal(1);
+  }
+};
 function journalRow(row, priorityOnly = false) {
-  const start = '<tr><td class="time">'+rotationTime(row.at)+'</td>';
+  const start = '<tr><td class="time">'+beijingTime(row.at).replace(' ','<br>')+'</td>';
   if (row.kind === 'hidden') return start+'<td colspan="'+(priorityOnly?5:6)+'" class="muted">账号当前不可见</td></tr>';
   if (row.rules && ['scope','rules','start'].includes(row.kind)) {
     const action = row.kind === 'start' ? '全量开启' : '修改策略开关';
@@ -431,18 +505,25 @@ function journalRow(row, priorityOnly = false) {
   const before = row.previous, after = row.target;
   const priority = after.priority < before.priority ? '优先级升级' : after.priority > before.priority ? '优先级降级' : '';
   const concurrency = priorityOnly ? '' : after.concurrency > before.concurrency ? '升并发' : after.concurrency < before.concurrency ? '降并发' : '';
-  const membership = row.kind === 'policy' ? ({remove:'移组静置', return:'恢复原分组'})[row.action] : '';
+  const breaker = ['503_exact_overload','upstream503'].includes(row.rest_kind) || /503/.test(row.reason || '');
+  const membership = row.kind === 'policy' ? ({remove:breaker?'503 移组静置':'移组静置',
+    return:row.manual?'手动恢复原分组':row.rest_kind==='verify'?'核验恢复原分组':'恢复原分组'})[row.action] : '';
   const action = [priority, concurrency, membership].filter(Boolean).join(' · ');
   const reason = {stable:'连续两窗稳定', reduce:'过载为主', severe:'高失败率且过载为主'};
   const restore = row.kind === 'restore';
-  const evidence = row.kind === 'policy' ? esc(row.reason)+(row.rest_until ? '<small>到期 '+time(row.rest_until)+'</small>' : '') : restore ? '试点分组指标恶化' : reason[row.decision] || '试点调参';
+  const evidence = row.kind === 'policy' ? esc(row.reason)+
+    (row.original_group ? '<small>原分组 '+esc(row.original_group)+'</small>' : '')+
+    (row.rest_until ? '<small>计划到期 '+beijingTime(row.rest_until)+'</small>' : '')+
+    (row.scheduled_return ? '<small>原计划回组 '+beijingTime(row.scheduled_return)+'</small>' : '')+
+    (row.manual && row.actor ? '<small>操作员 '+esc(row.actor)+'</small>' : '') : restore ? '试点分组指标恶化' : reason[row.decision] || '试点调参';
   const sample = row.sample;
   const total = sample ? sample.success + sample.failed : 0;
   const details = !restore && total ? '<small>近窗 '+esc(total)+' 次 · 失败 '+esc(sample.failed)+' · 503 过载 '+
     esc(sample.overloaded)+'</small><small>窗口截至 '+time(row.window)+'</small>' : '';
   const change = key => before[key] === after[key] ? text(before[key])+'（不变）' : text(before[key])+' → '+text(after[key]);
-  const result = row.verified_at ? '回读确认' : row.reviewed_at ? '未确认写入' : '<span class="warn">待核对</span>';
-  const review = row.reviewed_at ? '<small>人工已结案 '+esc(row.reviewer)+' '+time(row.reviewed_at)+'</small>' :
+  const result = row.verified_at ? (membership && row.action === 'return' ? '已恢复' : '回读确认')+
+    '<small>'+beijingTime(row.verified_at)+'</small>' : row.reviewed_at ? '未确认写入' : '<span class="warn">待核对</span>';
+  const review = row.reviewed_at ? '<small>人工已结案 '+esc(row.reviewer)+' '+beijingTime(row.reviewed_at)+'</small>' :
     row.review_reason ? '<small class="warn">'+esc(row.review_reason)+'</small>' : '';
   return start+'<td>'+text(row.account_name)+'<small>#'+text(row.account_id)+'</small></td><td>'+
     (restore ? '回滚 · ' : '')+action+'</td><td>'+change('priority')+(priorityOnly?'':'</td><td>'+change('concurrency'))+
@@ -451,12 +532,13 @@ function journalRow(row, priorityOnly = false) {
 async function loadJournal(page = journalPage) {
   if ($('journal').classList.contains('hidden')) return;
   const generation = ++journalGeneration;
-  const priorityOnly = $('journal-kind').value !== 'all';
+  const kind = $('journal-kind').value || 'all';
+  const priorityOnly = kind === 'priority';
   $('journal-concurrency').hidden = priorityOnly;
   $('journal-prev').disabled = $('journal-next').disabled = true;
   $('journal-info').textContent = '读取中…';
   try {
-    const response = await fetch('/api/tuning/logs?page='+page+(priorityOnly?'&kind=priority':''), {cache:'no-store', redirect:'manual'});
+    const response = await fetch('/api/tuning/logs?page='+page+(kind==='all'?'':'&kind='+kind), {cache:'no-store', redirect:'manual'});
     if (generation !== journalGeneration) return;
     if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
       ++statusGeneration;
@@ -466,12 +548,14 @@ async function loadJournal(page = journalPage) {
       document.querySelector('.wrap')?.classList.remove('loading');
       return;
     }
-    if (!response.ok) throw Error('暂时无法读取优先级调整日志，请刷新重试');
+    if (!response.ok) throw Error('暂时无法读取调参日志，请刷新重试');
     const result = await response.json();
     if (generation !== journalGeneration) return;
     journalPage = result.page;
+    showRests(result);
     const pages = Math.max(1, Math.ceil(result.total/pageSize));
-    const empty = priorityOnly ? '暂无优先级调整记录。可切换到“全部调参记录”查看其他操作。' : '暂无调参记录。';
+    const empty = priorityOnly ? '暂无优先级调整记录。可切换到“全部调参记录”查看其他操作。' :
+      kind === 'membership' ? '暂无移组或恢复记录。普通 503 不会触发移组。' : '暂无调参记录。';
     $('journal-body').innerHTML = result.rows.map(row=>journalRow(row,priorityOnly)).join('') ||
       '<tr><td colspan="'+(priorityOnly?6:7)+'" class="empty">'+empty+'</td></tr>';
     $('journal-info').textContent = '第 '+journalPage+' / '+pages+' 页 · 共 '+result.total+' 条';
@@ -480,6 +564,8 @@ async function loadJournal(page = journalPage) {
   } catch (error) {
     if (generation !== journalGeneration) return;
     $('journal-body').replaceChildren();
+    $('rest-list').replaceChildren();
+    $('rest-summary').textContent = '静置状态暂不可用，请刷新重试。';
     $('journal-info').textContent = error.message;
   }
 }
@@ -564,6 +650,9 @@ function clearDashboardAccess() {
   $('logs-page-info').textContent = '请重新登录后读取';
   ++journalGeneration;
   journalPage = 1;
+  $('rest-list').replaceChildren();
+  $('rest-summary').textContent = '请重新登录后读取';
+  $('return-note').textContent = '';
   $('journal-body').replaceChildren();
   $('journal-info').textContent = '请重新登录后读取';
   $('journal-prev').disabled = $('journal-next').disabled = true;
