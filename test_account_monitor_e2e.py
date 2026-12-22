@@ -103,6 +103,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def result(self, path, q):
         server = self.server
         stamp = datetime.now(timezone.utc)
+        midnight = stamp.astimezone(timezone(timedelta(hours=8))).replace(hour=0, minute=0, second=0, microsecond=0)
         def page(items):
             return {"items": items, "page": 1, "pages": 1, "total": len(items)}
 
@@ -150,19 +151,19 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return 403, {"error": PRIVATE_FIELD}
         if path == "usage":
             sample = {"account_id": 21, "input_tokens": 2, "cache_read_tokens": 8, "cache_creation_tokens": 0}
-            return 200, page([{**sample, "id": 200, "created_at": (stamp - timedelta(minutes=5)).isoformat()},
-                              {**sample, "id": 199, "created_at": (stamp - timedelta(hours=2)).isoformat(),
+            return 200, page([{**sample, "id": 200, "created_at": midnight.isoformat()},
+                              {**sample, "id": 199, "created_at": (midnight - timedelta(seconds=1)).isoformat(),
                                "input_tokens": 100, "cache_read_tokens": 0}])
         if path == "ops/requests" and "account_id" in q:
             start, end = [datetime.fromisoformat(q[k][0]) for k in ("start_time", "end_time")]
-            server.daily_windows.append((end - start).total_seconds())
+            server.daily_windows.append((start, end))
             if q.get("kind") != ["success"]:
                 return 400, {}
             return 200, {**page([]), "total": 3 if q["account_id"] == ["21"] else 0}
         if path == "ops/upstream-errors" and q.get("view") == ["all"]:
             return 200, page([{"id": 99}])
         if path == "ops/upstream-errors/99":
-            return 200, {"id": 99, "created_at": (stamp - timedelta(hours=18)).isoformat(),
+            return 200, {"id": 99, "created_at": midnight.isoformat(),
                          "account_id": 21, "upstream_status_code": 503,
                          "upstream_error_message": "server_is_overloaded",
                          "upstream_request_body": PRIVATE_FIELD}
@@ -564,16 +565,19 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertEqual(rows[21]["proxy_state"], "unknown")
             self.assertEqual(upstream.calls["proxies"], 0)
             self.assertEqual(rows[22]["status"], "调度停止")
-            self.assertEqual(rows[21]["cache_hit_rate_1h"], 80)
-            self.assertEqual(rows[21]["overload_503_rate_24h"], 25)
-            self.assertEqual(rows[21]["overload_503_sample_24h"], {"requests": 4, "overloaded": 1})
-            self.assertIsNone(rows[22]["overload_503_rate_24h"])
-            self.assertIsNone(rows[22]["cache_hit_rate_1h"])
+            self.assertEqual(rows[21]["cache_hit_rate_today"], 80)
+            self.assertEqual(rows[21]["overload_503_rate_today"], 25)
+            self.assertEqual(rows[21]["overload_503_sample_today"], {"requests": 4, "overloaded": 1})
+            self.assertIsNone(rows[22]["overload_503_rate_today"])
+            self.assertIsNone(rows[22]["cache_hit_rate_today"])
             for _ in range(3):
                 self.assertEqual(fetch(base + "/accounts", headers=IDENTITY)[0], 200)
                 again = json.loads(fetch(base + "/api/accounts", headers=IDENTITY)[2])
                 self.assertEqual(again["updated_at"], value["updated_at"])
-            self.assertEqual(upstream.daily_windows, [86400, 86400])
+            self.assertEqual(len(upstream.daily_windows), 2)
+            for start, end in upstream.daily_windows:
+                self.assertEqual(start, end.astimezone(timezone(timedelta(hours=8))).replace(
+                    hour=0, minute=0, second=0, microsecond=0))
             self.assertEqual(upstream.calls["ops/account-availability"], 1)
             self.assertFalse(upstream.write_log)
 
@@ -843,14 +847,14 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertTrue(saved["warning"])
                 self.assertEqual(len(upstream.write_log), 2)
 
-    def test_overload_off_does_not_collect_daily_but_keeps_hourly_cache(self):
+    def test_overload_off_keeps_daily_cache_without_collecting_overload(self):
         with running_monitor(overload=False) as (base, upstream):
             status, _, raw = fetch(base + "/api/accounts", headers=IDENTITY)
             self.assertEqual(status, 200, raw)
             snap = json.loads(raw)
             row = next(r for r in snap["accounts"] if r["id"] == 21)
-            self.assertEqual(row["cache_hit_rate_1h"], 80)
-            self.assertIsNone(row["overload_503_rate_24h"])
+            self.assertEqual(row["cache_hit_rate_today"], 80)
+            self.assertIsNone(row["overload_503_rate_today"])
             self.assertFalse(snap["overload_503_enabled"])
             self.assertFalse(snap["overload_503_pending"])
             self.assertEqual(upstream.daily_windows, [])

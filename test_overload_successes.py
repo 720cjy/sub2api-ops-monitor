@@ -9,12 +9,12 @@ from account_monitor import _DailyOverloadReader, _daily_overload, _overload_suc
 
 
 class OverloadSuccessTests(unittest.TestCase):
-    def test_counts_exact_24_hour_window_once_per_account(self):
+    def test_counts_since_beijing_midnight_once_per_account(self):
         end = datetime(2026, 12, 7, 0, 30, 5, 123000, tzinfo=timezone.utc)
 
         def get(opener, base, key, path, params, *, timeout):
             self.assertEqual(path, '/api/v1/admin/ops/requests')
-            self.assertEqual(params['start_time'], (end - timedelta(hours=24)).isoformat())
+            self.assertEqual(params['start_time'], '2026-12-07T00:00:00+08:00')
             self.assertEqual(params['end_time'], end.isoformat())
             self.assertEqual(params['kind'], 'success')
             self.assertEqual((params['page_size'], params['page']), (1, 1))
@@ -24,6 +24,14 @@ class OverloadSuccessTests(unittest.TestCase):
             counts = _overload_successes(None, 'https://example.test', '', end, [42, 43, 42])
         self.assertEqual(counts, {'42': 7051, '43': 0})
         self.assertEqual(fetch.call_count, 2)
+
+    def test_policy_still_uses_three_hours_across_beijing_midnight(self):
+        end = datetime.fromisoformat('2026-12-31T16:01:00+00:00')
+        def read(path, params):
+            self.assertEqual(params['start_time'], (end - timedelta(hours=3)).isoformat())
+            return {'total': 0, 'page': 1, 'page_size': params['page_size'], 'pages': 1, 'items': []}
+        self.assertEqual(_overload_successes(None, '', '', end, [1], read=read, hours=3), {'1': 0})
+        self.assertEqual(account_monitor._overload_failures(None, '', '', end, read=read, hours=3), {})
 
     def test_missing_total_is_not_zero_requests(self):
         with patch('account_monitor._get', return_value={'items': []}), self.assertRaises(ValueError):

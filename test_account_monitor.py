@@ -444,7 +444,7 @@ a.use(7, 'Alice', receipt['use_token'])
         self.assertEqual(row['proxy_state'], 'not_configured')
         self.assertNotIn('127.0.0.2', str(row))
 
-    def test_hourly_cache_rate_uses_weighted_tokens_across_midnight(self):
+    def test_cache_since_beijing_midnight_weights_tokens_across_utc_dates(self):
         def log(id, account, time, uncached, written, cached):
             return {'id': id, 'account_id': account, 'created_at': time, 'input_tokens': uncached,
                     'cache_creation_tokens': written, 'cache_read_tokens': cached}
@@ -456,9 +456,9 @@ a.use(7, 'Alice', receipt['use_token'])
             ]},
             {'pages': 4, 'items': [
                 repeated, log(6, 8, '2026-12-01T23:45:00Z', 100, 0, 0),
-                log(5, 7, '2026-12-01T23:30:00Z', 200, 0, 100),
-                log(4, 9, '2026-12-01T23:30:00Z', 0, 0, 0),
-                log(3, 7, '2026-12-01T23:29:59Z', 0, 0, 1000),
+                log(5, 7, '2026-12-01T16:00:00Z', 200, 0, 100),
+                log(4, 9, '2026-12-01T16:00:00Z', 0, 0, 0),
+                log(3, 7, '2026-12-01T15:59:59Z', 0, 0, 1000),
             ]},
         ]
         end = datetime(2026, 12, 2, 0, 30, tzinfo=timezone.utc)
@@ -470,7 +470,7 @@ a.use(7, 'Alice', receipt['use_token'])
         self.assertEqual(get.call_count, 2)
         params = get.call_args.args[4]
         self.assertEqual((params['start_date'], params['end_date'], params['timezone']),
-                         ('2026-12-01', '2026-12-02', 'UTC'))
+                         ('2026-12-02', '2026-12-02', 'Asia/Shanghai'))
         self.assertEqual(params['page_size'], 1000)
         self.assertEqual(params['exact_total'], 'false')
 
@@ -554,7 +554,7 @@ class OverloadRateTests(unittest.TestCase):
 
     def test_recovered_retries_use_attempt_account_time_and_error_message(self):
         end = datetime(2026, 12, 2, 0, 30, tzinfo=timezone.utc)
-        start = end - timedelta(hours=24)
+        start = datetime.fromisoformat('2026-12-02T00:00:00+08:00')
 
         def attempt(account, when, status, request, **fields):
             return {'account_id': account, 'at_unix_ms': int(when.timestamp() * 1000),
@@ -581,7 +581,7 @@ class OverloadRateTests(unittest.TestCase):
         def get(opener, base, key, path, params=None, **kwargs):
             if path == endpoint:
                 self.assertEqual((params['start_time'], params['end_time']),
-                                 ((window_end - timedelta(hours=24)).isoformat(), window_end.isoformat()))
+                                 (start.isoformat(), window_end.isoformat()))
                 self.assertEqual(params['view'], 'all')
                 self.assertNotIn('status_codes', params)
                 return {'items': rows, 'pages': 1, 'total': 2, 'page': 1, 'page_size': params['page_size']}
@@ -594,7 +594,7 @@ class OverloadRateTests(unittest.TestCase):
             self.assertEqual(failures, {'7': {'failed': 2, 'overloaded': 1}, '8': {'failed': 2, 'overloaded': 1}})
             window_end += timedelta(hours=1)
             later = account_monitor._overload_failures(None, 'https://example.test', 'unused', window_end)
-            self.assertEqual(later, {'9': {'failed': 1, 'overloaded': 1}})
+            self.assertEqual(later, {**failures, '9': {'failed': 1, 'overloaded': 1}})
             self.assertEqual(len(detail_reads), 2)
 
     def test_partial_cold_scan_retains_more_than_old_cache_and_only_reads_remaining(self):
@@ -652,20 +652,23 @@ class OverloadRateTests(unittest.TestCase):
         attempts = account_monitor._failed_attempts(dict(row, upstream_status_code=503), start, end.timestamp())
         self.assertEqual(len(attempts), 1)
         self.assertTrue(attempts[0][1])
+        with self.assertRaisesRegex(ValueError, '时区'):
+            account_monitor._failed_attempts(dict(row, upstream_status_code=503, created_at='2026-12-02T00:15:00'),
+                                             start, end.timestamp())
 
-    def mock_samples(self, *, failures=None, success_error=None, hourly_error=None, pending=None):
+    def mock_samples(self, *, failures=None, success_error=None, cache_error=None, pending=None):
         accounts = [{'id': id, 'status': 'active'} for id in (1, 2, 3, 4)]
         directory = {'/api/v1/admin/accounts': {'total': len(accounts), 'items': accounts},
                      '/api/v1/admin/proxies': {'items': [], 'total': 0},
                      '/api/v1/admin/ops/account-availability': {'account': {}}}
-        hourly = {str(id): {'requests': 1, 'input_tokens': 100, 'cache_read_tokens': 25} for id in (1, 2, 3, 4)}
+        cache = {str(id): {'requests': 1, 'input_tokens': 100, 'cache_read_tokens': 25} for id in (1, 2, 3, 4)}
         successes = {'1': 18, '2': 0, '3': 0, '4': 1}
         if failures is None:
             failures = {'1': {'failed': 2, 'overloaded': 1}, '2': {'failed': 2, 'overloaded': 2}}
         self.enterContext(patch('account_monitor._config', return_value=('https://example.test', 'unused')))
         self.enterContext(patch('account_monitor._opener'))
         self.enterContext(patch('account_monitor._get', side_effect=lambda op, base, key, path, *args, **kwargs: directory[path]))
-        self.enterContext(patch('account_monitor._cache_stats', return_value=hourly, side_effect=hourly_error))
+        self.enterContext(patch('account_monitor._cache_stats', return_value=cache, side_effect=cache_error))
         self.enterContext(patch('account_monitor._overload_successes', return_value=successes, side_effect=success_error))
         if isinstance(failures, Exception):
             self.enterContext(patch('account_monitor._overload_failures', side_effect=failures))
@@ -693,9 +696,9 @@ class OverloadRateTests(unittest.TestCase):
         for account, total, overloaded, rate in [(1, 20, 1, 5.0), (2, 2, 2, 100.0),
                                                  (3, 0, 0, None), (4, 1, 0, 0.0)]:
             with self.subTest(account=account):
-                self.assertEqual(rows[account]['overload_503_sample_24h'], {'requests': total, 'overloaded': overloaded})
-                self.assertEqual(rows[account]['overload_503_rate_24h'], rate)
-                self.assertEqual(rows[account]['cache_hit_rate_1h'], 25.0)
+                self.assertEqual(rows[account]['overload_503_sample_today'], {'requests': total, 'overloaded': overloaded})
+                self.assertEqual(rows[account]['overload_503_rate_today'], rate)
+                self.assertEqual(rows[account]['cache_hit_rate_today'], 25.0)
 
     def test_pending_poll_reuses_job_then_atomically_publishes_completed_rows(self):
         future = Future()
@@ -711,12 +714,25 @@ class OverloadRateTests(unittest.TestCase):
         completed = snapshot()
         self.assertFalse(completed['overload_503_pending'])
         self.assertEqual(completed['updated_at'], refreshed['updated_at'])
-        self.assertEqual(completed['accounts'][0]['overload_503_rate_24h'], 5.0)
-        self.assertEqual(completed['accounts'][0]['cache_hit_rate_1h'], 25.0)
+        self.assertEqual(completed['accounts'][0]['overload_503_rate_today'], 5.0)
+        self.assertEqual(completed['accounts'][0]['cache_hit_rate_today'], 25.0)
         self.assertTrue(refreshed['overload_503_pending'])
-        self.assertIsNone(refreshed['accounts'][0]['overload_503_rate_24h'])
+        self.assertIsNone(refreshed['accounts'][0]['overload_503_rate_today'])
         self.assertIs(snapshot(), completed)
         submit.assert_called_once()
+
+    def test_running_overload_scan_does_not_carry_over_at_beijing_midnight(self):
+        old, new = Future(), Future()
+        old.set_running_or_notify_cancel()
+        end = datetime.fromisoformat('2026-12-31T15:59:59+00:00')
+        with patch.object(account_monitor._daily_pool, 'submit', side_effect=[old, new]) as submit:
+            for offset in (0, 1, 2):
+                account_monitor._start_daily_overload(None, 'https://example.test', 'unused',
+                                                      end + timedelta(seconds=offset), [{'id': 7}])
+        self.assertEqual(submit.call_count, 2)
+        old.set_result((end.isoformat(), {7: {'requests': 1, 'overloaded': 1}}))
+        self.assertIs(account_monitor._daily_future, new)
+        self.assertTrue(account_monitor._finish_daily_overload({'overload_503_pending': True})['overload_503_pending'])
 
     def test_error_sampling_failure_keeps_account_usage_without_inventing_zero(self):
         self.mock_samples(failures=TimeoutError('mock upstream timeout'))
@@ -725,27 +741,27 @@ class OverloadRateTests(unittest.TestCase):
         self.assertTrue(data['warning'])
         self.assertFalse(data['overload_503_pending'])
         for row in data['accounts']:
-            self.assertEqual(row['cache_hit_rate_1h'], 25.0)
-            self.assertIsNone(row['overload_503_sample_24h'])
-            self.assertIsNone(row['overload_503_rate_24h'])
+            self.assertEqual(row['cache_hit_rate_today'], 25.0)
+            self.assertIsNone(row['overload_503_sample_today'])
+            self.assertIsNone(row['overload_503_rate_today'])
 
     def test_missing_daily_successes_do_not_turn_failures_into_a_hundred_percent_rate(self):
         self.mock_samples(success_error=TimeoutError('mock day total timeout'))
         with self.assertLogs(level='WARNING'):
             data = snapshot()
         for row in data['accounts']:
-            self.assertEqual(row['cache_hit_rate_1h'], 25.0)
-            self.assertIsNone(row['overload_503_sample_24h'])
-            self.assertIsNone(row['overload_503_rate_24h'])
+            self.assertEqual(row['cache_hit_rate_today'], 25.0)
+            self.assertIsNone(row['overload_503_sample_today'])
+            self.assertIsNone(row['overload_503_rate_today'])
 
-    def test_failing_hourly_cache_sample_preserves_daily_overload_statistics(self):
-        self.mock_samples(hourly_error=TimeoutError('mock hourly timeout'))
+    def test_failing_daily_cache_sample_preserves_daily_overload_statistics(self):
+        self.mock_samples(cache_error=TimeoutError('mock cache timeout'))
         with self.assertLogs(level='WARNING'):
             data = snapshot()
         self.assertTrue(data['warning'])
-        self.assertIsNone(data['accounts'][0]['cache_sample_1h'])
-        self.assertIsNone(data['accounts'][0]['cache_hit_rate_1h'])
-        self.assertEqual(data['accounts'][0]['overload_503_rate_24h'], 5.0)
+        self.assertIsNone(data['accounts'][0]['cache_sample_today'])
+        self.assertIsNone(data['accounts'][0]['cache_hit_rate_today'])
+        self.assertEqual(data['accounts'][0]['overload_503_rate_today'], 5.0)
 
 
 class AccountSnapshotTests(unittest.TestCase):
@@ -755,7 +771,7 @@ class AccountSnapshotTests(unittest.TestCase):
         self.enterContext(patch('account_monitor._retry_after', 0))
         self.enterContext(patch('account_monitor._changes_during_refresh', {}))
         self.row = {'id': 3, 'status': '正常', 'status_category': 'normal', 'healthy': True, 'schedulable': True}
-        self.result = {'accounts': [self.row], 'total': 1, 'updated_at': datetime.now(timezone.utc).isoformat()}
+        self.result = {'accounts': [self.row], 'total': 1, 'updated_at': '2026-12-02T02:00:00+00:00'}
         self.clock = self.enterContext(patch('account_monitor.time.monotonic', return_value=1000))
         self.wall = self.enterContext(patch('account_monitor.time.time',
                                              return_value=datetime.fromisoformat(self.result['updated_at']).timestamp()))
@@ -775,9 +791,43 @@ class AccountSnapshotTests(unittest.TestCase):
         snapshot()
         self.assertEqual(self.collect.call_count, 3)
 
+    def test_midnight_invalidates_even_recent_snapshot_and_masks_both_metrics_during_retries(self):
+        stamp = '2026-12-31T15:59:59+00:00'
+        self.result.update(updated_at=stamp, cache_sampled_at=stamp, overload_503_sampled_at=stamp)
+        self.row.update(cache_sample_today={'requests': 3}, cache_hit_rate_today=75,
+                        overload_503_sample_today={'requests': 3}, overload_503_rate_today=0)
+        self.wall.return_value = datetime.fromisoformat(stamp).timestamp()
+        first = snapshot()
+        self.wall.return_value += 1
+        self.collect.side_effect = TimeoutError()
+        with self.assertLogs(level='WARNING'):
+            stale = snapshot()
+        self.assertTrue(stale['stale'])
+        self.assertIn('北京时间', stale['warning'])
+        self.assertEqual(stale['accounts'][0]['id'], 3)
+        self.assertIsNone(stale['cache_sampled_at'])
+        self.assertIsNone(stale['overload_503_sampled_at'])
+        for field in ('cache_hit_rate_today', 'cache_sample_today', 'overload_503_rate_today', 'overload_503_sample_today'):
+            self.assertIsNone(stale['accounts'][0][field])
+        self.assertEqual(first['accounts'][0]['cache_hit_rate_today'], 75)
+        self.assertEqual(snapshot(force=True), stale)
+        self.assertEqual(self.collect.call_count, 2)
+        self.clock.return_value += 60
+        self.collect.side_effect = None
+        self.collect.return_value = dict(self.result, updated_at='2026-12-31T16:00:00+00:00', accounts=[])
+        self.assertEqual(snapshot()['accounts'], [])
+
+    def test_collection_started_yesterday_cannot_publish_old_rates(self):
+        self.row.update(cache_hit_rate_today=87, overload_503_rate_today=6)
+        self.result['updated_at'] = '2026-12-01T15:59:59+00:00'
+        stale = snapshot()
+        self.assertIsNone(stale['accounts'][0]['cache_hit_rate_today'])
+        self.assertIsNone(stale['accounts'][0]['overload_503_rate_today'])
+        self.assertTrue(stale['stale'])
+
     def test_concurrent_refresh_preserves_confirmed_account_change_and_metrics(self):
         started, release = Event(), Event()
-        self.row['cache_hit_rate_1h'] = 75.0
+        self.row['cache_hit_rate_today'] = 75.0
         snapshot()
         self.clock.return_value += 61
 
@@ -801,7 +851,7 @@ class AccountSnapshotTests(unittest.TestCase):
                 release.set()
             updated = pending.result(timeout=2)['accounts'][0]
         self.assertFalse(updated['schedulable'])
-        self.assertEqual(updated['cache_hit_rate_1h'], 75.0)
+        self.assertEqual(updated['cache_hit_rate_today'], 75.0)
         self.assertIsNotNone(snapshot()['accounts'][0]['schedulable'])
         self.assertEqual(self.collect.call_count, 2)
         enabled = account_monitor.update_account({'id': 3, 'schedulable': True, 'status': 'active'})
@@ -833,13 +883,13 @@ class AccountSnapshotTests(unittest.TestCase):
         self.collect.assert_called_once()
 
     def test_unknown_readback_deactivates_cached_control_until_verified(self):
-        self.row['cache_hit_rate_1h'] = 72.0
+        self.row['cache_hit_rate_today'] = 72.0
         snapshot()
         self.assertIsNone(account_monitor.mark_schedule_unknown(3)['schedulable'])
         row = snapshot()['accounts'][0]
         self.assertIsNone(row['schedulable'])
         self.assertFalse(row['healthy'])
-        self.assertEqual(row['cache_hit_rate_1h'], 72.0)
+        self.assertEqual(row['cache_hit_rate_today'], 72.0)
         raw = {'id': 3, 'schedulable': True, 'status': 'active'}
         self.assertEqual(account_monitor.update_account(raw, {'is_rate_limited': True})['status'], '429 / 限流')
         self.assertEqual(account_monitor.update_account(raw, {'is_available': True})['status'], '正常')
