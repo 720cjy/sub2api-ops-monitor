@@ -300,7 +300,10 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         planned, _, _ = advance(node, 1, (), end, score, adjust=adjust)
         checkpoint(tuner, state, aid, planned, "")
         return ""
-    before = backend.inspect(aid, groups, resting)
+    if not resting and state.get("pilot", {}).get("auto_enroll"):
+        before = backend.inspect(aid, groups, candidate=True)
+    else:
+        before = backend.inspect(aid, groups, resting)
     if before is None:
         return "授权、分组或调度状态变化"
     priority = before["priority"]

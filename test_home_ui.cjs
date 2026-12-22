@@ -145,7 +145,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.doesNotMatch(html, /移组 1 小时|24 小时内再报|最多静置一个/);
   assert.doesNotMatch(html, /选择试点账号|核验移组恢复|缩回单账号|纳入下一批/);
   const policy = {enabled:true,policy:'ttft_503',running:false,can_control:true,
-    group_id:19,version:0,key_ref:'writer',all_group:true,members:[],rules:{ttft:true,breaker:true}};
+    group_id:19,version:0,key_ref:'writer',all_group:true,can_follow:true,members:[],rules:{ttft:true,breaker:true}};
   context.policy = policy;
   context.roster = Array.from({length:46}, (_,i) => 11+i);
   context.confirm = () => true;
@@ -161,13 +161,14 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('scope-options').hidden, false);
   assert.match(get('scope-excluded').textContent, /排除 1 个.*#77/);
   assert.match(get('scope-eligible').textContent, /符合条件 46 个.*#56/);
+  assert.match(get('scope-start').textContent,/新增投产账号自动加入/);
   get('rule-breaker').checked=false;
   get('rule-breaker').onchange();
   vm.runInContext('renderTuningStatus(policy)',context);
   assert.equal(get('rule-breaker').checked, false);
   get('scope-start').onclick();
   assert.deepEqual(posts.pop(), ['start',{group_id:19,version:0,key_ref:'writer',members:context.roster,
-    rules:{ttft:true,breaker:false}}]);
+    rules:{ttft:true,breaker:false},auto_enroll:true}]);
   vm.runInContext('state.tuning={...policy,version:1,members:roster,member_count:46,running:true,active:true,confirmed_at:2}; renderTuningStatus(state.tuning)',context);
   assert.equal(get('scope-options').hidden, true);
   assert.equal(get('scope-preview').disabled, true);
@@ -185,6 +186,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('scope-members').textContent, '');
   assert.match(logRow(4,4,{kind:'scope',action:'rules',group:19,rules:policy.rules}),/修改策略开关.*503 静置移组开/);
   assert.match(logRow(4,4,{kind:'scope',count:2,members:[11,12]}), /保存名单.*#11、#12/);
+  assert.match(logRow(4,4,{kind:'scope',action:'sync',group:19,count:45,added:[77],removed:[12]}),
+    /自动同步投产名单.*当前 45 个.*新增 #77.*退出调参 #12/);
   assert.match(logRow(4, 4, {kind:'policy', action:'remove', reason:'<alert>', rest_until:1}),
     /移组静置.*&lt;alert&gt;.*到期/);
   assert.match(logRow(4, 4, {kind:'policy', action:'return', reason:'已恢复'}), /恢复原分组/);

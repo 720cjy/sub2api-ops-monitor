@@ -2622,9 +2622,10 @@ def manual_return(aid, ref, actor):
         return result
 
 
-def group_candidates(client, group):
-    """Only enumerate the restricted writer's directory. Never use a clipped page as a roster."""
+def group_candidates(client, group, *, operating=False):
+    """Never use a clipped directory as a roster. Filter only after counting each ID."""
     seen = set()
+    live = set()
     total = None
     for page in range(1, MAX_API_PAGES + 1):
         result = client.get("/api/v1/admin/accounts", {
@@ -2637,23 +2638,60 @@ def group_candidates(client, group):
                 or not isinstance(items, list) or (not items and total)):
             raise APIError("分组目录不完整")
         for item in items:
-            aid = item.get("id")
+            aid = item.get("id") if isinstance(item, dict) else None
             if not account_policy.positive(aid) or aid in seen or group not in group_ids_for(item):
                 raise APIError("分组目录发生变化")
             seen.add(aid)
+            if operating:
+                if not isinstance(item.get("status"), str) or type(item.get("schedulable")) is not bool:
+                    raise ScopeReadError("分组目录缺少账号状态或调度标记，未变更名单")
+                if item["status"] == "active" and item["schedulable"]:
+                    live.add(aid)
         if len(seen) == total:
-            return sorted(seen)
+            if meta.get("pages", page) > page:
+                raise APIError("分组目录页数不一致")
+            return sorted(live if operating else seen)
         if len(seen) > total or page >= meta.get("pages", MAX_API_PAGES):
             break
     raise APIError("分组目录未读完")
 
 
 scope_slots = threading.BoundedSemaphore(1)
+ROSTER_INTERVAL = 60
+roster_status = {}
+roster_wakeup = threading.Event()
 
 
-def full_scope(group, version, actor, key_ref, requested=None, rules=None):
+def production_candidates(backend, group):
+    """Compare IDs only. Never expose or enroll an account hidden from the restricted writer."""
+    source = "调参身份"
+    try:
+        scoped = group_candidates(backend.client, group, operating=True)
+        source = "完整成员"
+        full = group_candidates(backend.membership_reader, group, operating=True)
+    except APIError as exc:
+        code = f"（HTTP {exc.status}）" if type(exc.status) is int else ""
+        raise ScopeReadError(f"{source}分组目录读取失败{code}，未变更名单") from None
+    if scoped != full:
+        raise ScopeReadError("调参身份与完整成员读取到的投产名单不一致，请核对权限或稍后重试")
+    if any(i >= 2**53 for i in scoped):
+        raise ScopeReadError("名单含浏览器无法准确表示的账号 ID，未变更名单")
+    return scoped
+
+
+def eligible_subset(backend, group, candidates, holds):
+    def check(aid):
+        return aid not in holds and eligible_member(backend, aid, group)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [aid for aid, ok in zip(candidates, pool.map(check, candidates)) if ok]
+
+
+def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, auto_enroll=False):
     """Preview or atomically start the exact current eligible set. No account mutations."""
-    global tuning_status
+    global tuning_status, roster_status
+    if auto_enroll and (not TUNING_ALL or not can_return_account(actor)):
+        return "新增投产账号自动纳入需要整组授权及具名操作员", {}
 
     def ready(state):
         return (TUNING_GROUPS == {group} and key_ref and key_ref == writer_ref()
@@ -2669,16 +2707,12 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None):
         store.rotation.ensure_storage()
         revision = store.rotation.schedule_revision, store.rotation.file_signature
     backend = EventBackend()
-    candidates = group_candidates(backend.client, group) if TUNING_ALL else sorted(TUNING_ACCOUNTS)
+    candidates = production_candidates(backend, group) if TUNING_ALL else sorted(TUNING_ACCOUNTS)
     if any(i >= 2**53 for i in candidates):
         return "名单含浏览器无法准确表示的账号 ID，未开启", {}
 
-    def check(aid):
-        return aid not in state["holds"] and eligible_member(backend, aid, group)
-
     # Fail the whole preview on a read failure. Never silently shrink a requested rollout.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        allowed = [aid for aid, ok in zip(candidates, pool.map(check, candidates)) if ok]
+    allowed = eligible_subset(backend, group, candidates, state["holds"])
     if requested is not None:
         if (not allowed or requested != allowed or not all(account_policy.positive(i) for i in requested)):
             return "可用名单已变化或没有符合条件的账号，请重新核对全部账号", {}
@@ -2705,10 +2739,92 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None):
                 summary.pop(field, None)
         event = dict(kind="start", at=stamp, actor=redact_text(actor), group=group, members=allowed,
                      count=len(allowed), version=version+1, rules=rules)
+        if auto_enroll:
+            live["pilot"].update(auto_enroll=True, approved_by=actor)
+            event["auto_enroll"] = True
         account_tuner.save(live, event=(secrets.token_hex(16), event))
+        roster_status = {"checked": stamp, "operating": len(candidates), "excluded": len(candidates)-len(allowed)}
         tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样"}
         tuning_wakeup.set()
         return "", {}
+
+
+def follows_group(pilot):
+    """A configuration change alone must never expand an old snapshot or a pilot."""
+    return bool(pilot.get("auto_enroll") is True and TUNING_ALL and pilot.get("confirmed_at")
+                and not pilot.get("checking") and can_return_account(pilot.get("approved_by"))
+                and TUNING_GROUPS == {pilot.get("group")} and writer_ref() and pilot.get("writer") == writer_ref()
+                and (selected_accounts(pilot) or (pilot.get("members") == [] and "id" not in pilot)))
+
+
+def protected_members(state):
+    # A removed account disappears from the directory until its return is confirmed.
+    return {int(k) for k, node in state["event_policy"].items() if "rest" in node or "intent" in node}
+
+
+def sync_roster():
+    """Only the roster changes here. Do not serialize the recovery loop behind network I/O."""
+    global roster_status
+    with tuning_write_lock, store.rotation.lock:
+        state = account_tuner.read()
+        pilot = state.get("pilot", {})
+        if state.get("paused") is not False or state["trial"] or not follows_group(pilot):
+            return
+        version = state["control_version"]
+        group = pilot["group"]
+        previous = set(selected_accounts(pilot))
+        protected = protected_members(state)
+        if not protected <= previous:
+            raise ScopeReadError("存在名单外的静置或回执，请人工核对")
+        store.rotation.ensure_storage()
+        revision = store.rotation.schedule_revision, store.rotation.file_signature
+
+    backend = EventBackend()
+    operating = set(production_candidates(backend, group))
+    # Retained members still pass live detail and capacity checks immediately before writes.
+    added = eligible_subset(backend, group, sorted(operating - previous), state["holds"])
+    members = sorted((previous & operating) | protected | set(added))
+    removed = sorted(previous - set(members))
+    with tuning_write_lock, store.rotation.lock:
+        live = account_tuner.read()
+        store.rotation.ensure_storage()
+        if (live.get("paused") is not False or live.get("control_version") != version or live["trial"]
+                or live.get("pilot") != pilot or not follows_group(pilot) or live["holds"] != state["holds"]
+                or protected_members(live) != protected
+                or revision != (store.rotation.schedule_revision, store.rotation.file_signature)):
+            return
+        stamp = time.time()
+        if added or removed:
+            for aid in removed:
+                del live["event_policy"][str(aid)]
+            for aid in added:
+                # No sample, queued signal or cursor from before enrollment is actionable.
+                account_policy.stage(live, aid, account_policy.fresh(stamp), "已自动纳入投产名单")
+            bound = live["pilot"]
+            bound["members"] = members
+            if members:
+                bound["id"] = members[0]
+            else:
+                bound.pop("id", None)
+            live["control_version"] = version + 1
+            event = dict(kind="scope", action="sync", actor="系统自动同步", group=group, at=stamp,
+                         version=version+1, count=len(members), members=members, added=added, removed=removed)
+            account_tuner.save(live, event=(secrets.token_hex(16), event))
+            tuning_wakeup.set()
+        roster_status = dict(checked=stamp, operating=len(operating), excluded=len(operating-set(members)))
+
+
+def roster_loop():
+    global roster_status
+    while True:
+        roster_wakeup.clear()
+        try:
+            sync_roster()
+        except (RuntimeError, *account_monitor.CARD_STORE_ERRORS, KeyError, ValueError, TypeError,
+                AttributeError, EOFError, HTTPException) as exc:
+            reason = str(exc) if isinstance(exc, ScopeReadError) else "投产名单同步失败，保留原名单，下轮重试"
+            roster_status = {**roster_status, "error": reason}
+        roster_wakeup.wait(ROSTER_INTERVAL)
 
 
 def change_rules(group, version, actor, key_ref, members, rules):
@@ -2719,9 +2835,9 @@ def change_rules(group, version, actor, key_ref, members, rules):
         pilot = state.get("pilot", {})
         if (state.get("control_version", 0) != version or not scope_confirmed(pilot)
                 or pilot.get("checking") or group != pilot.get("group") or key_ref != writer_ref()
-                or not members or not all(account_policy.positive(i) for i in members)
+                or not all(account_policy.positive(i) for i in members)
                 or tuple(members) != selected_accounts(pilot) or not set(members) <= registered_accounts(state)
-                or not pilot_matches(pilot, members[0])):
+                or not (pilot_matches(pilot, members[0]) if members else follows_group(pilot))):
             return "策略、名单或授权已变化，请刷新后重试"
         previous = policy_flags(state)
         if rules == previous:
@@ -2907,7 +3023,7 @@ def change_scheduler(running, version, actor):
 
 
 def change_tuning(running, version, actor, aid, members=None):
-    global tuning_status
+    global tuning_status, roster_status
     with tuning_write_lock:
         state = account_tuner.read()
         pilot = state.get("pilot", {})
@@ -2922,7 +3038,8 @@ def change_tuning(running, version, actor, aid, members=None):
                      or tuple(members) != ids)):
                 return "须确认当前完整名单，刷新后重试"
             keys = {str(i) for i in ids}
-            if (not ids or not pilot_matches(pilot, ids[0]) or not set(ids) <= registered_accounts(state)
+            if (not (pilot_matches(pilot, ids[0]) if ids else follows_group(pilot)) or not set(ids) <= registered_accounts(state)
+                    or (pilot.get("auto_enroll") and not follows_group(pilot))
                     or state["trial"] or (aid is not None and set(ids).intersection(state["holds"]))
                     or any(k not in keys and ("intent" in v or "rest" in v)
                            for k, v in state.get("event_policy", {}).items())):
@@ -2932,13 +3049,16 @@ def change_tuning(running, version, actor, aid, members=None):
                 node = state["event_policy"][str(member)]
                 if "intent" in node:
                     return "请先核对未确认操作"
-                if "rest" not in node and member not in state["holds"]:
+                if not follows_group(pilot) and "rest" not in node and member not in state["holds"]:
                     with store.rotation.lock:
                         before = backend.inspect(member, TUNING_GROUPS)
                     if not before or before["groups"] != [pilot["group"]]:
                         return "账号状态或分组已变化"
         if not account_tuner.set_running(running, version, redact_text(actor), reset_events=True):
             return "开关状态已变化，请刷新后核对"
+        if running and follows_group(pilot):
+            roster_status = {}
+            roster_wakeup.set()
         tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样" if running else "已暂停"}
         tuning_wakeup.set()
         return ""
@@ -2956,6 +3076,8 @@ def event_cycle(stamp):
             if state.get("paused", False):
                 return "已暂停，可核对全部账号"
             return "调参任务待命，自动写入已暂停，可核对全部账号"
+        if follows_group(pilot) and not pilot["members"]:
+            return "暂无投产账号，等待自动纳入"
         if not any(pilot_matches(pilot, member) for member in selected_accounts(pilot)):
             return "调参授权变化，停止写入"
         if state["trial"]:
@@ -2993,7 +3115,7 @@ def event_cycle(stamp):
                 backend.excluded_backups = excluded_backups
                 return account_policy.process(account_tuner, live, backend, member, events,
                                               end, TUNING_GROUPS, score=score)
-            except (APIError, CapacityDeferred):
+            except (APIError, CapacityDeferred, ScopeReadError):
                 return "账号读写未确认，检查权限及待核对记录"
 
     # Always complete recoveries first. A broken usage endpoint must not strand a resting account.
@@ -3001,6 +3123,10 @@ def event_cycle(stamp):
     for member in pending:
         error = evaluate(member, ())
         waiting = waiting or error
+    if pilot.get("auto_enroll") and not follows_group(pilot):
+        return "整组授权已变化，停止新调参，请核对"
+    if pilot.get("auto_enroll") and not roster_status.get("checked"):
+        return waiting or "等待核对全组投产名单"
     if missing:
         return waiting or "登记范围变化，停止新调参"
     cursors = {}
@@ -3088,7 +3214,8 @@ def tuning_controls(actor):
     running = not state.get("paused", False)
     ids = selected_accounts(pilot)
     compatible = all(state.get("event_policy", {}).get(str(i), {}).get("policy") == TUNING_POLICY for i in ids)
-    valid = bool(ids and pilot_matches(pilot, ids[0]) and set(ids) <= registered_accounts(state))
+    valid = (follows_group(pilot) if pilot.get("auto_enroll") else
+             bool(ids and pilot_matches(pilot, ids[0]) and set(ids) <= registered_accounts(state)))
     active = running and compatible and scope_confirmed(pilot) and valid
     info = {"running": running, "active": active, "version": state.get("control_version", 0),
             "rules": policy_flags(state), "member_count": len(ids),
@@ -3097,6 +3224,8 @@ def tuning_controls(actor):
         group = next(iter(TUNING_GROUPS)) if len(TUNING_GROUPS) == 1 else None
         info.update(pilot_id=None if pilot.get("confirmed_at") else pilot.get("id"), group_id=group,
                     can_verify=bool(group and writer_ref() and not TUNING_ALL),
+                    can_follow=bool(group and TUNING_ALL and writer_ref() and can_return_account(actor)),
+                    auto_enroll=follows_group(pilot), roster=roster_status if follows_group(pilot) else {},
                     members=list(ids), registered=None if TUNING_ALL else len(TUNING_ACCOUNTS),
                     all_group=TUNING_ALL, confirmed_at=pilot.get("confirmed_at") if valid else None,
                     checking=bool(pilot.get("checking")),
@@ -3756,8 +3885,9 @@ class Handler(BaseHTTPRequestHandler):
                     row.pop("actor", None)
                     row.pop("reviewer", None)
                     row.pop("original_group", None)
-                if not authorized or any(str(i) not in names for i in row.get("members", [])):
-                    row.pop("members", None)
+                for field in ("members", "added", "removed"):
+                    if not authorized or any(str(i) not in names for i in row.get(field, [])):
+                        row.pop(field, None)
                 if "account_id" not in row:
                     continue
                 if row["account_id"] in names:
@@ -3866,6 +3996,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.read_write_payload()
             action = parsed.path.rsplit("/", 1)[1]
             fields = {"group_id", "version", "key_ref"}
+            if action == "start" and TUNING_ALL:
+                fields.add("auto_enroll")
             if action != "preview":
                 fields.update(("members", "rules"))
             rules = payload.get("rules")
@@ -3874,7 +4006,9 @@ class Handler(BaseHTTPRequestHandler):
                     or type(payload.get("version")) is not int or payload["version"] < 0
                     or not isinstance(payload.get("key_ref"), str) or not payload["key_ref"]
                     or (action != "preview" and (
-                        not isinstance(members, list) or not members or not all(account_policy.positive(i) for i in members)
+                        not isinstance(members, list) or (action == "start" and not members)
+                        or ("auto_enroll" in fields and payload.get("auto_enroll") is not True)
+                        or not all(account_policy.positive(i) for i in members)
                         or members != sorted(set(members)) or not isinstance(rules, dict)
                         or set(rules) != {"ttft", "breaker"} or any(type(v) is not bool for v in rules.values())))):
                 return self.send_json(400, {"error": "请核对分组、开关、授权标识和完整名单"})
@@ -3886,7 +4020,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not scope_slots.acquire(blocking=False):
                         return self.send_json(409, {"error": "正在核对账号，请稍后刷新"})
                     try:
-                        error, result = full_scope(*args)
+                        error, result = full_scope(*args, auto_enroll=payload.get("auto_enroll", False))
                     finally:
                         scope_slots.release()
                 if error:
@@ -4084,5 +4218,7 @@ if __name__ == "__main__":
                 threading.Thread(target=quality_load_loop, daemon=True, name="quality-load").start()
             if TUNING_ENABLED:
                 threading.Thread(target=tuning_loop, daemon=True, name="account-tuning").start()
+                if TUNING_ALL and TUNING_READY:
+                    threading.Thread(target=roster_loop, daemon=True, name="tuning-roster").start()
             print(f"Sub2API ops monitor listening on {BIND_HOST}:{PORT}", flush=True)
             server.serve_forever()

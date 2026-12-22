@@ -719,6 +719,138 @@ class Integration(unittest.TestCase):
         self.assertFalse(app.change_rules(19, self.tuner.read()["control_version"], "operator",
                                           app.writer_ref(), sorted(self.permitted), dict(ttft=ttft, breaker=breaker)))
 
+    def start_group(self, count=45):
+        self.clear_pilot()
+        self.enterContext(patch.object(app.time, "time", side_effect=lambda: self.tm))
+        self.enterContext(patch.multiple(app, TUNING_ALL=True, TUNING_ACCOUNTS=frozenset(),
+                                         roster_status={}, roster_wakeup=app.threading.Event()))
+        self.permitted = set(range(1, count+2))
+        self.rows = {aid:dict(self.original,id=aid) for aid in range(1,count+1)}
+        self.enterContext(patch.object(app, "group_candidates",
+            side_effect=lambda client, group, **kw: sorted(i for i,r in self.rows.items()
+                        if group in r["group_ids"] and r["schedulable"] and r["status"]=="active")))
+        ids = sorted(self.rows)
+        args = (19,0,"operator",app.writer_ref())
+        self.assertEqual(app.full_scope(*args)[1]["eligible"],ids)
+        self.assertEqual(app.full_scope(*args,ids,dict(ttft=True,breaker=True),auto_enroll=True),("",{}))
+        self.assertFalse(self.writes)
+
+    def test_follow_group_45_new_member_only_uses_new_samples_and_preserves_rules(self):
+        self.start_group()
+        ids = list(range(1,46))
+        self.assertFalse(app.change_rules(19,1,"operator",app.writer_ref(),ids,dict(ttft=False,breaker=True)))
+        self.tm += 60
+        self.rows[46] = dict(self.original,id=46)
+        app.sync_roster()
+        app.sync_roster()
+        status = app.tuning_controls("operator")
+        self.assertEqual(status["members"],ids+[46])
+        self.assertEqual(status["version"],3)
+        self.assertEqual(status["rules"],dict(ttft=False,breaker=True))
+        self.assertTrue(status["auto_enroll"])
+        self.assertTrue(app.change_rules(19,2,"operator",app.writer_ref(),ids,dict(ttft=True,breaker=True)))
+        self.assertEqual(self.tuner.journal(1)["rows"][0]["added"],[46])
+        self.assertEqual(self.tuner.read()["event_policy"]["46"]["since"],self.tm)
+        self.samples = {46:[ev(self.tm-1)]}
+        self.tm += 10
+        app.tuning_cycle(self.tm)
+        self.assertFalse(self.writes)
+        self.samples = {46:[ev(self.tm+1)]}
+        self.tm += 10
+        app.tuning_cycle(self.tm)
+        self.assertEqual(self.rows[46]["group_ids"],[])
+        app.sync_roster()
+        self.assertEqual(app.tuning_controls("operator")["members"],ids+[46])
+        self.assertFalse(app.change_rules(19,3,"operator",app.writer_ref(),ids+[46],dict(ttft=True,breaker=False)))
+        self.rows[2]["schedulable"]=False
+        app.sync_roster()
+        self.assertNotIn(2,app.tuning_controls("operator")["members"])
+        self.assertEqual(self.tuner.journal(1)["rows"][0]["removed"],[2])
+        with patch.object(app,"account_tuner",account_tuning.Tuning(self.tuner.ledger)):
+            self.cycle(ev(self.tm+1),wait=3*D)
+        self.assertEqual(self.writes,[{"group_ids":[]},{"group_ids":[19]}])
+        self.assertEqual(self.rows[46]["group_ids"],[19])
+
+    def test_follow_group_keeps_pending_removal_until_readback_and_manual_return(self):
+        self.start_group(4)
+        with patch.object(app.EventBackend,"apply",side_effect=app.APIError("lost")):
+            self.cycle(ev(self.tm+1))
+        self.rows[1]["group_ids"]=[]
+        self.rows[5]=dict(self.original,id=5)
+        app.sync_roster()
+        self.assertIn("intent",self.node())
+        self.cycle()
+        app.sync_roster()
+        ref=app.return_reference(self.tuner.read(),1)
+        self.assertTrue(ref)
+        self.assertFalse(app.manual_return(1,ref,"operator"))
+        self.assertEqual(self.writes,[{"group_ids":[19]}])
+
+    def test_follow_group_checks_holds_eligibility_pause_and_identity(self):
+        self.start_group(3)
+        self.rows[4]=dict(self.original,id=4,group_ids=[19,20])
+        self.rows[5]=dict(self.original,id=5,expires_at=self.tm-1)
+        self.rows[6]=dict(self.original,id=6)
+        state=self.tuner.read()
+        state["holds"]=[6]
+        self.tuner.save(state)
+        app.sync_roster()
+        self.assertEqual(app.roster_status["excluded"],3)
+        self.rows[7]=dict(self.original,id=7)
+        with patch.object(app,"SCHEDULING_OPERATORS",{"changed"}):
+            app.sync_roster()
+        with patch.object(app,"TUNING_GROUPS",{20}):
+            app.sync_roster()
+        with patch.object(app,"TUNING_ALL",False):
+            app.sync_roster()
+        self.assertEqual(self.tuner.read()["control_version"],1)
+        with patch.object(app,"eligible_subset",side_effect=lambda *a: (
+                app.change_scheduler(False,1,"operator"),[7])[1]):
+            app.sync_roster()
+        app.sync_roster()
+        self.assertEqual(app.tuning_controls("operator")["members"],[1,2,3])
+        self.rows[1]["group_ids"]=[20]
+        self.assertFalse(app.change_tuning(True,2,"operator",None,[1,2,3]))
+        self.assertTrue(app.roster_wakeup.is_set())
+        self.assertIn("等待核对", self.cycle(ev(self.tm+1)))
+        app.sync_roster()
+        self.assertEqual(app.tuning_controls("operator")["members"],[2,3,7])
+        self.assertFalse(self.writes)
+
+    def test_follow_group_can_drain_to_zero_and_repopulate_without_forgetting_pause(self):
+        self.start_group(3)
+        for row in self.rows.values():
+            row["schedulable"]=False
+        app.sync_roster()
+        self.assertEqual(app.tuning_controls("operator")["members"],[])
+        self.assertIn("暂无投产",self.cycle())
+        self.assertFalse(app.change_rules(19,2,"operator",app.writer_ref(),[],dict(ttft=False,breaker=False)))
+        self.assertFalse(app.change_scheduler(False,3,"operator"))
+        self.rows[1]["schedulable"]=True
+        app.sync_roster()
+        self.assertEqual(app.tuning_controls("operator")["members"],[])
+        self.assertFalse(app.change_tuning(True,4,"operator",None,[]))
+        app.sync_roster()
+        self.assertEqual(app.tuning_controls("operator")["members"],[1])
+        self.assertFalse(self.writes)
+
+    def test_follow_group_does_not_expand_old_snapshot_or_partial_directory(self):
+        self.enroll_all(16)
+        with patch.object(app,"TUNING_ALL",True), patch.object(app,"group_candidates") as read:
+            app.sync_roster()
+            read.assert_not_called()
+        self.start_group(4)
+        self.rows[5]=dict(self.original,id=5)
+        before=self.tuner.read()
+        with patch.object(app,"group_candidates",side_effect=[[1,2,3,4],[1,2,3,4,5]]):
+            with self.assertRaises(app.ScopeReadError):
+                app.sync_roster()
+        with patch.object(app.EventBackend,"detail",side_effect=app.APIError("fixture",status=403)):
+            with self.assertRaises(app.ScopeReadError):
+                app.sync_roster()
+        self.assertEqual(before,self.tuner.read())
+        self.assertFalse(self.writes)
+
     def test_full_roster_shared_sampling_last_member_and_restart(self):
         self.enroll_all()
         with patch.object(self.tuner, "save", wraps=self.tuner.save) as save:
