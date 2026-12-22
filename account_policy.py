@@ -201,10 +201,9 @@ def may_adjust(score, *, adjust=True, tps=False):
     return adjust and score["full"] and score["full"] == score["healthy"]
 
 
-def advance(previous, priority, events, end, score=None, *, adjust=True, tps=False):
+def _plan_poll(previous, events, end):
+    """Resolve the breaker before checking whether the target can serve traffic."""
     node = deepcopy(previous)
-    if "rest" in node or end <= node["cursor"]:
-        return node, priority, ""
     node["cursor"] = end
     node["seen"] = {k: v for k, v in node["seen"].items() if v >= end - OVERLAP}
     hit = node["deferred"]["at"] if pending_overload(node) else None
@@ -218,6 +217,17 @@ def advance(previous, priority, events, end, score=None, *, adjust=True, tps=Fal
     if hit is not None:
         node["rest"] = dict(kind=BREAKER_HIT, seconds=72*HOUR, at=hit)
         node.pop("score", None)
+    return node
+
+
+def advance(previous, priority, events, end, score=None, *, adjust=True, tps=False):
+    if "rest" in previous or end <= previous["cursor"]:
+        return deepcopy(previous), priority, ""
+    return _finish_poll(_plan_poll(previous, events, end), priority, score, adjust=adjust, tps=tps)
+
+
+def _finish_poll(node, priority, score, *, adjust, tps):
+    if "rest" in node:
         return node, priority, "上游 503 与指定过载文案同时命中，移组静置 72 小时"
     if score is None:
         return node, priority, ""
@@ -354,8 +364,10 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         planned, _, _ = advance(node, 1, (), end, score, adjust=adjust, tps=tps)
         checkpoint(tuner, state, aid, planned, "")
         return ""
+    planned = _plan_poll(node, events, end) if not resting and not verify else None
     if not resting and state.get("pilot", {}).get("auto_enroll"):
-        before = backend.inspect(aid, groups, candidate=True)
+        breaker_removal = planned is not None and planned.get("rest", {}).get("kind") == BREAKER_HIT
+        before = backend.inspect(aid, groups, candidate=True, breaker_removal=breaker_removal)
     else:
         before = backend.inspect(aid, groups, resting)
     if before is None:
@@ -373,7 +385,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         target = resting["groups"]
         planned = None
     else:
-        planned, priority, reason = advance(node, priority, events, end, score, adjust=adjust, tps=tps)
+        planned, priority, reason = _finish_poll(planned, priority, score, adjust=adjust, tps=tps)
         target = before["groups"]
         if "rest" in planned:
             action = "remove"

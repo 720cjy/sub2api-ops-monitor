@@ -288,6 +288,7 @@ class Integration(unittest.TestCase):
         self.enterContext(patch.object(app.EventBackend,"now",side_effect=lambda:self.tm))
         self.enterContext(patch.object(account_monitor,"_config",return_value=("https://invalid.example","key")))
         self.enterContext(patch.object(app,"Client",side_effect=self.client))
+        self.collect = policy.collect
         self.enterContext(patch.object(policy,"collect",side_effect=lambda *_:self.samples))
         self.enterContext(patch.object(app, "tuning_wakeup", app.threading.Event()))
         self.enterContext(patch.object(app, "tuning_status", dict(app.tuning_status)))
@@ -1024,6 +1025,79 @@ class Integration(unittest.TestCase):
         self.assertEqual(app.full_scope(*args)[1]["eligible"],ids)
         self.assertEqual(app.full_scope(*args,ids,dict(ttft=True,breaker=True),auto_enroll=True),("",{}))
         self.assertFalse(self.writes)
+
+    def model_limit(self):
+        reset = datetime.fromtimestamp(self.tm + 900, timezone.utc).isoformat()
+        return {"m": {"rate_limit_reset_at": reset}}
+
+    def test_follow_group_exact_503_removes_throttled_member_on_first_poll(self):
+        self.start_group(3)
+        self.rows[1]["extra"] = {"model_rate_limits": self.model_limit()}
+        row = dict(id=42, group_id=19, account_id=1, message="Recovered upstream error 503: " + MESSAGE,
+                   created_at=datetime.fromtimestamp(self.tm + 7, timezone.utc).isoformat())
+        attempt = dict(account_id=1, at_unix_ms=(self.tm + 1)*1000, upstream_status_code=503, message=MESSAGE)
+        responses = [dict(items=[row], pages=1, total=1), dict(row, upstream_errors=[attempt])]
+        with patch.object(policy, "collect", self.collect), \
+                patch.object(account_monitor._DailyOverloadReader, "get", side_effect=responses):
+            self.assertFalse(self.cycle(wait=policy.POLL))
+        self.assertEqual(self.writes, [{"group_ids": []}])
+        rest = self.node()["rest"]
+        self.assertEqual(rest["at"], attempt["at_unix_ms"] / 1000)
+        self.assertEqual((rest["kind"], rest["started_at"], rest["until"]),
+                         (policy.BREAKER_HIT, self.tm, self.tm + 72*H))
+        self.cycle(wait=72*H - 1)
+        self.assertEqual(len(self.writes), 1)
+        self.cycle(wait=1)
+        self.assertEqual(self.writes, [{"group_ids": []}, {"group_ids": [19]}])
+
+    def test_follow_group_503_still_requires_healthy_backups_during_throttle(self):
+        self.start_group(3)
+        self.rows[1]["model_rate_limits"] = self.model_limit()
+        self.rows[2]["extra"] = {"model_rate_limits": self.model_limit()}
+        self.assertIn("备用容量不足", self.cycle(ev(self.tm + 1), wait=policy.POLL))
+        self.assertFalse(self.writes)
+        self.assertTrue(policy.pending_overload(self.node()))
+        del self.rows[2]["extra"]
+        self.assertFalse(self.cycle(wait=policy.POLL))
+        self.assertEqual(self.writes, [{"group_ids": []}])
+        self.assertEqual(self.node()["rest"]["until"], self.tm + 72*H)
+
+    def test_follow_group_503_keeps_account_and_malformed_limit_guards(self):
+        self.start_group(3)
+        limit = self.model_limit()
+        reset = limit["m"]["rate_limit_reset_at"]
+        original = dict(self.rows[1], extra={"model_rate_limits": limit})
+        for changes in (dict(rate_limit_reset_at=reset), dict(overload_until=reset),
+                        dict(temp_unschedulable_until=reset), dict(expires_at=self.tm - 1),
+                        dict(group_ids=[19, 20]), dict(schedulable=False), dict(credentials={}),
+                        dict(model_rate_limits={"m": "invalid"}), dict(extra={"model_rate_limits": []})):
+            with self.subTest(changes=changes):
+                self.rows[1] = dict(original, **changes)
+                self.assertIn("状态变化", self.cycle(ev(self.tm + 1), wait=policy.POLL))
+                self.assertFalse(self.writes)
+
+    def test_follow_group_throttle_still_blocks_enrollment_and_tps_rest(self):
+        self.start_group(3)
+        self.tps_feed(breaker=True)
+        self.rows[1].update(priority=4, model_rate_limits=self.model_limit())
+        self.rows[4] = dict(self.rows[1], id=4)
+        app.sync_roster()
+        self.assertNotIn(4, app.tuning_controls("operator")["members"])
+        self.tps_rows(3)
+        self.assertIn("状态变化", self.cycle(wait=180))
+        self.assertFalse(self.writes)
+        del self.rows[1]["model_rate_limits"]
+        self.assertFalse(self.cycle(wait=policy.POLL))
+        self.assertEqual(self.node()["rest"]["kind"], policy.TPS_REST)
+
+    def test_invalid_503_cannot_bypass_model_limit_for_priority_change(self):
+        self.start_group(3)
+        self.rows[1]["extra"] = {"model_rate_limits": self.model_limit()}
+        for event in (ev(self.tm - 1), ev(self.tm + 1, "503")):
+            result = policy.process(self.tuner, self.tuner.read(), app.EventBackend(), 1,
+                                    [event], self.tm + 10, {19}, score=dict(behind=2))
+            self.assertIn("状态变化", result)
+            self.assertFalse(self.writes)
 
     def test_follow_group_45_new_member_only_uses_new_samples_and_preserves_rules(self):
         self.start_group()
