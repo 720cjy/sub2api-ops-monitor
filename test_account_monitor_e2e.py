@@ -93,7 +93,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path.removeprefix("/api/v1/admin/")
         q = parse_qs(parsed.query)
-        if self.headers.get("x-api-key") != self.server.key:
+        tuning_read = (getattr(self.server, "allow_tuning_reads", False)
+                       and path.startswith("accounts")
+                       and self.headers.get("x-api-key") == "adm_sc_"+"a"*24+"_"+"c"*64)
+        if self.headers.get("x-api-key") != self.server.key and not tuning_read:
             return self.respond({}, 401)
         with self.server.lock:
             self.server.calls[path] += 1
@@ -160,6 +163,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 return 400, {}
             return 200, {**page([]), "total": 3 if q["account_id"] == ["21"] else 0}
         if path == "ops/upstream-errors" and q.get("view") == ["all"]:
+            if getattr(server, "allow_tuning_reads", False):
+                return 200, page([])
             return 200, page([{"id": 99}])
         if path == "ops/upstream-errors/99":
             return 200, {"id": 99, "created_at": (stamp - timedelta(hours=18)).isoformat(),
@@ -278,6 +283,61 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
 
 
 class IntegratedAccountMonitorTests(unittest.TestCase):
+    def test_all_group_activation_switches_and_restart_use_no_probe_writes(self):
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            upstream.allow_tuning_reads = True
+            original = upstream.accounts
+            upstream.accounts = lambda: [dict(row, group_ids=[19], priority=1, concurrency=6,
+                schedulable=True, expires_at=None, credentials={"model_mapping":{"m":"m"}}) for row in original()]
+            for ids in ("all", ",".join(map(str,range(1,50)))):
+                with self.subTest(account_config=ids), tempfile.TemporaryDirectory(dir=directory) as volume:
+                    config = dict(upstream=upstream, state_dir=volume, overload=False, scheduling=True,
+                                  scheduling_operators=IDENTITY["X-Ops-Operator"], tuning_accounts=ids)
+                    with running_monitor(**config) as (base, _):
+                        operator = account_write_headers(base)
+                        url = base + "/api/tuning/"
+                        status = json.loads(fetch(base+"/api/status",headers=operator)[2])["tuning"]
+                        if ids != "all":
+                            self.assertEqual(status["registered"],49)
+                            continue
+                        self.assertTrue(status["all_group"])
+                        preview = dict(version=0, group_id=19, key_ref=status["key_ref"])
+                        rules = dict(ttft=True, breaker=True)
+                        start = dict(preview, members=[21,22], rules=rules)
+                        viewer = {**operator, "X-Ops-Operator":"viewer"}
+                        for path, body in (("all/preview",preview),("all/start",start),("rules",start)):
+                            for denied in (IDENTITY,viewer):
+                                self.assertEqual(fetch(url+path, headers=denied, data=body)[0],403)
+                        def post(path, body, code=200):
+                            result = fetch(url+path,headers=operator,data=body)
+                            self.assertEqual(result[0],code,result[2])
+                            return json.loads(result[2])
+                        self.assertEqual(post("all/preview", preview), dict(eligible=[21,22],excluded=[]))
+                        post("all/start",dict(start,members=[21]),409)
+                        post("all/start",dict(start,rules=dict(ttft=1,breaker=True)),400)
+                        post("all/start",dict(start,group_id=20),409)
+                        post("all/start",dict(start,account_id=21),400)
+                        upstream.detail_status["accounts/22"] = 503
+                        post("all/start",start,503)
+                        upstream.detail_status.clear()
+                        self.assertTrue(post("all/start", start)["active"])
+                        post("all/start",start,409)
+                        change = dict(start,version=1,rules=dict(ttft=False,breaker=True))
+                        post("rules",dict(change,members=[21]),409)
+                        self.assertEqual(post("rules", change)["rules"], change["rules"])
+                        post("rules",change,409)
+                        self.assertFalse(post("control",dict(version=2,running=False))["running"])
+                        self.assertTrue(post("control",dict(version=3,running=True,members=[21,22]))["active"])
+                        rows = json.loads(fetch(url+"logs",headers=viewer)[2])["rows"]
+                        self.assertTrue(all("actor" not in r and "members" not in r for r in rows))
+                    with running_monitor(**config) as (base, _):
+                        status = json.loads(fetch(base+"/api/status",headers=IDENTITY)[2])["tuning"]
+                        self.assertTrue(status["active"])
+                        self.assertEqual(status["members"],[21,22])
+                        self.assertEqual(status["rules"],change["rules"])
+                        self.assertEqual(status["version"],4)
+            self.assertFalse(upstream.write_log)
+
     def test_removed_trial_can_be_closed_by_an_authorized_operator_without_writing_upstream(self):
         from account_monitor import ResetCardActions
         from account_tuning import Tuning

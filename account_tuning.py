@@ -21,13 +21,15 @@ JOURNAL_PAGE_SIZE = 20
 ACCOUNT_PATH = "/api/v1/admin/accounts/"
 
 
-def ids(name, limit):
+def ids(name, limit=None):
     raw = os.getenv(name, "").strip()
     if not raw:
         return frozenset()
     parts = [part.strip() for part in raw.split(",")]
-    if len(parts) > limit or any(not re.fullmatch(r"[1-9][0-9]{0,17}", part) for part in parts):
-        raise ValueError(f"{name} 必须是最多 {limit} 个正整数 ID")
+    if limit is not None and len(parts) > limit:
+        raise ValueError(f"{name} 最多允许 {limit} 个 ID")
+    if any(not re.fullmatch(r"[1-9][0-9]{0,17}", part) for part in parts):
+        raise ValueError(f"{name} 必须是正整数 ID 列表")
     return frozenset(map(int, parts))
 
 
