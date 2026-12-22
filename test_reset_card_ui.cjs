@@ -77,6 +77,7 @@ async function page({receipt = null, enabled = true, badgeSection = 'stopped', v
   }
   assert.match(html(), /使用重置卡/);
   return {click, html, requests, pendingBadge, access: () => element('action-access').textContent,
+    redraw: () => vm.runInContext('render()', context),
     refresh: (force=false) => vm.runInContext(force ? 'refreshAccounts(true)' : 'refreshAccounts()', context)};
 }
 
@@ -171,6 +172,33 @@ test('an unverified cached row discards its previous receipt and an explicit loo
   snapshot = {reset_card_operations:{}};
   await ui.refresh();
   assert.doesNotMatch(ui.html(), /回执中的操作提示/);
+});
+
+test('manual lookup keeps the card controls in place and supersedes a slower background count', async () => {
+  const pending = [];
+  const ui = await page({hidden:false, initialCount:null,
+    countResponse:() => new Promise(resolve => pending.push(resolve))});
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const loading = () => {
+    ui.redraw();
+    const html = ui.html();
+    assert.match(html, />重置卡：查询中<\/span>.*>使用重置卡<\/button>.*>重置卡查询<\/button>/);
+    assert.match(html, /<output><\/output>/);
+  };
+  loading();
+  const lookup = ui.click('query');
+  await settle();
+  loading();
+  assert.equal(pending.length, 2);
+  pending[1]({source:'live', available_count:12, checked_at:'2026-12-10T02:00:00Z'});
+  await lookup;
+  assert.match(ui.html(), /title="可用 12 张 · 查询于 [^"]+">重置卡：12 张<\/span>/);
+  assert.match(ui.html(), /<output><\/output>/);
+  pending[0]({source:'live', available_count:0});
+  await settle();
+  ui.redraw();
+  assert.match(ui.html(), /重置卡：12 张/);
+  assert.ok(ui.requests.every(([method]) => method === 'GET'));
 });
 
 test('a verified zero is shown below quota sample and prevents a spend', async () => {

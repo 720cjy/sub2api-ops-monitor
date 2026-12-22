@@ -2485,18 +2485,22 @@ class EventBackend(TuningBackend):
         state = account_tuner.read()
         pilot = state.get("pilot", {})
         pending = state.get("event_policy", {}).get(str(aid), {}).get("intent", {})
-        # Pausing stops the scheduler. Only an explicit, journaled return may bypass it.
+        # A pause stops automatic writes. Explicit, journaled operator actions remain available.
         manual_return = (pending.get("action") == "return" and pending.get("event", {}).get("manual") is True
                          and not before["groups"] and after["groups"] == [pilot.get("group")])
+        event = pending.get("event", {})
+        manual_adjust = (pending.get("action") == "adjust" and event.get("manual") is True
+                         and event.get("actor") and not pilot.get("checking") and not state["trial"]
+                         and aid not in state["holds"] and before["groups"] == after["groups"]
+                         and before["priority"] != after["priority"])
         if (not pilot_matches(pilot, aid) or not (pilot.get("checking") or
-                (scope_confirmed(pilot) and (state.get("paused") is False or manual_return)))
+                (scope_confirmed(pilot) and (state.get("paused") is False or manual_return or manual_adjust)))
                 or pending.get("expected") != after or pending.get("before") != before
                 or before["concurrency"] != after["concurrency"]
                 or (before["groups"] or after["groups"]) != [pilot["group"]]):
             raise APIError("写入未绑定授权名单或操作记录")
-        if not pilot.get("checking"):
+        if not pilot.get("checking") and not manual_adjust:
             flags = policy_flags(state)
-            event = pending.get("event", {})
             if before["groups"]:
                 if not after["groups"]:
                     rule = {account_policy.BREAKER_HIT: "breaker",
@@ -2622,13 +2626,63 @@ def breaker_status(state, names, authorized):
     return sorted(rows, key=lambda row: (row["until"] or math.inf, row["account_id"]))
 
 
-def can_return_account(actor):
+def can_manage_pilot(actor):
     return bool(TUNING_ENABLED and TUNING_READY and AUDIT_PROXY_SECRET and actor
                 and actor != "@local" and can_schedule_accounts(actor))
 
 
+def priority_reference(state, aid, expected):
+    """Bind the displayed value to the current roster and last confirmed change."""
+    pilot = state.get("pilot", {})
+    node = state.get("event_policy", {}).get(str(aid), {})
+    if (not TUNING_ENABLED or not TUNING_READY or not scope_confirmed(pilot) or pilot.get("checking")
+            or not pilot_matches(pilot, aid) or (pilot.get("auto_enroll") and not follows_group(pilot))
+            or state["trial"] or aid in state["holds"] or node.get("policy") != TUNING_POLICY
+            or "intent" in node or "rest" in node or account_policy.pending_overload(node)
+            or type(expected) is not int or not 1 <= expected <= 4):
+        return None
+    binding = [aid, expected, pilot["group"], pilot["writer"], state.get("control_version", 0),
+               node["since"], node["changed"]]
+    return hashlib.sha256(json.dumps(binding).encode()).hexdigest()[:24]
+
+
+def manual_priority(aid, expected, target, ref, actor):
+    if not can_manage_pilot(actor):
+        return 403, {"error": "当前操作员没有优先级写入权限"}
+    if (type(aid) is not int or not 0 < aid < 2**53 or not ref or expected == target
+            or any(type(n) is not int or not 1 <= n <= 4 for n in (expected, target))):
+        return 400, {"error": "请为该账号选择不同的优先级（1 至 4）"}
+    with account_tuner.ledger._account_lock("event-policy", wait=True), tuning_write_lock, store.rotation.lock:
+        state = account_tuner.read()
+        if ref != priority_reference(state, aid, expected):
+            return 409, {"error": "优先级或调参授权已变化，请刷新核对"}
+        store.rotation.ensure_storage()
+        backend = EventBackend()
+        before = backend.inspect(aid, TUNING_GROUPS)
+        if not before or before["groups"] != [state["pilot"]["group"]]:
+            return 409, {"error": "无法核实账号分组或调度状态，未调档"}
+        if before["priority"] != expected:
+            return 409, {"error": "主站优先级已变化，未覆盖", "id": aid,
+                         "outcome": "conflict", "priority": before["priority"]}
+        after = dict(before, priority=target)
+        backend.excluded_backups = {key for key, node in state["event_policy"].items()
+                                    if "intent" in node or "rest" in node or account_policy.pending_overload(node)
+                                    or account_policy.slow_backup(node, None, backend.now())}
+        if not backend.allowed(aid, before, after):
+            return 409, {"error": "备用容量不足或账号状态已变化，未调档"}
+        node = state["event_policy"][str(aid)]
+        record = dict(kind="policy", action="adjust", manual=True, actor=redact_text(actor),
+                      at=backend.now(), account_id=str(aid), reason="手动调整优先级",
+                      previous=account_tuning.parameters(before), target=account_tuning.parameters(after))
+        error = account_policy.dispatch(account_tuner, state, backend, aid, node, before, after, dict(node), record)
+        if error:
+            return 502, {"outcome": "pending", "error": error}
+        return 200, {"id": aid, "priority": target, "outcome": "confirmed",
+                     "priority_ref": priority_reference(state, aid, target)}
+
+
 def manual_return(aid, ref, actor):
-    if not can_return_account(actor):
+    if not can_manage_pilot(actor):
         return "当前操作员无恢复权限"
     with account_tuner.ledger._account_lock("event-policy"), tuning_write_lock, store.rotation.lock:
         state = account_tuner.read()
@@ -2709,7 +2763,7 @@ def eligible_subset(backend, group, candidates, holds):
 def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, auto_enroll=False):
     """Preview or atomically start the exact current eligible set. No account mutations."""
     global tuning_status, roster_status
-    if auto_enroll and (not TUNING_ALL or not can_return_account(actor)):
+    if auto_enroll and (not TUNING_ALL or not can_manage_pilot(actor)):
         return "新增投产账号自动纳入需要整组授权及具名操作员", {}
 
     def ready(state):
@@ -2773,7 +2827,7 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, au
 def follows_group(pilot):
     """A configuration change alone must never expand an old snapshot or a pilot."""
     return bool(pilot.get("auto_enroll") is True and TUNING_ALL and pilot.get("confirmed_at")
-                and not pilot.get("checking") and can_return_account(pilot.get("approved_by"))
+                and not pilot.get("checking") and can_manage_pilot(pilot.get("approved_by"))
                 and TUNING_GROUPS == {pilot.get("group")} and writer_ref() and pilot.get("writer") == writer_ref()
                 and (selected_accounts(pilot) or (pilot.get("members") == [] and "id" not in pilot)))
 
@@ -3275,7 +3329,7 @@ def tuning_controls(actor):
                     resting_count=sum("rest" in node for node in nodes),
                     unconfirmed=bool(state["trial"] or any("intent" in node for node in nodes)),
                     can_verify=bool(group and writer_ref() and not TUNING_ALL),
-                    can_follow=bool(group and TUNING_ALL and writer_ref() and can_return_account(actor)),
+                    can_follow=bool(group and TUNING_ALL and writer_ref() and can_manage_pilot(actor)),
                     auto_enroll=follows_group(pilot), roster=roster_status if follows_group(pilot) else {},
                     members=list(ids), registered=None if TUNING_ALL else len(TUNING_ACCOUNTS),
                     all_group=TUNING_ALL, confirmed_at=pilot.get("confirmed_at") if valid else None,
@@ -3391,6 +3445,25 @@ def recent_tps_controls(result, actor):
         denied = {str(aid) for aid, status in access.items() if status == "denied"}
         result["rows"] = [row for row in result["rows"] if row["id"] not in denied]
     result["scheduling_enabled"] = True
+    if not can_manage_pilot(actor):
+        return
+    try:
+        state = account_tuner.read()
+        for aid, row in visible.items():
+            node = state.get("event_policy", {}).get(str(aid), {})
+            if node.get("intent", {}).get("action") == "adjust":
+                row["priority_pending"] = True
+                continue
+            summary = state["accounts"].get(str(aid), {})
+            if (summary.get("verified_at") or 0) >= result["directory_updated_at"] and summary.get("current"):
+                row["priority"] = summary["current"]["priority"]
+            if row.get("schedulable") is True:
+                ref = priority_reference(state, aid, row.get("priority"))
+                if ref:
+                    row["priority_ref"] = ref
+    except (*account_monitor.CARD_STORE_ERRORS, KeyError, ValueError, TypeError):
+        for row in result["rows"]:
+            row.pop("priority_ref", None)
 
 
 def read_pause_backups(client, protected, resting, excluded, platform, deadline):
@@ -3946,7 +4019,7 @@ class Handler(BaseHTTPRequestHandler):
             with store.lock:
                 names = store.account_names if store.value["sources"]["accounts"]["state"] == "ok" else {}
             authorized = can_schedule_accounts(actor)
-            result["rests"] = breaker_status(tuning, names, can_return_account(actor))
+            result["rests"] = breaker_status(tuning, names, can_manage_pilot(actor))
             result["paused"] = bool(tuning.get("paused"))
             result["now"] = time.time()
             for row in result["rows"]:
@@ -4015,6 +4088,21 @@ class Handler(BaseHTTPRequestHandler):
         if ACCOUNT_MONITOR_ENABLED and parsed.path == "/api/accounts/refresh":
             self.read_write_payload()
             return self.send_accounts(actor, force=True)
+        priority = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,15})/priority", parsed.path)
+        if ACCOUNT_MONITOR_ENABLED and priority:
+            if not can_manage_pilot(actor):
+                return self.send_json(403, {"error": "当前操作员没有优先级写入权限"})
+            payload = self.read_write_payload()
+            if (parsed.query or set(payload) != {"expected", "priority", "priority_ref"}
+                    or not isinstance(payload["priority_ref"], str)
+                    or not re.fullmatch("[0-9a-f]{24}", payload["priority_ref"])):
+                return self.send_json(400, {"error": "请刷新并选择优先级"})
+            try:
+                status, result = manual_priority(int(priority[1]), payload["expected"], payload["priority"],
+                                                 payload["priority_ref"], actor)
+            except (RuntimeError, *account_monitor.CARD_STORE_ERRORS, KeyError, TypeError, ValueError, HTTPException):
+                return self.send_json(503, {"outcome": "pending", "error": "优先级未确认，请刷新并核对调参日志"})
+            return self.send_json(status, result)
         use_card = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,18})/reset-cards/use", parsed.path)
         if ACCOUNT_MONITOR_ENABLED and use_card:
             if not can_reset_cards(actor):
@@ -4043,7 +4131,7 @@ class Handler(BaseHTTPRequestHandler):
                               "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
         if parsed.path == "/api/tuning/return":
-            if not can_return_account(actor):
+            if not can_manage_pilot(actor):
                 return self.send_json(403, {"error": "当前操作员无恢复权限"})
             payload = self.read_write_payload()
             aid, ref = payload.get("account_id"), payload.get("return_ref")

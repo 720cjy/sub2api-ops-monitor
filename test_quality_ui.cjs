@@ -142,11 +142,12 @@ function scheduleView(options = {}) {
   });
   const rows=get('#quality-rows');
   return {load, expire, calls, prompts, view, html:()=>rows.innerHTML,
+    adjust:value=>rows.change({target:{dataset:{priority:row.id},value:String(value)}}),
     click:(check='')=>rows.click({target:{dataset:{schedule:row.id,check}}})};
 }
 
-test('TPS schedule displays zero, forbids unsafe ids or read-only writes, and honors cancellation', async () => {
-  for (const options of [{enabled:false},{cancel:true},{row:{id:'9007199254740993'}},{row:{schedulable:null}}]) {
+test('TPS schedule displays zero and forbids unsafe ids or read-only writes', async () => {
+  for (const options of [{enabled:false},{row:{id:'9007199254740993'}},{row:{schedulable:null}}]) {
     const ui=scheduleView(options);
     await ui.load();
     assert.match(ui.html(), /class="q-priority">0</);
@@ -154,7 +155,7 @@ test('TPS schedule displays zero, forbids unsafe ids or read-only writes, and ho
     if (options.enabled===false) assert.match(ui.html(), /title="服务端只读" disabled/);
     if (options.row?.schedulable===null) assert.match(ui.html(), /核对调度/);
     await ui.click();
-    assert.equal(ui.prompts.length,options.cancel?1:0);
+    assert.equal(ui.prompts.length,0);
     assert.equal(ui.calls.length,0);
   }
 });
@@ -170,7 +171,7 @@ test('TPS schedule uses the original flag and token once, ignoring a late poll a
   await ui.click();
   await ui.load();
   assert.equal(ui.calls.length,1);
-  assert.match(ui.prompts[0],/#21.*所有分组/);
+  assert.equal(ui.prompts.length,0);
   assert.match(ui.html(),/核对中/);
   const [path, init]=ui.calls[0], body=JSON.parse(init.body);
   assert.equal(path,'/api/accounts/21/schedulable');
@@ -184,6 +185,55 @@ test('TPS schedule uses the original flag and token once, ignoring a late poll a
   await previous;
   assert.match(ui.html(), /aria-checked="false"/);
   assert.match(ui.html(), /自动调参已暂挂/);
+});
+
+test('priority selects submit one bound change and display only the verified level', async () => {
+  let reply;
+  const row={priority:1,priority_ref:'a'.repeat(24)};
+  const ui=scheduleView({row, action:()=>new Promise(resolve=>{reply=resolve;})});
+  await ui.load();
+  assert.match(ui.html(), /data-priority="21"/);
+  assert.match(ui.html(), /value="1" selected/);
+  for (const n of [0,1,2.5,5]) await ui.adjust(n);
+  assert.equal(ui.calls.length,0);
+  const change=ui.adjust(4);
+  await ui.adjust(2);
+  await ui.click();
+  assert.equal(ui.calls.length,1);
+  const [url,init]=ui.calls[0];
+  assert.equal(url,'/api/accounts/21/priority');
+  assert.equal(init.method,'POST');
+  assert.equal(init.headers['X-Ops-Token'],'test-token');
+  assert.deepEqual(JSON.parse(init.body),{expected:1,priority:4,priority_ref:row.priority_ref});
+  assert.match(ui.html(),/核对中/);
+  assert.doesNotMatch(ui.html(),/value="4" selected/);
+  reply(Response.json({id:21,outcome:'confirmed',priority:4,priority_ref:'b'.repeat(24)}));
+  await change;
+  assert.match(ui.html(),/value="4" selected/);
+  assert.match(ui.html(),/优先级已确认 1 → 4/);
+  assert.equal(ui.prompts.length,0);
+});
+
+test('priority stays read-only without scope and after an ambiguous or stale write', async () => {
+  const row={priority:2,priority_ref:'a'.repeat(24)};
+  for (const opt of [{enabled:false,row},{row:{...row,priority_ref:null}},{row:{...row,schedulable:false}},
+      {row:{...row,priority_pending:true}},{row:{...row,id:'9007199254740992'}}]) {
+    const ui=scheduleView(opt);
+    await ui.load();
+    assert.doesNotMatch(ui.html(), /data-priority=/);
+    await ui.adjust(3);
+    assert.equal(ui.calls.length,0);
+  }
+  for (const action of [()=>{throw Error('offline');},()=>Response.json({id:22,priority:3,outcome:'confirmed'}),
+    ()=>Response.json({id:21,priority:1,outcome:'conflict',error:'已变化 <tag>'},{status:409})]) {
+    const ui=scheduleView({row,action});
+    await ui.load();
+    await ui.adjust(3);
+    await ui.adjust(3);
+    assert.equal(ui.calls.length,1);
+    assert.doesNotMatch(ui.html(),/data-priority=|<tag>|优先级已确认/);
+    assert.match(ui.html(),/待核对|已变化 &lt;tag&gt;/);
+  }
 });
 
 test('an interrupted switch survives reload, checks by nonce and never resends the change', async () => {

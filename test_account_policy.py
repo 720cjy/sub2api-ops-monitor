@@ -322,6 +322,61 @@ class Integration(unittest.TestCase):
     def node(self):
         return self.tuner.read()["event_policy"]["1"]
 
+    def test_manual_priority_restarts_performance_samples_but_keeps_breaker_cursor(self):
+        original = self.node()
+        ref = app.priority_reference(self.tuner.read(), 1, 1)
+        self.tm += 13
+        status, result = app.manual_priority(1, 1, 4, ref, "operator")
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["priority"], 4)
+        self.assertEqual(self.writes, [{"priority": 4}])
+        self.assertEqual(self.node()["cursor"], original["cursor"])
+        for key in ("changed", "ttft_since", "tps_since"):
+            self.assertEqual(self.node()[key], self.tm)
+        self.assertEqual(app.manual_priority(1, 1, 4, ref, "operator")[0], 409)
+        self.assertEqual(app.manual_priority(1, 4, 1, result["priority_ref"], "operator")[0], 200)
+        self.assertEqual(app.manual_priority(1, 1, 4, ref, "operator")[0], 409)
+        self.assertEqual(self.writes, [{"priority": 4}, {"priority": 1}])
+        self.cycle(ev(original["cursor"]+1))
+        self.assertEqual(self.writes[-1], {"group_ids":[]})
+        self.assertIsNone(app.priority_reference(self.tuner.read(), 1, 1))
+
+    def test_manual_priority_denies_changed_scope_capacity_and_stale_values(self):
+        state = self.tuner.read()
+        ref = app.priority_reference(state, 1, 1)
+        self.assertEqual(app.manual_priority(1, 1, 3, ref, "viewer")[0], 403)
+        for invalid in (0, 1, 5, True, "2", 2.0):
+            self.assertEqual(app.manual_priority(1, 1, invalid, ref, "operator")[0], 400)
+        self.rows[1]["priority"] = 2
+        status, result = app.manual_priority(1, 1, 3, ref, "operator")
+        self.assertEqual((status, result["priority"]), (409, 2))
+        self.rows[1].update(priority=1, group_ids=[19,20])
+        self.assertEqual(app.manual_priority(1, 1, 3, ref, "operator")[0], 409)
+        self.rows[1]["group_ids"] = [19]
+        self.rows[2]["schedulable"] = False
+        self.assertEqual(app.manual_priority(1, 1, 3, ref, "operator")[0], 409)
+        for field in ("intent", "rest", "deferred"):
+            altered = copy.deepcopy(state)
+            altered["event_policy"]["1"][field] = {"kind":policy.BREAKER_HIT}
+            self.assertIsNone(app.priority_reference(altered, 1, 1))
+        self.tuner.hold(1)
+        self.assertEqual(app.manual_priority(1, 1, 3, ref, "operator")[0], 409)
+        self.assertFalse(self.writes)
+
+    def test_manual_priority_lost_reply_only_reconciles_never_resends(self):
+        ref = app.priority_reference(self.tuner.read(), 1, 1)
+        with patch.object(app.EventBackend, "matches", side_effect=[True, False]):
+            self.assertEqual(app.manual_priority(1, 1, 3, ref, "operator")[0], 502)
+        self.assertIn("intent", self.node())
+        self.assertEqual(app.manual_priority(1, 1, 3, ref, "operator")[0], 409)
+        self.cycle()
+        self.assertEqual(self.writes, [{"priority":3}])
+        self.assertNotIn("intent", self.node())
+        entry, = self.tuner.journal(1, priority_only=True)["rows"]
+        self.assertTrue(entry["manual"])
+        self.assertEqual(entry["actor"], "operator")
+        self.assertIn("verified_at", entry)
+
     def cycle(self,*records,wait=70):
         self.samples={1:list(records)}
         self.tm += wait

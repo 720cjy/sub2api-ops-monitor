@@ -15,39 +15,73 @@
 .rotation-log .event-date,.rotation-log .event-group{display:block}
 .rotation-log .event-actor{display:block;margin-top:3px;color:var(--muted)}
 
-.tuning-strip{padding:10px 15px;gap:12px;flex-wrap:wrap;justify-content:space-between;scroll-margin-top:16px}
-.tuning-summary{flex:1 1 20rem;min-width:0}
-#tuning-toggle{display:inline-flex;gap:10px;align-items:center;min-height:44px;padding:8px 12px;font-size:14px;background:var(--hub-surface);color:var(--hub-text);border-color:var(--hub-line)}
-#tuning-toggle:enabled:hover,#tuning-toggle:focus-visible{border-color:var(--hub-accent)}
-#tuning-toggle:disabled{opacity:1;color:var(--hub-muted)}
-#tuning-toggle .track{display:block;border-radius:20px;padding:3px;width:40px;box-sizing:border-box;background:var(--hub-muted)}
-#tuning-toggle .track:before{content:'';display:block;width:16px;height:16px;border-radius:50%;background:var(--hub-surface)}
-#tuning-toggle[aria-checked=true] .track{background:var(--hub-primary)}
-#tuning-toggle[aria-checked=true] .track:before{transform:translateX(18px)}
-#tuning-state{font-size:12px;color:var(--hub-muted)}
-#tuning-toggle[aria-checked=true] #tuning-state,#tuning-link{color:var(--hub-accent)}
-#tuning-link{display:inline-block;overflow-wrap:anywhere;max-width:100%}
-@media(max-width:680px){#tuning-toggle{width:100%}#tuning-state{margin-left:auto}}
-.policy-actions,.rule-switches{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.tuning-strip [hidden]{display:none!important}
-.rule-switches label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--text);padding:5px 0}
-#rule-switches input{appearance:none;cursor:pointer;margin:0;width:30px;height:17px;padding:2px;border:0;border-radius:20px;background:var(--muted)}
-#rule-switches input:checked{background:var(--hub-primary)}
-.rule-switches input:disabled{cursor:default;opacity:.65}
-.rule-switches input:before{content:'';display:block;width:13px;height:13px;border-radius:50%;background:#fff}
-.rule-switches input:checked:before{transform:translateX(13px)}
-#scope-options,#scope-saved{flex:1 0 100%;min-width:0;line-height:1.7;overflow-wrap:anywhere}
-#scope-options{border-top:1px solid var(--line);padding-top:9px}
-#scope-options small,#scope-saved div{display:block;color:var(--muted);font-size:12px}
-#scope-saved summary{cursor:pointer}
-#scope-start{margin-top:7px;background:var(--hub-primary);color:var(--hub-primary-text)}
-#scope-options #scope-start{white-space:normal}
-#scope-cancel{margin-top:7px}
-#scope-excluded{color:var(--amber)}
-.tuning-strip #rotation{display:block;line-height:1.7;overflow-wrap:anywhere}
-.tuning-strip button{position:static;transform:none;white-space:nowrap;font-weight:600}
-.tuning-strip button:disabled{opacity:.65;cursor:not-allowed}
-#tuning-message{display:block;color:var(--amber)}
+#tuning{container-type:inline-size;scroll-margin-top:16px;margin-bottom:16px;border:1px solid var(--hub-line);border-radius:14px;box-shadow:var(--hub-shadow);background:var(--hub-surface);color:var(--hub-text);font-size:13px;line-height:1.45;font-variant-numeric:tabular-nums}
+#tuning [hidden],#tuning :is(#rotation,#tuning-message):empty{display:none}
+#tuning button{font:inherit;font-weight:600;cursor:pointer;white-space:nowrap;border:0;color:var(--hub-accent);background:none;padding:0}
+#tuning :is(button,input):disabled{cursor:default}
+#tuning :is(button,input):focus-visible{outline:2px solid var(--hub-focus);outline-offset:3px}
+#tuning svg{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.tuning-head,.tuning-foot,.tuning-metrics,.tuning-metrics span,#tuning-toggle,#scope-count,.tuning-timing{display:flex;align-items:center}
+.tuning-head{padding:14px 18px 12px;gap:12px}
+#tuning #tuning-toggle{gap:12px;font-size:17px;color:var(--hub-text);font-weight:700;line-height:28px;border-radius:6px}
+#tuning-state{display:inline-flex;align-items:center;gap:5px;font-weight:600;font-size:12px;line-height:22px;padding:0 9px;border-radius:12px;white-space:nowrap;background:var(--hub-subtle);color:var(--hub-muted)}
+#tuning-state::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+#tuning-state[data-mode=active]{color:var(--hub-success);background:var(--hub-success-bg)}
+#tuning-state[data-mode=warning]{color:var(--hub-warning);background:var(--hub-warning-bg)}
+#tuning-group{font-size:12px;font-weight:600;background:var(--hub-accent-bg);color:var(--hub-accent);padding:3px 9px;border-radius:6px;white-space:nowrap}
+.tuning-metrics{margin-left:auto;gap:clamp(12px,2cqw,28px);color:var(--hub-muted);white-space:nowrap}
+.tuning-metrics span{gap:7px}
+.tuning-metrics span+span{border-left:1px solid var(--hub-line);padding-left:clamp(12px,2cqw,28px)}
+.tuning-metrics b{color:var(--hub-text);font-size:17px;line-height:18px}
+#tuning-included{color:var(--hub-accent)}
+.tuning-metrics b[data-alert=true]{color:var(--hub-warning)}
+.rule-switches{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:0 18px 13px}
+.rule-switches label{display:flex;align-items:center;gap:11px;padding:11px 13px;min-width:0;border:1px solid var(--hub-line);border-radius:10px;background:var(--hub-subtle);cursor:pointer}
+.rule-switches label:has(input:enabled):hover{border-color:var(--hub-focus);background:var(--hub-hover)}
+.rule-switches label:has(input:disabled){cursor:default}
+.rule-symbol{display:grid;place-items:center;flex:none;width:35px;height:35px;border-radius:10px;color:var(--hub-accent);background:var(--hub-accent-bg)}
+.rule-symbol.speed{color:var(--hub-success);background:var(--hub-success-bg)}
+.rule-symbol.breaker{color:var(--hub-warning);background:var(--hub-warning-bg)}
+#tuning .rule-symbol svg{width:20px;height:20px}
+.rule-switches b{display:block;font-size:14px;font-weight:600;white-space:nowrap}
+.rule-switches small{display:block;color:var(--hub-muted);font-size:12px;margin-top:2px;white-space:nowrap}
+#tuning .track,#rule-switches input{appearance:none;display:block;flex:none;width:36px;height:20px;box-sizing:border-box;margin:0;padding:3px;border:0;border-radius:20px;background:var(--hub-muted);cursor:inherit}
+#rule-switches input{margin-left:auto}
+#tuning .track:before,#rule-switches input:before{content:'';display:block;width:14px;height:14px;background:var(--hub-surface);border-radius:50%;box-shadow:0 1px 3px #0002}
+#tuning-toggle[aria-checked=true] .track,#rule-switches input:checked{background:var(--hub-primary)}
+#tuning-toggle[aria-checked=true] .track:before,#rule-switches input:checked:before{transform:translateX(16px)}
+#tuning-toggle:disabled .track,#rule-switches input:disabled{opacity:.62}
+@media(prefers-reduced-motion:no-preference){#tuning .track:before,#rule-switches input:before{transition:transform .15s ease}}
+.tuning-foot{gap:16px;border-top:1px solid var(--hub-line);padding:9px 18px;color:var(--hub-muted);font-size:12px;white-space:nowrap}
+.tuning-timing{gap:16px;margin-right:auto}
+.tuning-foot :is(span,button){display:inline-flex;align-items:center;gap:6px}
+.tuning-foot time{color:var(--hub-text);font-weight:500}
+#tuning .tuning-foot svg{width:15px;height:15px}
+#tuning .tuning-foot button:hover,#tuning-link:hover{text-decoration:underline}
+#scope-count[aria-expanded=true] svg{transform:rotate(180deg)}
+#tuning-link{color:var(--hub-accent);text-decoration:none;font-weight:600}
+#rotation,#tuning-message,#scope-saved,#scope-options{display:block;padding:10px 18px;border-top:1px solid var(--hub-line);overflow-wrap:anywhere;line-height:1.65}
+#rotation,#tuning-message{color:var(--hub-muted)}
+#tuning [data-warning=true],#scope-excluded{color:var(--hub-warning)}
+#scope-saved,#scope-options small{font-size:12px;color:var(--hub-muted)}
+#scope-members{margin:6px 0;color:var(--hub-text)}
+#scope-options small{display:block;margin-top:6px}
+#tuning #scope-start,#tuning #scope-cancel{margin:9px 8px 0 0;padding:7px 13px;border-radius:7px;background:var(--hub-accent-bg)}
+#tuning #scope-start{background:var(--hub-primary);color:var(--hub-primary-text)}
+#scope-start:disabled,#scope-preview:disabled{opacity:.6}
+@container (max-width:920px){
+  .rule-switches{gap:8px;padding-inline:12px}
+  .rule-switches label{padding:10px 9px;gap:7px}
+  .rule-symbol{width:28px;height:30px}
+  .tuning-head,.tuning-foot{padding-inline:13px}
+  .tuning-metrics,.tuning-timing,.tuning-foot{gap:10px}
+  .tuning-metrics span+span{padding-left:10px}
+}
+@container (max-width:790px){
+  .rule-symbol{display:none}
+  .tuning-foot,.tuning-timing,.tuning-head,.tuning-metrics{flex-wrap:wrap}
+  .rule-switches small{white-space:normal}
+}
 .priority-stat{padding-inline:12px}
 .priority-stat .stat-label{text-wrap:balance}
 #priorities,#priorities .levels{display:flex;flex-direction:column;align-items:flex-start;gap:4px;font-size:12px;margin-top:8px;font-variant-numeric:tabular-nums}
@@ -99,28 +133,56 @@
   </nav>
   <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
 </aside><main class="wrap"><header class="top"><div><div class="eyebrow">SUB2API / OPS MONITOR</div><h1 class="title">运维监控</h1><p class="subtitle">上游错误、请求错误与实时请求日志</p></div><div class="actions"><div class="status"><span id="dot" class="dot"></span><span id="connection">正在连接</span></div><div class="timeline-controls"><span>时间轴</span><select id="timeline-select" onchange="changeTimeline(this.value)"><option value="today" selected>今天</option><option value="yesterday">昨天</option><option value="1">最近 1 小时</option><option value="6">最近 6 小时</option><option value="12">最近 12 小时</option><option value="24">最近 24 小时</option><option value="168">最近一周</option><option value="custom">自定义</option></select><input id="timeline-start" class="timeline-custom" type="datetime-local" onchange="customTimeline()"><span id="timeline-to" class="timeline-custom">至</span><input id="timeline-end" class="timeline-custom" type="datetime-local" onchange="customTimeline()"></div><button class="button" onclick="manualRefresh()">刷新数据</button></div></header><div id="errors"></div><div id="sync-sources" class="sync-sources" aria-label="数据同步状态"></div>
-<div class="rotation tuning-strip" id="tuning">
-  <button type="button" id="tuning-toggle" role="switch" aria-label="自动调参总开关" aria-checked="false" aria-describedby="rotation tuning-message" disabled>
-    <span class="track" aria-hidden="true"></span>自动调参<span id="tuning-state">读取中</span>
-  </button>
-  <div class="tuning-summary">
-    <span id="rotation" aria-live="polite">正在读取调参状态</span>
-    <a id="tuning-link" target="_blank" rel="noopener noreferrer" hidden>前往调参控制台</a>
-    <span id="tuning-message" role="status"></span>
-  </div>
-  <div class="policy-actions">
-    <div class="rule-switches" id="rule-switches" hidden>
-      <label><input type="checkbox" role="switch" id="rule-ttft" disabled>首字自动调档</label>
-      <label><input type="checkbox" role="switch" id="rule-tps" disabled>TPS 调档与静置</label>
-      <label><input type="checkbox" role="switch" id="rule-breaker" disabled>503 静置移组</label>
-      <button type="button" id="rule-save" hidden disabled>保存开关</button>
+<div class="tuning-strip" id="tuning">
+  <div class="tuning-head">
+    <button type="button" id="tuning-toggle" role="switch" aria-label="自动调参总开关" aria-checked="false" aria-describedby="tuning-state rotation tuning-message" disabled>
+      自动调参<span class="track" aria-hidden="true"></span>
+    </button>
+    <span id="tuning-state" role="status">读取中</span>
+    <span id="tuning-group" hidden></span>
+    <div class="tuning-metrics" id="tuning-metrics" hidden>
+      <span id="operating-metric">组内投产 <b id="tuning-operating">—</b></span>
+      <span>已纳入 <b id="tuning-included">—</b></span>
+      <span id="excluded-metric">未纳入 <b id="tuning-excluded">—</b></span>
+      <span id="resting-metric">静置中 <b id="tuning-resting">—</b></span>
     </div>
-    <button type="button" id="scope-preview" hidden disabled>核对全部账号</button>
   </div>
-  <details id="scope-saved" hidden><summary id="scope-count"></summary><div id="scope-members"></div></details>
+  <div class="rule-switches" id="rule-switches" hidden>
+    <label>
+      <span class="rule-symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 10-13h-8z"/></svg></span>
+      <span><b>首字自动调档</b><small>按首字延迟逐级调整优先级</small></span>
+      <input type="checkbox" role="switch" id="rule-ttft" aria-label="首字自动调档" disabled>
+    </label>
+    <label>
+      <span class="rule-symbol speed" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3.5 18a10 10 0 1 1 17 0H3.5zM12 14l5-6M5 12h1m6-7v1m6 6h1"/><circle cx="12" cy="14" r="1.4"/></svg></span>
+      <span><b>TPS 调档与静置</b><small>4 档仍低速时静置 10 分钟</small></span>
+      <input type="checkbox" role="switch" id="rule-tps" aria-label="TPS 调档与静置" disabled>
+    </label>
+    <label>
+      <span class="rule-symbol breaker" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5zM12 7v5m0 4v.1"/></svg></span>
+      <span><b>503 静置移组</b><small>指定过载报错时静置 72 小时</small></span>
+      <input type="checkbox" role="switch" id="rule-breaker" aria-label="503 静置移组" disabled>
+    </label>
+  </div>
+  <div class="tuning-foot" id="tuning-foot" hidden>
+    <div class="tuning-timing">
+      <span id="enroll-mode"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15-6l3 3m0-6v6h-6M21 13a9 9 0 0 1-15 6l-3-3m0 6v-6h6"/></svg><span id="enroll-label"></span></span>
+      <span id="roster-check">名单核对 <time id="roster-time">—</time></span>
+      <span id="last-evaluation">最近评估 <time id="evaluation-time">—</time></span>
+      <span id="tuning-zone">北京时间</span>
+    </div>
+    <a id="tuning-link" target="_blank" rel="noopener noreferrer" hidden>前往调参控制台</a>
+    <button type="button" id="scope-preview" hidden disabled>核对全部账号</button>
+    <button type="button" id="scope-count" aria-controls="scope-saved" aria-expanded="false" hidden>名单与授权<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+  </div>
+  <div id="rotation" role="status"></div>
+  <div id="tuning-message" role="status"></div>
+  <div id="scope-saved" hidden>
+    <strong id="scope-info"></strong><div id="scope-members"></div><div id="rule-notice"></div>
+  </div>
   <div id="scope-options" hidden>
     <div id="scope-eligible"></div><div id="scope-excluded"></div>
-    <small>核对只读取账号。开启前请确认调参密钥可读取无分组账号，并有移出和恢复原组的权限。开启时会再次核对名单。</small>
+    <small id="scope-notice"></small>
     <button type="button" id="scope-start" disabled>开启全部符合条件的账号</button>
     <button type="button" id="scope-cancel">取消核对</button>
   </div>
@@ -140,7 +202,7 @@
 <tr><td>仅用首字调档时，每个满窗类型均至多 2 条慢，慢率差低于 15 个百分点</td><td>恢复一档，最高 1 档</td><td>每类至少 5 条新样本。无流量不升档</td></tr>
 <tr><td>TPS 低于 15 tok/s 的请求至少 3 条</td><td>每批降一档，1 → 2 → 3 → 4</td><td>已在 4 档仍命中，即使没有 503 也移组静置 10 分钟。到期回原组，保留 4 档并重新采样</td></tr>
 <tr><td>TPS 低于 15 tok/s 的请求至多 1 条</td><td>每批恢复一档，最高 1 档</td><td>恰好 2 条时 TPS 不调档。两项都开启时，首字任一满窗超 5 秒超过 2 条或 TPS 新样本不足，均不升档</td></tr>
-</tbody></table></div><p>TPS 和 503 可以分别移组。要停止所有新移组，请同时关闭这两项并保存。已静置账号仍会到期恢复。全局暂停会同时暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
+</tbody></table></div><p>TPS 和 503 可以分别移组。要停止所有新移组，请关闭这两项开关。已静置账号仍会到期恢复。全局暂停会同时暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
 </div>
 <details class="legacy-records"><summary>旧版恢复与静置记录 <span id="legacy-count"></span></summary>
 <section id="rotation-log"><div class="head"><div><h2>历史静置日志</h2><p>查看升级前的静置记录及后续恢复结果。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation"><div class="head"><div><h2>旧版待恢复</h2><p>升级前已离组的账号可按原记录提前恢复。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section>
@@ -295,7 +357,7 @@ function renderSyncSources() {
   for (const note of notes) items.push('<span class="sync-source">'+esc(note)+'</span>');
   $('sync-sources').innerHTML = items.join('');
 }
-let controlBusy = false, scopePreview = null, ruleDraft = null;
+let controlBusy = false, scopePreview = null, ruleDraft = null, scopeExpanded = false;
 const ruleNames = ['ttft','tps','breaker'];
 function ruleText(rules) {
   return '首字自动调档'+(rules.ttft ? '开' : '关')+' · TPS 调档与静置'+(rules.tps ? '开' : '关')+
@@ -319,6 +381,14 @@ function masterOn(t) {
   // Older servers report running=true even on a new installation without a roster.
   return t.master_on ?? Boolean(t.running && !t.checking && (t.active || t.member_count || t.confirmed_at || t.verified_at));
 }
+function tuningTime(id, value) {
+  const stamp = typeof value === 'number' ? value : Date.parse(value)/1000;
+  const full = beijingTime(stamp);
+  const today = beijingTime(Date.now()/1000).slice(0,10);
+  const field = $(id);
+  field.textContent = full.startsWith(today) ? full.slice(11) : full === '—' ? '—' : full.slice(5);
+  field.title = full === '—' ? '' : full+' 北京时间';
+}
 function renderTuningStatus(tuning = {}, rotation = {}) {
   const ready = tuning.enabled === true && tuning.policy === 'ttft_503' && tuning.can_control === true &&
     Number.isSafeInteger(tuning.version) && typeof tuning.running === 'boolean';
@@ -327,95 +397,126 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   const paused = tuning.running === false && (bound || tuning.member_count || tuning.auto_enroll);
   const members = tuning.members || [];
   const rules = {tps:false,...(tuning.rules || {ttft:true,breaker:true})};
-  if (!ready || !currentScope(tuning, scopePreview)) scopePreview = null;
-  if (!ready || !currentScope(tuning, ruleDraft))
-    ruleDraft = ready ? {...scopeFields(tuning), rules:{...rules,
-      tps:tuning.rules?.tps ?? (!bound && !members.length && !tuning.checking)}} : null;
-  const draft = ruleDraft?.rules || rules;
-  const changed = ruleNames.some(name => draft[name] !== rules[name]);
   const canPreview = Boolean(ready && tuning.group_id && tuning.key_ref && !tuning.pending && !tuning.checking &&
     !on && (!tuning.all_group || tuning.can_follow));
-  if (!canPreview) scopePreview = null;
+  if (!canPreview || !currentScope(tuning, scopePreview)) scopePreview = null;
+  // Only an unconfirmed roster has a draft. Existing switches always reflect the server.
+  if (!ready || (bound && !scopePreview)) ruleDraft = null;
+  else if (!currentScope(tuning, ruleDraft)) ruleDraft = {...scopeFields(tuning), rules:{...rules,
+    tps:tuning.rules?.tps ?? (!bound && !members.length && !tuning.checking)}};
+  const draft = ruleDraft?.rules || rules;
   const inactiveRules = !ruleNames.some(name => rules[name]);
+  const roster = tuning.roster || {};
+  const following = ready && tuning.auto_enroll === true;
+  const count = tuning.member_count ?? members.length;
+  const metrics = ready || Number.isSafeInteger(tuning.member_count);
+  $('tuning-group').hidden = !ready || !tuning.group_id;
+  $('tuning-group').textContent = ready && tuning.group_id ? '分组 '+tuning.group_id : '';
+  $('tuning-metrics').hidden = !metrics;
+  $('operating-metric').hidden = $('excluded-metric').hidden = !following;
+  $('resting-metric').hidden = !ready;
+  $('tuning-included').textContent = metrics ? String(count) : '—';
+  $('tuning-operating').textContent = following && roster.checked ? String(roster.operating ?? '—') : '—';
+  $('tuning-excluded').textContent = following && roster.checked ? String(roster.excluded ?? '—') : '—';
+  $('tuning-excluded').setAttribute('data-alert', String(Boolean(following && roster.excluded)));
+  $('tuning-resting').textContent = ready ? String(tuning.resting_count ?? 0) : '—';
+  $('tuning-resting').setAttribute('data-alert', String(Boolean(ready && tuning.resting_count)));
+  const mode = following ? (on ? '每分钟自动纳入新增投产账号' : '新增账号同步已暂停') :
+    ready && bound ? '固定名单，不自动扩展' : ready && tuning.can_follow ? '开启后自动纳入新增投产账号' : '';
+  $('enroll-mode').hidden = !mode;
+  $('enroll-label').textContent = mode;
+  $('roster-check').hidden = !following;
+  $('last-evaluation').hidden = !bound && !tuning.last_evaluated_at;
+  $('tuning-zone').hidden = !following && $('last-evaluation').hidden;
+  tuningTime('roster-time',following ? roster.checked : null);
+  tuningTime('evaluation-time',tuning.last_evaluated_at);
+
   const status = [];
   if (tuning.enabled === undefined) status.push('等待服务器返回调参状态');
   else if (tuning.enabled === false) status.push(tuning.readonly || '本实例未启用自动调参');
-  else if (on) status.push(!tuning.active ? '总开关已开，策略未生效，请核对授权' :
-    inactiveRules ? '三项规则全关，仅核对回执和到期恢复' : '策略运行中');
-  else if (paused) status.push('已暂停自动调档、移组和到期回组');
-  else if (!ready && !tuning.readonly) status.push('自动调参未就绪');
-  if (ready && tuning.group_id) status.push('分组 '+tuning.group_id);
-  if (scopePreview) status.push('请核对名单和规则，确认后才会开启');
+  else if (on && !tuning.active) status.push('总开关已开，策略未生效，请核对授权');
+  else if (on && inactiveRules) status.push('三项规则均已关闭，仅核对回执和到期回组');
+  else if (paused) status.push('自动调档、移组和到期回组均已暂停，账号接单状态不变');
+  else if (!ready && !on && !tuning.readonly) status.push('自动调参未就绪');
+  if (scopePreview) status.push('请核对名单和规则，点击下方按钮开启');
   else if (canPreview && !bound && !members.length) status.push('尚未开启，点击总开关核对名单，确认后才会开启');
-  if (ready && tuning.auto_enroll) {
-    status.push(tuning.running ? '每分钟自动纳入新增投产账号' : '新增账号同步已暂停');
-    const r = tuning.roster || {};
-    if (r.checked) status.push('上次核对 '+beijingTime(r.checked)+' · 组内开启调度 '+r.operating+' 个 · 未纳入 '+r.excluded+' 个');
-    if (r.error) status.push(r.error);
-  } else if (ready && tuning.can_follow && !bound) status.push('全组开启后自动纳入新增投产账号');
-  else if (ready && bound) status.push('固定名单，不自动扩展');
-  if (tuning.member_count) status.push('已纳入 '+tuning.member_count+' 个账号');
-  if (tuning.rules && (bound || tuning.member_count || on)) status.push(ruleText(rules));
-  else if (tuning.enabled && !tuning.readonly) status.push('首字调档 · TPS 在 4 档再次低速静置 10 分钟 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
   if (ready) {
     if (!tuning.group_id || !tuning.key_ref) status.push('请配置一个分组和有效的调参密钥');
     else if (tuning.checking) status.push('旧版移组核验待恢复');
     else if (tuning.all_group && !tuning.can_follow && !bound) status.push('整组开启需要已认证的具名调度操作员');
     else if (!bound && !members.length && !tuning.all_group) status.push('登记名单共 '+tuning.registered+' 个账号');
     else if (!bound && members.length) status.push('授权已变化，请核对记录');
-    if (tuning.resting_count) status.push('静置中 '+tuning.resting_count+' 个账号');
     if (tuning.unconfirmed) status.push('请先核对未确认的操作');
     else if (tuning.pending && !tuning.resting_count) status.push('有静置或待核对记录');
-    if (tuning.key_ref) status.push('授权标识 '+tuning.key_ref);
-    if (changed && bound && !scopePreview) status.push(on ? '开关修改待保存' : '请先保存规则修改，再恢复调参');
+    if (on && tuning.resting_count) status.push(tuning.resting_count+' 个账号静置中，关闭总开关会暂停到期回组');
+    if (following && roster.error) status.push(roster.error);
   }
-  if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
   if (tuning.error || (tuning.running !== false && !canPreview && tuning.waiting)) status.push(tuning.error || tuning.waiting);
   if (tuning.enabled && tuning.readonly) status.push(tuning.readonly);
-  if (rotation.storage_error) status.push('旧版恢复记录异常：' + rotation.storage_error);
+  if (rotation.storage_error) status.push('旧版恢复记录异常 · '+rotation.storage_error);
   const pending = new Set([...(rotation.pending || []), ...(rotation.active || [])].map(x => x.key)).size;
   $('legacy-count').textContent = pending ? '（待处理 '+pending+' 个）' : '';
   if (pending) status.push('调度策略中有 '+pending+' 个旧版记录待处理');
   $('rotation').textContent = status.join(' · ');
-  const toggle = $('tuning-toggle'), preview = $('scope-preview'), save = $('rule-save');
+  const warning = Boolean(tuning.error || tuning.unconfirmed || (on && !tuning.active) || roster.error || rotation.storage_error);
+  $('rotation').setAttribute('data-warning',String(warning || paused || tuning.resting_count > 0));
+  const toggle = $('tuning-toggle'), preview = $('scope-preview');
   const link = $('tuning-link');
   link.hidden = !(tuning.enabled === false && tuning.control_url?.startsWith('https://'));
   link.href = link.hidden ? '' : tuning.control_url;
   toggle.setAttribute('aria-checked', String(on));
-  toggle.disabled = !ready || controlBusy || Boolean(scopePreview) || tuning.checking === true ||
-    (!on && (bound ? changed || tuning.unconfirmed === true : !canPreview));
-  $('tuning-state').textContent = controlBusy ? '处理中' : scopePreview ? '待确认' :
+  toggle.disabled = !ready || Boolean(controlBusy) || Boolean(scopePreview) || tuning.checking === true ||
+    (!on && (bound ? tuning.unconfirmed === true : !canPreview));
+  $('tuning-state').textContent = controlBusy ? (controlBusy==='preview' ? '核对中' : '保存中') : scopePreview ? '待确认' :
     tuning.enabled === undefined ? '读取中' : tuning.enabled === false ? '只读' :
     on ? (tuning.active ? '已开启' : '未生效') : paused ? '已暂停' : ready ? '未开启' : '不可操作';
-  toggle.title = toggle.disabled ? $('rotation').textContent : on ? '暂停自动调参' :
-    bound ? '恢复已确认名单的自动调参' : '先核对投产名单，再确认开启';
+  $('tuning-state').setAttribute('data-mode',warning ? 'warning' : on && !controlBusy ? 'active' : 'idle');
+  toggle.title = toggle.disabled ? $('rotation').textContent : on ? '暂停自动调参及到期回组' :
+    bound ? '恢复自动调参和到期回组' : '先核对投产名单，再确认开启';
   preview.hidden = !canPreview || (!bound && !scopePreview && !members.length);
-  preview.disabled = controlBusy || !canPreview;
+  preview.disabled = Boolean(controlBusy) || !canPreview;
   preview.textContent = scopePreview ? '重新核对名单' : '核对全部账号';
-  $('rule-switches').hidden = !ready || !(bound || canPreview);
+  $('rule-switches').hidden = !(ready && (bound || canPreview)) && !(tuning.enabled && tuning.rules && (on || paused));
   for (const name of ruleNames) {
     const input = $('rule-'+name);
-    input.checked = draft[name];
-    input.disabled = controlBusy || $('rule-switches').hidden;
+    input.checked = Boolean(draft[name]);
+    input.disabled = !ready || Boolean(controlBusy) || $('rule-switches').hidden || tuning.checking === true;
   }
-  save.hidden = !bound || !changed || !ready || Boolean(scopePreview);
-  save.disabled = save.hidden || controlBusy;
-  $('scope-saved').hidden = !ready || !members.length;
-  $('scope-count').textContent = ready && members.length ? '当前名单 · '+members.length+' 个账号' : '';
+  const details = $('scope-count');
+  details.hidden = !ready || !tuning.key_ref || Boolean(scopePreview);
+  if (details.hidden) scopeExpanded = false;
+  $('scope-saved').hidden = !scopeExpanded;
+  details.setAttribute('aria-expanded', String(scopeExpanded));
+  $('scope-info').textContent = ready ? '当前名单 '+members.length+' 个账号 · 授权标识 '+(tuning.key_ref || '—') : '';
   $('scope-members').textContent = ready && members.length ? '#'+members.join('、#') : '';
+  $('rule-notice').textContent = ready ? ruleNotice(draft) : '';
+  $('tuning-foot').hidden = !mode && $('tuning-zone').hidden && link.hidden && preview.hidden && details.hidden;
   $('scope-options').hidden = !scopePreview;
   const ids = scopePreview?.eligible || [], excluded = scopePreview?.excluded || [];
   $('scope-eligible').textContent = scopePreview ? '符合条件 '+ids.length+' 个'+(ids.length ? ' · #'+ids.join('、#') : '') : '';
   $('scope-excluded').textContent = excluded.length ? '排除 '+excluded.length+' 个 · #'+excluded.join('、#')+'。请核对暂挂、可用性、分组、优先级及模型。' : '';
-  $('scope-start').disabled = !ids.length || controlBusy || !canPreview;
-  $('scope-cancel').disabled = controlBusy;
+  $('scope-notice').textContent = scopePreview ? '授权标识 '+tuning.key_ref+' · '+ruleNotice(draft) : '';
+  $('scope-start').disabled = !ids.length || Boolean(controlBusy) || !canPreview;
+  $('scope-cancel').disabled = Boolean(controlBusy);
   $('scope-start').textContent = '开启全部 '+ids.length+' 个符合条件的账号'+(tuning.can_follow?'，新增投产账号自动加入':'');
 }
+$('scope-count').onclick = () => {
+  if ($('scope-count').hidden) return;
+  scopeExpanded = !scopeExpanded;
+  $('scope-count').setAttribute('aria-expanded', String(scopeExpanded));
+  $('scope-saved').hidden = !scopeExpanded;
+};
 for (const name of ruleNames) {
   $('rule-'+name).onchange = () => {
-    if (controlBusy || !state.tuning?.can_control || !currentScope(state.tuning, ruleDraft)) return;
-    ruleDraft.rules[name] = $('rule-'+name).checked;
-    renderTuningStatus(state.tuning, state.rotation);
+    const t = state.tuning, input = $('rule-'+name);
+    if (controlBusy || !t?.can_control || input.disabled) return;
+    if (currentScope(t, ruleDraft)) {
+      ruleDraft.rules[name] = input.checked;
+      renderTuningStatus(t, state.rotation);
+    } else if ((t.confirmed_at || t.verified_at) && Array.isArray(t.members)) {
+      const rules = {tps:false,...t.rules,[name]:input.checked};
+      return postTuning('rules', {...scopeFields(t),members:t.members,rules}, t);
+    }
   };
 }
 function previewTuningScope() {
@@ -435,29 +536,13 @@ $('scope-start').onclick = () => {
   if (controlBusy || !t?.can_control || $('scope-start').disabled || !currentScope(t, scopePreview) ||
       !currentScope(t, ruleDraft)) return;
   const members = scopePreview.eligible, rules = ruleDraft.rules;
-  const follow = t.can_follow ? '此后每分钟核对该组，新增符合条件的投产账号自动加入，停调或离组后停止新调参。' : '';
-  if (!confirm('确认对分组 '+t.group_id+' 名单中全部 '+members.length+' 个账号开启策略？'+follow+ruleNotice(rules))) return;
   return postTuning('start', {...scopeFields(t),members,rules,...(t.can_follow ? {auto_enroll:true} : {})}, t);
-};
-$('rule-save').onclick = () => {
-  const t = state.tuning;
-  if (controlBusy || !t?.can_control || $('rule-save').disabled || !currentScope(t, ruleDraft)) return;
-  const rules = ruleDraft.rules;
-  if (!confirm('确认修改当前 '+t.members.length+' 个账号的开关？'+ruleNotice(rules))) return;
-  return postTuning('rules', {...scopeFields(t),members:t.members,rules}, t);
 };
 $('tuning-toggle').onclick = () => {
   const t = state.tuning;
   if (controlBusy || !t?.can_control || $('tuning-toggle').disabled) return;
   const running = !masterOn(t);
   if (running && !(t.confirmed_at || t.verified_at)) return previewTuningScope();
-  const count = t.members.length;
-  const rests = t.resting_count ? '当前有 '+t.resting_count+' 个账号静置中。' : '';
-  if (!confirm(running ?
-      '确认恢复分组 '+t.group_id+' 的自动调参？当前名单 '+count+' 个账号。'+
-      (t.auto_enroll ? '恢复后自动纳入新增投产账号。' : '')+rests+'到期账号将优先回组。'+ruleNotice(t.rules) :
-      '确认暂停自动调参？当前名单 '+count+' 个账号。'+rests+
-      '暂停期间停止自动调档、移组和到期回组，保留名单和已保存规则。账号调度状态不变。')) return;
   const body = {version:t.version,running};
   if (running) {
     body.members = t.members;
@@ -466,8 +551,9 @@ $('tuning-toggle').onclick = () => {
   return postTuning('control', body, t);
 };
 async function postTuning(action, body, tuning) {
-  controlBusy = true;
-  $('tuning-message').textContent = action === 'preview' ? '正在只读核对全部账号…' : '正在确认策略状态…';
+  controlBusy = action;
+  $('tuning-message').textContent = '';
+  $('tuning-message').setAttribute('data-warning','true');
   renderTuningStatus(tuning, state.rotation);
   try {
     const url = {control:'/api/tuning/control',rules:'/api/tuning/rules',
