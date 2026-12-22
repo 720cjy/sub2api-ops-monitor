@@ -59,10 +59,12 @@ schedule_journal = account_monitor.ScheduleJournal(reset_card_actions)
 account_tuner = account_tuning.Tuning(reset_card_actions)
 tuning_write_lock = threading.Lock()
 tuning_wakeup = threading.Event()
-# Start with one verified account. Expanding scope is always a separate operator action.
+# "all" permits discovery in one registered group. A saved roster still gates every write.
 TUNING_POLICY = account_policy.POLICY
 TUNING_ENABLED = ACCOUNT_MONITOR_ENABLED and account_tuning.configured()
-TUNING_ACCOUNTS = account_tuning.ids("OPS_ACCOUNT_TUNING_ACCOUNT_IDS", 16) if TUNING_ENABLED else frozenset()
+TUNING_ALL = TUNING_ENABLED and os.getenv("OPS_ACCOUNT_TUNING_ACCOUNT_IDS", "").strip() == "all"
+TUNING_ACCOUNTS = (account_tuning.ids("OPS_ACCOUNT_TUNING_ACCOUNT_IDS")
+                   if TUNING_ENABLED and not TUNING_ALL else frozenset())
 TUNING_GROUPS = account_tuning.ids("OPS_ACCOUNT_TUNING_GROUP_IDS", 8) if TUNING_ENABLED else frozenset()
 TUNING_API_KEY = os.getenv("OPS_ACCOUNT_TUNING_API_KEY", "").strip() if TUNING_ENABLED else ""
 tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样"}
@@ -72,7 +74,7 @@ AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
 membership_key = TUNING_MEMBERSHIP_KEY or API_KEY
-TUNING_READY = bool(TUNING_ACCOUNTS and TUNING_GROUPS and TUNING_API_KEY.startswith("adm_sc_")
+TUNING_READY = bool((TUNING_ACCOUNTS or TUNING_ALL) and TUNING_GROUPS and TUNING_API_KEY.startswith("adm_sc_")
                     and membership_key and not membership_key.startswith("adm_sc_"))
 POLL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "30")))
 PAGE_SIZE = max(10, min(500, int(os.getenv("OPS_PAGE_SIZE", "500"))))
@@ -2399,12 +2401,13 @@ class EventBackend(TuningBackend):
     def scope():
         return TUNING_GROUPS
 
-    def inspect(self, aid, groups, resting=None, *, ungrouped=False):
-        if aid not in TUNING_ACCOUNTS or schedule_journal.pending(aid):
+    def inspect(self, aid, groups, resting=None, *, ungrouped=False, candidate=False):
+        if (not TUNING_ALL and aid not in TUNING_ACCOUNTS) or schedule_journal.pending(aid):
             return None
-        if any(str(entry["account_id"]) == str(aid) and entry["status"] != "ready"
-               for entry in store.rotation.entries.values()):
-            return None
+        with store.rotation.lock:
+            if any(str(entry["account_id"]) == str(aid) and entry["status"] != "ready"
+                   for entry in store.rotation.entries.values()):
+                return None
         row = self.detail(aid)
         full = read_account(self.membership_reader, str(aid))
         params = account_tuning.parameters(full)
@@ -2429,6 +2432,11 @@ class EventBackend(TuningBackend):
                 return None
         elif not members or not set(members) <= groups or full.get("status") != "active":
             return None
+        if candidate:
+            models = explicit_models(full)
+            if (not models or not candidate_available(full, None, self.now())
+                    or not all(candidate_available(full, m, self.now()) for m in models)):
+                return None
         return dict(params, groups=members)
 
     def matches(self, aid, expected):
@@ -2450,12 +2458,17 @@ class EventBackend(TuningBackend):
         pilot = state.get("pilot", {})
         pending = state.get("event_policy", {}).get(str(aid), {}).get("intent", {})
         if (not pilot_matches(pilot, aid) or not (pilot.get("checking") or
-                (pilot.get("verified_at") and state.get("paused") is False))
+                (scope_confirmed(pilot) and state.get("paused") is False))
                 or pending.get("expected") != after or pending.get("before") != before
                 or before["concurrency"] != after["concurrency"]
                 or (before["groups"] or after["groups"]) != [pilot["group"]]):
-            raise APIError("写入未绑定单账号试点或操作记录")
-        if (aid not in TUNING_ACCOUNTS or not TUNING_API_KEY.startswith("adm_sc_")
+            raise APIError("写入未绑定授权名单或操作记录")
+        if not pilot.get("checking"):
+            flags = policy_flags(state)
+            if ((before["groups"] and not after["groups"] and not flags["breaker"])
+                    or (before["priority"] != after["priority"] and not flags["ttft"])):
+                raise APIError("对应自动策略已关闭")
+        if (not TUNING_API_KEY.startswith("adm_sc_")
                 or not account_policy.positive(after["priority"]) or after["priority"] > 4):
             raise APIError("无效策略范围")
         body = {}
@@ -2463,7 +2476,7 @@ class EventBackend(TuningBackend):
             original = before["groups"] or after["groups"]
             if (bool(before["groups"]) == bool(after["groups"]) or not original
                     or not all(account_policy.positive(g) for g in original) or not set(original) <= TUNING_GROUPS):
-                raise APIError("禁止操作试点以外的分组")
+                raise APIError("禁止操作授权以外的分组")
             body["group_ids"] = after["groups"]
         if before["priority"] != after["priority"]:
             body["priority"] = after["priority"]
@@ -2484,29 +2497,168 @@ def selected_accounts(pilot):
     """An upgrade must never admit extra accounts from the configured allowlist."""
     primary = pilot.get("id")
     ids = pilot.get("members", [primary])
-    if (not isinstance(ids, list) or not 1 <= len(ids) <= 16
+    if (not isinstance(ids, list) or not ids
             or not all(account_policy.positive(n) for n in ids)
-            or primary not in ids or sorted(set(ids)) != ids):
+            or (not pilot.get("confirmed_at") and primary not in ids) or sorted(set(ids)) != ids):
         return ()
     return tuple(ids)
 
 
+def registered_accounts(state=None):
+    if not TUNING_ALL:
+        return TUNING_ACCOUNTS
+    if state is None:
+        state = account_tuner.read()
+    # A held member may be excluded by the next preview. Keep its manual resume control reachable.
+    return frozenset(selected_accounts(state.get("pilot", {}))).union(state["holds"])
+
+
+def scope_confirmed(pilot):
+    return bool(pilot.get("verified_at") or pilot.get("confirmed_at"))
+
+
 def pilot_matches(pilot, aid):
-    return (account_policy.positive(aid) and aid in TUNING_ACCOUNTS and aid in selected_accounts(pilot)
+    return (account_policy.positive(aid) and (TUNING_ALL or aid in TUNING_ACCOUNTS)
+            and aid in selected_accounts(pilot)
             and TUNING_GROUPS == {pilot.get("group")} and bool(writer_ref())
             and pilot.get("writer") == writer_ref()
             and (not pilot.get("checking") or aid == pilot["id"]))
 
 
 def eligible_member(backend, aid, group):
-    account = backend.inspect(aid, {group})
-    if not account or account["groups"] != [group]:
-        return False
-    row = read_account(backend.membership_reader, str(aid))
-    models = explicit_models(row)
-    return (group_ids_for(row) == [group] and bool(models)
-            and candidate_available(row, None, backend.now())
-            and all(candidate_available(row, m, backend.now()) for m in models))
+    account = backend.inspect(aid, {group}, candidate=True)
+    return bool(account and account["groups"] == [group])
+
+
+def policy_flags(state):
+    # Existing deployments used both policies together.
+    return state.get("rules", {"ttft": True, "breaker": True})
+
+
+def group_candidates(client, group):
+    """Only enumerate the restricted writer's directory. Never use a clipped page as a roster."""
+    seen = set()
+    total = None
+    for page in range(1, MAX_API_PAGES + 1):
+        result = client.get("/api/v1/admin/accounts", {
+            "group": str(group), "page": str(page), "page_size": "100", "platform": "openai", "type": "oauth"})
+        meta = page_meta(result)
+        items = unwrap(result).get("items")
+        if total is None:
+            total = meta.get("total")
+        if (total is None or total < 0 or meta.get("total") != total or meta.get("page") != page
+                or not isinstance(items, list) or (not items and total)):
+            raise APIError("分组目录不完整")
+        for item in items:
+            aid = item.get("id")
+            if not account_policy.positive(aid) or aid in seen or group not in group_ids_for(item):
+                raise APIError("分组目录发生变化")
+            seen.add(aid)
+        if len(seen) == total:
+            return sorted(seen)
+        if len(seen) > total or page >= meta.get("pages", MAX_API_PAGES):
+            break
+    raise APIError("分组目录未读完")
+
+
+scope_slots = threading.BoundedSemaphore(1)
+
+
+def full_scope(group, version, actor, key_ref, requested=None, rules=None):
+    """Preview or atomically start the exact current eligible set. No account mutations."""
+    global tuning_status
+
+    def ready(state):
+        return (TUNING_GROUPS == {group} and key_ref and key_ref == writer_ref()
+                and state.get("control_version", 0) == version
+                and (not state.get("pilot") or state.get("paused") is True)
+                and not state.get("pilot", {}).get("checking")
+                and not state["trial"] and not account_policy.active(state))
+
+    with tuning_write_lock, store.rotation.lock:
+        state = account_tuner.read()
+        if not ready(state):
+            return "请核对授权、暂停策略并结清静置和在途操作后刷新", {}
+        store.rotation.ensure_storage()
+        revision = store.rotation.schedule_revision, store.rotation.file_signature
+    backend = EventBackend()
+    candidates = group_candidates(backend.client, group) if TUNING_ALL else sorted(TUNING_ACCOUNTS)
+    if any(i >= 2**53 for i in candidates):
+        return "名单含浏览器无法准确表示的账号 ID，未开启", {}
+
+    def check(aid):
+        return aid not in state["holds"] and eligible_member(backend, aid, group)
+
+    # Fail the whole preview on a read failure. Never silently shrink a requested rollout.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        allowed = [aid for aid, ok in zip(candidates, pool.map(check, candidates)) if ok]
+    if requested is not None:
+        if (not allowed or requested != allowed or not all(account_policy.positive(i) for i in requested)):
+            return "可用名单已变化或没有符合条件的账号，请重新核对全部账号", {}
+        if rules["breaker"]:
+            end = int(time.time()) - account_policy.LAG
+            policy_logs(dict.fromkeys(allowed, end-60), end)
+
+    with tuning_write_lock, store.rotation.lock:
+        live = account_tuner.read()
+        store.rotation.ensure_storage()
+        if (not ready(live) or live.get("pilot") != state.get("pilot") or live["holds"] != state["holds"]
+                or revision != (store.rotation.schedule_revision, store.rotation.file_signature)):
+            return "核对期间调度、名单或授权已变化，请重新核对", {}
+        if requested is None:
+            return "", {"eligible": allowed, "excluded": sorted(set(candidates) - set(allowed))}
+        stamp = time.time()
+        live.update(paused=False, control_version=version+1, rules=rules,
+                    pilot=dict(group=group, writer=key_ref, members=allowed, confirmed_at=stamp),
+                    event_policy={str(i): account_policy.fresh(stamp) for i in allowed})
+        for aid in allowed:
+            summary = live["accounts"].get(str(aid), {})
+            for field in ("reason", "waiting_503", "score", "rest_until", "slow_count", "watch_until"):
+                summary.pop(field, None)
+        event = dict(kind="start", at=stamp, actor=redact_text(actor), group=group, members=allowed,
+                     count=len(allowed), version=version+1, rules=rules)
+        account_tuner.save(live, event=(secrets.token_hex(16), event))
+        tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样"}
+        tuning_wakeup.set()
+        return "", {}
+
+
+def change_rules(group, version, actor, key_ref, members, rules):
+    """Pause either source of new actions without interrupting pending receipts or timed returns."""
+    global tuning_status
+    with tuning_write_lock:
+        state = account_tuner.read()
+        pilot = state.get("pilot", {})
+        if (state.get("control_version", 0) != version or not scope_confirmed(pilot)
+                or pilot.get("checking") or group != pilot.get("group") or key_ref != writer_ref()
+                or not members or not all(account_policy.positive(i) for i in members)
+                or tuple(members) != selected_accounts(pilot) or not set(members) <= registered_accounts(state)
+                or not pilot_matches(pilot, members[0])):
+            return "策略、名单或授权已变化，请刷新后重试"
+        previous = policy_flags(state)
+        if rules == previous:
+            return "开关未变化"
+        stamp = time.time()
+        for aid in members:
+            key = str(aid)
+            node = state["event_policy"][key]
+            summary = state["accounts"].get(key, {})
+            if previous["breaker"] != rules["breaker"]:
+                node["breaker_since"] = stamp
+                node.pop("deferred", None)
+                if summary.pop("waiting_503", False):
+                    summary.pop("reason", None)
+            if previous["ttft"] != rules["ttft"]:
+                node["ttft_since"] = stamp
+                node.pop("score", None)
+                summary.pop("score", None)
+        state.update(rules=rules, control_version=version+1)
+        event = dict(kind="rules", at=stamp, actor=redact_text(actor), group=group, members=members,
+                     version=version+1, rules=rules, previous_rules=previous)
+        account_tuner.save(state, event=(secrets.token_hex(16), event))
+        tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "已暂停" if state.get("paused") else "等待采样"}
+        tuning_wakeup.set()
+        return ""
 
 
 def rollout(aid, group, version, actor, requested=None):
@@ -2524,16 +2676,14 @@ def rollout(aid, group, version, actor, requested=None):
         if not ready(state):
             return "须先暂停已核验的试点并结清离组和待核对操作", []
         original = state["pilot"]
-        if requested is not None and (not isinstance(requested, list) or not 1 <= len(requested) <= 16
+        if requested is not None and (not isinstance(requested, list) or not requested
                 or any(not account_policy.positive(i) for i in requested)
                 or requested != sorted(set(requested)) or aid not in requested
                 or not set(requested) <= TUNING_ACCOUNTS):
             return "名单无效或超出登记范围", []
         current = selected_accounts(original)
-        limit = 3 if len(current) < 3 else 8 if len(current) < 8 else 16
-        if requested is not None and requested != [aid] and (
-                len(requested) > limit or not set(current) <= set(requested)):
-            return "请按批次扩展，或先缩回原核验账号", []
+        if requested is not None and requested != [aid] and not set(current) <= set(requested):
+            return "不能部分替换原名单，请使用全量核对", []
     candidates = sorted(TUNING_ACCOUNTS) if requested is None else requested
     allowed = []
     backend = EventBackend()
@@ -2671,30 +2821,31 @@ def change_tuning(running, version, actor, aid, members=None):
     with tuning_write_lock:
         state = account_tuner.read()
         pilot = state.get("pilot", {})
-        if (pilot.get("id") != aid or not pilot.get("verified_at") or pilot.get("checking")
+        if (pilot.get("id") != aid or not scope_confirmed(pilot) or pilot.get("checking")
                 or version != state.get("control_version", 0)):
-            return "核验未通过、试点不匹配或开关版本已变化"
+            return "名单未确认或开关版本已变化"
         if running:
             ids = selected_accounts(pilot)
-            if ((len(ids) > 1 or members is not None) and
+            if ((aid is None or len(ids) > 1 or members is not None) and
                     (not isinstance(members, list) or not all(account_policy.positive(i) for i in members)
                      or tuple(members) != ids)):
                 return "须确认当前完整名单，刷新后重试"
-            if (not pilot_matches(pilot, aid) or not set(ids) <= TUNING_ACCOUNTS
-                    or state["trial"] or set(ids).intersection(state["holds"])
-                    or any(k not in {str(i) for i in ids} and ("intent" in v or "rest" in v)
+            keys = {str(i) for i in ids}
+            if (not ids or not pilot_matches(pilot, ids[0]) or not set(ids) <= registered_accounts(state)
+                    or state["trial"] or (aid is not None and set(ids).intersection(state["holds"]))
+                    or any(k not in keys and ("intent" in v or "rest" in v)
                            for k, v in state.get("event_policy", {}).items())):
-                return "试点授权已变化或仍有待核对记录"
+                return "授权已变化或仍有待核对记录"
             backend = EventBackend()
             for member in ids:
                 node = state["event_policy"][str(member)]
                 if "intent" in node:
                     return "请先核对未确认操作"
-                if "rest" not in node:
+                if "rest" not in node and member not in state["holds"]:
                     with store.rotation.lock:
                         before = backend.inspect(member, TUNING_GROUPS)
                     if not before or before["groups"] != [pilot["group"]]:
-                        return "试点账号状态或分组已变化"
+                        return "账号状态或分组已变化"
         if not account_tuner.set_running(running, version, redact_text(actor), reset_events=True):
             return "开关状态已变化，请刷新后核对"
         tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样" if running else "已暂停"}
@@ -2712,27 +2863,28 @@ def event_cycle(stamp):
         aid = pilot.get("id")
         if not pilot:
             if state.get("paused", False):
-                return "已暂停，等待单账号移组恢复核验"
-            return "调参任务待命，未选择账号，自动写入已暂停"
+                return "已暂停，可核对全部账号"
+            return "调参任务待命，自动写入已暂停，可核对全部账号"
         if not any(pilot_matches(pilot, member) for member in selected_accounts(pilot)):
-            return "试点授权变化，停止写入"
+            return "调参授权变化，停止写入"
         if state["trial"]:
             return "旧试调记录待核对，禁止自动回滚"
         if pilot.get("checking"):
             with store.rotation.lock:
                 store.rotation.ensure_storage()
                 return finish_probe(state, EventBackend(), aid) or "核验通过，自动调参已暂停"
-        if not pilot.get("verified_at") or state.get("paused") is not False:
+        if not scope_confirmed(pilot) or state.get("paused") is not False:
             return "已暂停，静置到期恢复也暂停"
         version = state["control_version"]
         nodes = state["event_policy"]
         ids = selected_accounts(pilot)
-        missing = set(ids) - TUNING_ACCOUNTS
+        rules = policy_flags(state)
+        missing = set(ids) - registered_accounts(state)
         pending = [i for i in ids if "rest" in nodes[str(i)] or "intent" in nodes[str(i)]]
         if missing and not pending:
             return "登记范围变化，停止新调参"
         if not pending and set(ids) <= set(state["holds"]):
-            return "试点账号人工暂挂"
+            return "调参账号人工暂挂"
 
     excluded_backups = {str(i) for i in pending}
 
@@ -2771,7 +2923,7 @@ def event_cycle(stamp):
         cursors[member] = max(node["cursor"], end - account_policy.DAY)
     if not cursors:
         return waiting or ("" if pending else "等待首个完整采样区间")
-    events = policy_logs(cursors, end, cancel=tuning_wakeup)
+    events = policy_logs(cursors, end, cancel=tuning_wakeup) if rules["breaker"] else {}
     # Two failing members must never count as each other's backup.
     excluded_backups.update(str(i) for i in cursors
                             if events.get(i) or account_policy.pending_overload(nodes[str(i)]))
@@ -2779,15 +2931,33 @@ def event_cycle(stamp):
     regular = {}
     for member in cursors:
         node = nodes[str(member)]
-        if events.get(member) or account_policy.pending_overload(node):
+        if rules["breaker"] and (events.get(member) or account_policy.pending_overload(node)):
             error = evaluate(member, events.get(member, ()))
             waiting = waiting or error
         else:
             regular[member] = node
     scores = policy_scores(regular, pilot["group"], stamp)
-    for member in regular:
-        error = evaluate(member, (), scores.get(member))
-        waiting = waiting or error
+    observations = {}
+    for member, node in regular.items():
+        score = scores.get(member)
+        if rules["ttft"] and account_policy.may_adjust(score):
+            error = evaluate(member, (), score)
+            waiting = waiting or error
+        else:
+            # A clean poll needs one ledger commit for the whole roster, not one per account.
+            if not rules["breaker"] and "deferred" in node:
+                node = {k:v for k,v in node.items() if k != "deferred"}
+            observations[member] = account_policy.advance(node, 1, (), end, score, adjust=False)[0]
+    if observations:
+        with tuning_write_lock:
+            live = account_tuner.read()
+            if (live.get("paused") or live.get("control_version") != version or live["trial"]
+                    or live.get("pilot") != pilot or live["holds"] != state["holds"]
+                    or any(live["event_policy"].get(str(i)) != nodes[str(i)] for i in observations)):
+                return "开关或记录已变化，本轮停止"
+            for member, node in observations.items():
+                account_policy.stage(live, member, node)
+            account_tuner.save(live)
     return waiting
 
 
@@ -2817,7 +2987,7 @@ def tuning_controls(actor):
     if not policy_control_available():
         return {"can_control": False, "readonly": "首字调度与 503 熔断需要可暂停调参的授权操作员"}
     if not TUNING_READY:
-        return {"can_control": False, "readonly": "试点范围或调参密钥未配置完整"}
+        return {"can_control": False, "readonly": "账号范围或调参密钥未配置完整"}
     try:
         state = account_tuner.read()
     except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError):
@@ -2825,17 +2995,19 @@ def tuning_controls(actor):
     allowed = can_schedule_accounts(actor)
     pilot = state.get("pilot", {})
     running = not state.get("paused", False)
-    compatible = all(state.get("event_policy", {}).get(str(i), {}).get("policy") == TUNING_POLICY
-                     for i in selected_accounts(pilot))
-    active = bool(running and compatible and pilot.get("verified_at") and pilot_matches(pilot, pilot.get("id")))
+    ids = selected_accounts(pilot)
+    compatible = all(state.get("event_policy", {}).get(str(i), {}).get("policy") == TUNING_POLICY for i in ids)
+    valid = bool(ids and pilot_matches(pilot, ids[0]) and set(ids) <= registered_accounts(state))
+    active = running and compatible and scope_confirmed(pilot) and valid
     info = {"running": running, "active": active, "version": state.get("control_version", 0),
+            "rules": policy_flags(state), "member_count": len(ids),
             "can_control": allowed, "readonly": "" if allowed else "需要账号调度写入权限"}
     if allowed:
-        valid = pilot_matches(pilot, pilot.get("id"))
         group = next(iter(TUNING_GROUPS)) if len(TUNING_GROUPS) == 1 else None
-        info.update(pilot_id=pilot.get("id"), group_id=group, can_verify=bool(group and writer_ref()),
-                    members=list(selected_accounts(pilot)), registered=len(TUNING_ACCOUNTS),
-                    candidates=[pilot["id"]] if pilot else sorted(TUNING_ACCOUNTS), checking=bool(pilot.get("checking")),
+        info.update(pilot_id=pilot.get("id"), group_id=group, can_verify=bool(group and writer_ref() and not TUNING_ALL),
+                    members=list(ids), registered=None if TUNING_ALL else len(TUNING_ACCOUNTS),
+                    all_group=TUNING_ALL, confirmed_at=pilot.get("confirmed_at") if valid else None,
+                    checking=bool(pilot.get("checking")),
                     verified_at=pilot.get("verified_at") if valid else None,
                     key_ref=writer_ref(), pending=account_policy.active(state) or bool(state["trial"]))
     return info
@@ -2849,10 +3021,10 @@ def tuning_loop():
     if not TUNING_READY:
         # An opt-in pilot can be absent on an otherwise healthy monitor.
         # A partially configured pilot must still surface a configuration error.
-        if not (TUNING_ACCOUNTS or TUNING_GROUPS or TUNING_API_KEY or TUNING_MEMBERSHIP_KEY):
+        if not (TUNING_ALL or TUNING_ACCOUNTS or TUNING_GROUPS or TUNING_API_KEY or TUNING_MEMBERSHIP_KEY):
             tuning_status = {**tuning_status, "waiting": "尚未配置试点，未运行自动调参"}
             return
-        tuning_status = {**tuning_status, "waiting": "", "error": "自动调参需要试点账号、分组、受限写入密钥及能读取完整成员关系的独立读取身份"}
+        tuning_status = {**tuning_status, "waiting": "", "error": "自动调参需要账号范围、分组、受限写入密钥及能读取完整成员关系的独立读取身份"}
         return
     while True:
         tuning_wakeup.clear()
@@ -3007,11 +3179,13 @@ def account_schedule(account_id, actor, **options):
     if TUNING_ENABLED:
         with tuning_write_lock, store.rotation.lock:
             status, result = _account_schedule(account_id, actor, **options)
-            if account_id in TUNING_ACCOUNTS:
-                try:
-                    result["tuning_hold"] = account_id in account_tuner.read()["holds"]
-                except account_monitor.CARD_STORE_ERRORS:
-                    result["tuning_hold"] = None
+            try:
+                if TUNING_ALL or account_id in TUNING_ACCOUNTS:
+                    state = account_tuner.read()
+                    if account_id in registered_accounts(state):
+                        result["tuning_hold"] = account_id in state["holds"]
+            except account_monitor.CARD_STORE_ERRORS:
+                result["tuning_hold"] = None
             return status, result
     return _account_schedule(account_id, actor, **options)
 
@@ -3056,7 +3230,7 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
                 if row["schedulable"] != bool(pending["desired"]) and not acknowledge:
                     return 200, schedule_pending(account_id, pending, row["schedulable"])
                 state = account_monitor.update_account(row, publish=False)
-                if TUNING_ENABLED and account_id in TUNING_ACCOUNTS and pending["desired"] == 0:
+                if TUNING_ENABLED and account_id in registered_accounts() and pending["desired"] == 0:
                     account_tuner.hold(account_id)
                 schedule_journal.finish(account_id, pending["id"], state)
                 audit("acknowledged" if acknowledge else "verified", pending["id"])
@@ -3073,7 +3247,7 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
                 return 200, {**observe(row), "outcome": "verified"}
             try:
                 if TUNING_ENABLED and desired is False:
-                    if TUNING_READY and (account_id in TUNING_ACCOUNTS or TUNING_GROUPS.intersection(group_ids_for(row))):
+                    if TUNING_READY and (account_id in registered_accounts() or TUNING_GROUPS.intersection(group_ids_for(row))):
                         with store.rotation.lock:
                             store.rotation.ensure_storage()
                             tuning_client = Client(BASE_URL, TUNING_API_KEY)
@@ -3108,7 +3282,7 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
                     **state, "outcome": "rejected", "error": error, "schedule_revision": 2 * intent_seq + 1}
             except (APIError, HTTPException, OSError):
                 pass  # Only an authoritative account read may confirm this change.
-            if TUNING_ENABLED and account_id in TUNING_ACCOUNTS and desired is False:
+            if TUNING_ENABLED and account_id in registered_accounts() and desired is False:
                 account_tuner.hold(account_id)
             try:
                 row = read_schedule(client, path, account_id)
@@ -3342,11 +3516,12 @@ class Handler(BaseHTTPRequestHandler):
         if TUNING_ENABLED:
             try:
                 tuning = account_tuner.read()
+                registered = registered_accounts(tuning)
                 if can_schedule:
                     review = account_tuner.review_ticket(tuning)
                     if not review:
-                        review = account_policy.ticket(tuning, TUNING_ACCOUNTS)
-                rows = [{**row, "tuning": tuning_display(row, tuning, snapshot)} if row["id"] in TUNING_ACCOUNTS
+                        review = account_policy.ticket(tuning, registered)
+                rows = [{**row, "tuning": tuning_display(row, tuning, snapshot)} if row["id"] in registered
                         else row for row in rows]
             except (*account_monitor.CARD_STORE_ERRORS, ValueError):
                 notes.append("自动调参状态暂不可读取")
@@ -3567,6 +3742,41 @@ class Handler(BaseHTTPRequestHandler):
             print(json.dumps({**audit, "at": now(), "outcome": result["outcome"],
                               "operation_id": result.get("operation", {}).get("id")}, ensure_ascii=False), flush=True)
             return self.send_json(status, result)
+        if parsed.path in ("/api/tuning/all/preview", "/api/tuning/all/start", "/api/tuning/rules"):
+            if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
+                return self.send_json(403, {"error": "当前操作员无调参权限"})
+            payload = self.read_write_payload()
+            action = parsed.path.rsplit("/", 1)[1]
+            fields = {"group_id", "version", "key_ref"}
+            if action != "preview":
+                fields.update(("members", "rules"))
+            rules = payload.get("rules")
+            members = payload.get("members")
+            if (set(payload) != fields or not account_policy.positive(payload.get("group_id"))
+                    or type(payload.get("version")) is not int or payload["version"] < 0
+                    or not isinstance(payload.get("key_ref"), str) or not payload["key_ref"]
+                    or (action != "preview" and (
+                        not isinstance(members, list) or not members or not all(account_policy.positive(i) for i in members)
+                        or members != sorted(set(members)) or not isinstance(rules, dict)
+                        or set(rules) != {"ttft", "breaker"} or any(type(v) is not bool for v in rules.values())))):
+                return self.send_json(400, {"error": "请核对分组、开关、授权标识和完整名单"})
+            args = (payload["group_id"], payload["version"], actor, payload["key_ref"], members, rules)
+            try:
+                if action == "rules":
+                    error = change_rules(*args)
+                else:
+                    if not scope_slots.acquire(blocking=False):
+                        return self.send_json(409, {"error": "正在核对账号，请稍后刷新"})
+                    try:
+                        error, result = full_scope(*args)
+                    finally:
+                        scope_slots.release()
+                if error:
+                    return self.send_json(409, {"error": error})
+                return self.send_json(200, result if action == "preview" else tuning_controls(actor))
+            except (RuntimeError, *account_monitor.CARD_STORE_ERRORS, ValueError, TypeError, KeyError,
+                    AttributeError, HTTPException):
+                return self.send_json(503, {"error": "无法完整核对账号、采样或策略记录，请刷新确认状态"})
         if parsed.path in ("/api/tuning/preview", "/api/tuning/rollout"):
             if not TUNING_ENABLED or not TUNING_READY or not policy_control_available() or not can_schedule_accounts(actor):
                 return self.send_json(403, {"error": "当前操作员无调参权限"})
@@ -3605,15 +3815,17 @@ class Handler(BaseHTTPRequestHandler):
             fields = {"account_id", "version", "group_id"} if verify else {"account_id", "version", "running"}
             if not verify and "members" in payload:
                 if not isinstance(payload["members"], list):
-                    return self.send_json(400, {"error": "试点名单无效"})
+                    return self.send_json(400, {"error": "账号名单无效"})
                 fields.add("members")
-            if (set(payload) != fields or not account_policy.positive(payload.get("account_id"))
+                if "account_id" not in payload:
+                    fields.remove("account_id")
+            if (set(payload) != fields or ("account_id" in fields and not account_policy.positive(payload.get("account_id")))
                     or type(payload["version"]) is not int or payload["version"] < 0
                     or (verify and not account_policy.positive(payload["group_id"]))
                     or (not verify and type(payload["running"]) is not bool)):
-                return self.send_json(400, {"error": "请指定一个试点账号并刷新当前开关版本"})
+                return self.send_json(400, {"error": "请核对账号名单并刷新当前开关版本"})
             try:
-                aid, version = payload["account_id"], payload["version"]
+                aid, version = payload.get("account_id"), payload["version"]
                 if verify:
                     error = verify_pilot(aid, payload["group_id"], version, actor)
                 else:
@@ -3632,7 +3844,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "无效调参核对记录"})
             try:
                 with tuning_write_lock:
-                    if TUNING_READY and payload["account_id"] in TUNING_ACCOUNTS and not account_tuner.read()["trial"]:
+                    if TUNING_READY and payload["account_id"] in registered_accounts() and not account_tuner.read()["trial"]:
                         with store.rotation.lock:
                             closed = account_policy.reconcile(account_tuner, EventBackend(), payload["account_id"],
                                                               payload["operation_id"], redact_text(actor))
@@ -3644,7 +3856,7 @@ class Handler(BaseHTTPRequestHandler):
         resume_tuning = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,17})/tuning/resume", parsed.path)
         if TUNING_ENABLED and resume_tuning:
             account_id = int(resume_tuning[1])
-            if account_id not in TUNING_ACCOUNTS or not can_schedule_accounts(actor):
+            if not can_schedule_accounts(actor) or account_id not in registered_accounts():
                 return self.send_json(403, {"error": "当前操作员未获授权恢复自动调参"})
             if self.read_write_payload() != {}:
                 return self.send_json(400, {"error": "恢复自动调参不接受附加参数"})

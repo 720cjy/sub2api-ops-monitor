@@ -123,7 +123,7 @@ def assess(rows, nodes, group, end):
             continue
         slow = ttft > 5000
         peers[bucket][aid, slow] += 1
-        if eligible and len(windows[aid, bucket]) < 10:
+        if eligible and at >= node.get("ttft_since", 0) and len(windows[aid, bucket]) < 10:
             windows[aid, bucket].append((at, slow))
 
     signals = {}
@@ -172,7 +172,7 @@ def pending_overload(node):
     return node.get("deferred", {}).get("kind") == BREAKER_HIT
 
 
-def advance(previous, priority, events, end, score=None):
+def advance(previous, priority, events, end, score=None, *, adjust=True):
     node = deepcopy(previous)
     if "rest" in node or end <= node["cursor"]:
         return node, priority, ""
@@ -180,8 +180,9 @@ def advance(previous, priority, events, end, score=None):
     node["seen"] = {k: v for k, v in node["seen"].items() if v >= end - OVERLAP}
     hit = node["deferred"]["at"] if pending_overload(node) else None
     node.pop("deferred", None)
+    since = max(node["since"], node.get("breaker_since", 0))
     for at, ref, kind in events:
-        if kind != BREAKER_HIT or ref in node["seen"] or not node["since"] <= at < end:
+        if kind != BREAKER_HIT or ref in node["seen"] or not since <= at < end:
             continue
         node["seen"][ref] = end
         hit = at if hit is None else max(at, hit)
@@ -191,8 +192,9 @@ def advance(previous, priority, events, end, score=None):
         return node, priority, "上游 503 与指定过载文案同时命中，移组静置 72 小时"
     if score is not None:
         node["score"] = score
-        priority, reason = priority_step(priority, score)
-        return node, priority, reason
+        if adjust:
+            priority, reason = priority_step(priority, score)
+            return node, priority, reason
     return node, priority, ""
 
 
@@ -200,7 +202,7 @@ def active(state):
     return any("rest" in v or "intent" in v for v in state.get("event_policy", {}).values())
 
 
-def checkpoint(tuner, state, aid, node, reason="", event=None):
+def stage(state, aid, node, reason=""):
     state.setdefault("event_policy", {})[str(aid)] = node
     summary = state["accounts"].setdefault(str(aid), {})
     if not reason and summary.get("waiting_503") and "deferred" not in node:
@@ -215,6 +217,10 @@ def checkpoint(tuner, state, aid, node, reason="", event=None):
     if node.get("score"):
         summary["score"] = node["score"]
     summary["waiting_503"] = pending_overload(node)
+
+
+def checkpoint(tuner, state, aid, node, reason="", event=None):
+    stage(state, aid, node, reason)
     tuner.save(state, event=event)
 
 
@@ -222,6 +228,11 @@ def settle(tuner, state, aid, node, now):
     intent = node["intent"]
     record = intent["event"]
     saved = intent["next"]
+    # An operator may have toggled a policy while this receipt was outstanding.
+    if saved is not None:
+        for field in ("ttft_since", "breaker_since"):
+            if field in node:
+                saved[field] = node[field]
     if intent["action"] == "return":
         saved = fresh(now)
         # Returning an old rest is not consent to start a new scheduling policy.
@@ -248,6 +259,10 @@ def settle(tuner, state, aid, node, now):
     checkpoint(tuner, state, aid, saved, record["reason"], (intent["id"], record))
 
 
+def may_adjust(score):
+    return score and (score["behind"] >= 2 or (score["full"] and score["full"] == score["healthy"]))
+
+
 def process(tuner, state, backend, aid, events, end, groups, *, verify=False, score=None):
     """Must hold tuning and rotation write locks. Persist intent before any mutation."""
     key = str(aid)
@@ -268,10 +283,15 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         return ""
     if not verify and not resting and end <= node["cursor"]:
         return ""
-    actionable = score and (score["behind"] >= 2 or (score["full"] and score["full"] == score["healthy"]))
+    rules = state.get("rules", {})
+    adjust = rules.get("ttft", True)
+    if not rules.get("breaker", True) and not resting and not verify:
+        events = ()
+        node = {k: v for k, v in node.items() if k != "deferred"}
+    actionable = adjust and may_adjust(score)
     if not resting and not verify and not events and not pending_overload(node) and not actionable:
         # A clean breaker poll or a warning needs no account-detail reads.
-        planned, _, _ = advance(node, 1, (), end, score)
+        planned, _, _ = advance(node, 1, (), end, score, adjust=adjust)
         checkpoint(tuner, state, aid, planned, "")
         return ""
     before = backend.inspect(aid, groups, resting)
@@ -290,7 +310,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         target = resting["groups"]
         planned = None
     else:
-        planned, priority, reason = advance(node, priority, events, end, score)
+        planned, priority, reason = advance(node, priority, events, end, score, adjust=adjust)
         target = before["groups"]
         if "rest" in planned:
             action = "remove"

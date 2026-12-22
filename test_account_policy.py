@@ -587,9 +587,9 @@ class Integration(unittest.TestCase):
         self.assertFalse(self.writes)
         self.assertEqual(app.tuning_controls("operator")["members"],[1])
 
-    def test_rollout_version_scope_and_batch_limits(self):
+    def test_legacy_rollout_version_and_scope(self):
         self.setup_rollout()
-        for members in ([1,2,3,4],[2,3],[1,1],[True,2],[1,5],[],[3,1]):
+        for members in ([2,3],[1,1],[True,2],[1,5],[],[3,1]):
             self.assertTrue(app.rollout(1,19,1,"operator",members)[0])
         self.assertEqual(app.rollout(1,19,1,"operator",[1,2,3]),("",[1,2,3]))
         self.assertTrue(app.rollout(1,19,1,"operator",[1,2,3,4])[0])
@@ -606,6 +606,154 @@ class Integration(unittest.TestCase):
         self.assertFalse(app.rollout(1,19,5,"operator",[1])[0])
         self.assertEqual(app.tuning_controls("operator")["members"],[1])
         self.assertFalse(self.writes)
+
+    def enroll_all(self, count=46, *, ttft=True, breaker=True):
+        self.clear_pilot()
+        self.enterContext(patch.object(app.time, "time", side_effect=lambda: self.tm))
+        self.permitted = set(range(1, count+1))
+        self.enterContext(patch.object(app, "TUNING_ACCOUNTS", self.permitted))
+        self.rows = {aid: dict(self.original, id=aid) for aid in self.permitted}
+        roster = sorted(self.permitted)
+        self.assertEqual(app.full_scope(19, 0, "operator", app.writer_ref()),
+                         ("", {"eligible": roster, "excluded": []}))
+        self.assertNotIn("pilot", self.tuner.read())
+        self.assertEqual(app.full_scope(19, 0, "operator", app.writer_ref(), roster,
+                                        dict(ttft=ttft, breaker=breaker)), ("", {}))
+        self.assertFalse(self.writes)
+        self.assertEqual(app.tuning_controls("operator")["members"], roster)
+        self.assertTrue(app.tuning_controls("operator")["active"])
+        self.assertIsNone(app.tuning_controls("operator")["verified_at"])
+        self.assertFalse(app.tuning_controls("viewer")["can_control"])
+        self.assertNotIn("members", app.tuning_controls("viewer"))
+
+    def switches(self, ttft, breaker):
+        self.assertFalse(app.change_rules(19, self.tuner.read()["control_version"], "operator",
+                                          app.writer_ref(), sorted(self.permitted), dict(ttft=ttft, breaker=breaker)))
+
+    def test_full_roster_shared_sampling_last_member_and_restart(self):
+        self.enroll_all()
+        with patch.object(self.tuner, "save", wraps=self.tuner.save) as save:
+            self.assertFalse(self.cycle(wait=10))
+            save.assert_called_once()
+        self.assertEqual({n["cursor"] for n in self.tuner.read()["event_policy"].values()}, {self.tm})
+        self.samples = {aid:[ev(self.tm+1)] for aid in (1, 46, 47)}
+        self.tm += 60
+        with patch.object(policy, "collect", return_value=self.samples) as collect:
+            self.assertFalse(app.tuning_cycle(self.tm))
+            collect.assert_called_once()
+            self.assertEqual(set(collect.call_args.args[3]), self.permitted)
+        self.assertEqual(self.writes, [{"group_ids":[]}, {"group_ids":[]}])
+        self.assertEqual(self.rows[46]["group_ids"], [])
+        self.switches(False, False)
+        self.assertFalse(app.change_scheduler(False, 2, "operator"))
+        self.assertTrue(app.full_scope(19, 3, "operator", app.writer_ref())[0])
+        self.assertTrue(app.change_tuning(True, 3, "operator", None, [1]))
+        self.assertFalse(app.change_tuning(True, 3, "operator", None, sorted(self.permitted)))
+        with patch.object(app, "account_tuner", account_tuning.Tuning(self.tuner.ledger)), \
+                patch.object(app, "policy_logs", side_effect=AssertionError("breaker off")):
+            self.cycle(wait=3*D)
+            self.assertEqual(app.tuning_controls("operator")["rules"], dict(ttft=False,breaker=False))
+        self.assertEqual(self.writes[-2:], [{"group_ids":[19]}, {"group_ids":[19]}])
+        self.assertEqual(self.rows[46]["group_ids"], [19])
+        self.assertEqual(self.tuner.journal(1)["rows"][-1]["members"], sorted(self.permitted))
+
+    def test_independent_rules_and_no_replay(self):
+        self.enroll_all(4, breaker=False)
+        score = dict(behind=2, severe=2, healthy=0, full=2, at=self.tm)
+        with patch.object(app, "policy_logs", side_effect=AssertionError("breaker off")), \
+                patch.object(app, "policy_scores", return_value={1:score}):
+            self.cycle(ev(self.tm+1))
+        self.assertEqual(self.writes, [{"priority":2}])
+        self.switches(False, True)
+        with patch.object(app, "policy_scores", return_value={1:score}):
+            self.cycle(ev(self.tm-1))
+            self.cycle()
+        self.assertEqual(self.writes, [{"priority":2}])
+        self.cycle(ev(self.tm+1))
+        self.assertEqual(self.writes[-1], {"group_ids":[]})
+        self.switches(True, False)
+        self.cycle(wait=3*D)
+        self.assertEqual(self.writes, [{"priority":2},{"group_ids":[]},{"group_ids":[19]}])
+
+    def test_disabling_breaker_discards_capacity_deferred_removal(self):
+        self.enroll_all(3)
+        self.rows[3]["schedulable"] = False
+        self.assertIn("备用容量不足", self.cycle(ev(self.tm+1)))
+        self.assertIn("deferred", self.node())
+        self.switches(True, False)
+        self.rows[3]["schedulable"] = True
+        self.cycle()
+        self.switches(True, True)
+        self.cycle()
+        self.assertFalse(self.writes)
+        self.assertNotIn("deferred", self.node())
+
+    def test_pending_receipt_settles_after_rule_change_and_other_hold(self):
+        self.enroll_all(4)
+        with patch.object(app.EventBackend, "apply", side_effect=app.APIError("unknown")) as write:
+            self.assertTrue(self.cycle(ev(self.tm+1)))
+            self.switches(False, False)
+            self.rows[1]["group_ids"] = []
+            self.cycle()
+            write.assert_called_once()
+        self.assertIn("rest", self.node())
+        self.tuner.hold(2)
+        self.assertFalse(app.change_scheduler(False, 2, "operator"))
+        self.assertFalse(app.change_tuning(True, 3, "operator", None, [1,2,3,4]))
+        self.cycle(wait=3*D)
+        self.assertEqual(self.writes, [{"group_ids":[19]}])
+        self.assertEqual(self.tuner.read()["holds"], [2])
+
+    def test_rule_change_during_sampling_invalidates_batch_and_breaker(self):
+        self.enroll_all(4)
+        original = self.tuner.read()["event_policy"]
+        def interrupt(*args):
+            self.switches(True, False)
+            return {4:[ev(self.tm-1)]}
+        with patch.object(policy, "collect", side_effect=interrupt):
+            self.assertIn("变化", self.cycle())
+        self.assertFalse(self.writes)
+        for aid, node in self.tuner.read()["event_policy"].items():
+            self.assertEqual(node["cursor"], original[aid]["cursor"])
+            self.assertEqual(node["breaker_since"], self.tm)
+
+    def test_ttft_reenable_excludes_old_samples_but_keeps_tps_warning(self):
+        rows = [dict(row, output_tokens=128, duration_ms=12000) for row in history(8)]
+        node = dict(policy.fresh(0), ttft_since=110)
+        score = policy.assess(rows, {1:node}, 19, 200)[1]
+        self.assertEqual(score["full"], 0)
+        self.assertTrue(score["warning"])
+
+    def test_reject_partial_stale_or_drifted_activation(self):
+        self.setup_rollout()
+        self.rows[2]["group_ids"] = [19,20]
+        self.rows[4]["priority"] = 0
+        args = (19,1,"operator",app.writer_ref())
+        rules = dict(ttft=True,breaker=True)
+        self.assertEqual(app.full_scope(*args)[1],dict(eligible=[1,3],excluded=[2,4]))
+        for invalid in ([1],[True,3],[1,3,5],[3,1],[1,3,3],[]):
+            self.assertTrue(app.full_scope(*args,invalid,rules)[0])
+        self.rows[4]["priority"] = 2
+        self.assertTrue(app.full_scope(*args,[1,3],rules)[0])
+        self.assertTrue(app.full_scope(19,1,"operator","stale")[0])
+        self.assertTrue(app.full_scope(20,1,"operator",app.writer_ref())[0])
+        self.assertFalse(app.full_scope(*args,[1,3,4],rules)[0])
+        self.assertTrue(app.change_rules(*args,[1,3,4],dict(ttft=False,breaker=False)))
+        self.assertEqual(self.tuner.read()["rules"], rules)
+        self.assertFalse(self.writes)
+
+    def test_group_directory_rejects_duplicate_or_truncated_pages(self):
+        class Directory:
+            def get(self, path, query):
+                assert query["group"] == "19"
+                return dict(items=[dict(id=int(query["page"]),group_ids=[19])],
+                            page=int(query["page"]),pages=2,total=2)
+        client = Directory()
+        self.assertEqual(app.group_candidates(client,19), [1,2])
+        for items in ([],[dict(id=1,group_ids=[19])],[dict(id=2,group_ids=[20])]):
+            with patch.object(client,"get",side_effect=[client.get("",dict(group="19",page=1)),
+                    dict(items=items,page=2,pages=2,total=2)]), self.assertRaises(app.APIError):
+                app.group_candidates(client,19)
 
     def test_shared_sample_breaks_each_enrolled_member_with_capacity(self):
         self.setup_rollout()

@@ -143,24 +143,46 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.ok(html.includes("$('breaker-message').textContent"));
   assert.match(html, /可能同时静置多个账号，并发不变/);
   assert.doesNotMatch(html, /移组 1 小时|24 小时内再报|最多静置一个/);
-  const pilot = {enabled:true, policy:'ttft_503', running:false, can_control:true,
-    candidates:[11,12], group_id:19, version:0};
-  context.pilot = pilot;
-  get('pilot-account').value='11';
-  vm.runInContext('renderTuningStatus(pilot)', context);
-  assert.equal(get('pilot-verify').disabled, false);
+  assert.doesNotMatch(html, /选择试点账号|核验移组恢复|缩回单账号|纳入下一批/);
+  const policy = {enabled:true,policy:'ttft_503',running:false,can_control:true,
+    group_id:19,version:0,key_ref:'writer',all_group:true,members:[],rules:{ttft:true,breaker:true}};
+  context.policy = policy;
+  context.roster = Array.from({length:46}, (_,i) => 11+i);
+  context.confirm = () => true;
+  const posts = [];
+  context.capture = (action, body) => posts.push([action, JSON.parse(JSON.stringify(body))]);
+  vm.runInContext('state.tuning=policy; renderTuningStatus(policy); globalThis.originalPost=postTuning; postTuning=capture', context);
+  assert.equal(get('scope-preview').disabled, false);
   assert.equal(get('tuning-toggle').disabled, true);
-  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,verified_at:1})', context);
-  assert.equal(get('pilot-verify').disabled, true);
-  assert.equal(get('pilot-account').disabled, true);
-  assert.equal(get('tuning-toggle').disabled, false);
-  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 \+ 指定过载文案才移组 72 小时.*分组 19.*#11.*移组恢复已核验/);
-  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1})', context);
-  assert.equal(get('pilot-scope').disabled, false);
-  assert.equal(vm.runInContext('nextBatch([11],[1,2,3,11]).join()',context),'1,2,11');
-  assert.equal(vm.runInContext('nextBatch([1,2,11],[1,2,3,4,5,6,7,8,9,11]).join()',context),'1,2,3,4,5,6,7,11');
-  vm.runInContext('renderTuningStatus({...pilot,pilot_id:11,registered:4,members:[11],verified_at:1,running:true})', context);
-  assert.equal(get('pilot-scope').disabled, true);
+  get('scope-preview').onclick();
+  assert.deepEqual(posts.pop(), ['preview',{group_id:19,version:0,key_ref:'writer'}]);
+  vm.runInContext('scopePreview={...scopeFields(policy),eligible:roster,excluded:[77]}; renderTuningStatus(policy)',context);
+  assert.equal(get('scope-options').hidden, false);
+  assert.match(get('scope-excluded').textContent, /排除 1 个.*#77/);
+  assert.match(get('scope-eligible').textContent, /符合条件 46 个.*#56/);
+  get('rule-breaker').checked=false;
+  get('rule-breaker').onchange();
+  vm.runInContext('renderTuningStatus(policy)',context);
+  assert.equal(get('rule-breaker').checked, false);
+  get('scope-start').onclick();
+  assert.deepEqual(posts.pop(), ['start',{group_id:19,version:0,key_ref:'writer',members:context.roster,
+    rules:{ttft:true,breaker:false}}]);
+  vm.runInContext('state.tuning={...policy,version:1,members:roster,member_count:46,running:true,active:true,confirmed_at:2}; renderTuningStatus(state.tuning)',context);
+  assert.equal(get('scope-options').hidden, true);
+  assert.equal(get('scope-preview').disabled, true);
+  assert.match(get('rotation').textContent, /分组 19.*已纳入 46 个账号.*首字自动调档开.*503 静置移组开/);
+  get('rule-ttft').checked=false;
+  get('rule-ttft').onchange();
+  assert.equal(get('rule-save').disabled,false);
+  get('rule-save').onclick();
+  assert.deepEqual(posts.pop(), ['rules',{group_id:19,version:1,key_ref:'writer',members:context.roster,
+    rules:{ttft:false,breaker:true}}]);
+  get('tuning-toggle').onclick();
+  assert.deepEqual(posts.pop(), ['control',{version:1,running:false}]);
+  vm.runInContext('postTuning=originalPost; state.tuning=undefined; renderTuningStatus({enabled:true})',context);
+  assert.equal(get('rule-switches').hidden, true);
+  assert.equal(get('scope-members').textContent, '');
+  assert.match(logRow(4,4,{kind:'rules',group:19,rules:policy.rules}),/修改策略开关.*503 静置移组开/);
   assert.match(logRow(4,4,{kind:'scope',count:2,members:[11,12]}), /保存名单.*#11、#12/);
   assert.match(logRow(4, 4, {kind:'policy', action:'remove', reason:'<alert>', rest_until:1}),
     /移组静置.*&lt;alert&gt;.*到期/);

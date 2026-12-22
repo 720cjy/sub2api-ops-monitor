@@ -17,8 +17,21 @@
 
 .tuning-strip{padding:10px 15px;gap:12px;flex-wrap:wrap;justify-content:space-between}
 .tuning-strip>div:first-child{flex:1 1 22rem}
-.pilot-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.pilot-actions select{color:inherit;background:var(--panel);border:1px solid currentColor;border-radius:8px;padding:7px}
+.policy-actions,.rule-switches{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tuning-strip [hidden]{display:none!important}
+.rule-switches label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:var(--text);padding:5px 0}
+#rule-switches input{appearance:none;cursor:pointer;margin:0;width:30px;height:17px;padding:2px;border:0;border-radius:20px;background:var(--muted)}
+#rule-switches input:checked{background:var(--hub-primary)}
+.rule-switches input:disabled{cursor:default;opacity:.65}
+.rule-switches input:before{content:'';display:block;width:13px;height:13px;border-radius:50%;background:#fff}
+.rule-switches input:checked:before{transform:translateX(13px)}
+#scope-options,#scope-saved{flex:1 0 100%;min-width:0;line-height:1.7;overflow-wrap:anywhere}
+#scope-options{border-top:1px solid var(--line);padding-top:9px}
+#scope-options small,#scope-saved div{display:block;color:var(--muted);font-size:12px}
+#scope-saved summary{cursor:pointer}
+#scope-start{margin-top:7px;background:var(--hub-primary);color:var(--hub-primary-text)}
+#scope-excluded{color:var(--amber)}
+.tuning-strip #rotation{display:block;line-height:1.7;overflow-wrap:anywhere}
 .tuning-strip button{position:static;transform:none;white-space:nowrap;font-weight:600}
 .tuning-strip button:disabled{opacity:.65;cursor:not-allowed}
 #tuning-message{display:block;color:var(--amber)}
@@ -62,16 +75,21 @@
 </aside><main class="wrap"><header class="top"><div><div class="eyebrow">SUB2API / OPS MONITOR</div><h1 class="title">运维监控</h1><p class="subtitle">上游错误、请求错误与实时请求日志</p></div><div class="actions"><div class="status"><span id="dot" class="dot"></span><span id="connection">正在连接</span></div><div class="timeline-controls"><span>时间轴</span><select id="timeline-select" onchange="changeTimeline(this.value)"><option value="today" selected>今天</option><option value="yesterday">昨天</option><option value="1">最近 1 小时</option><option value="6">最近 6 小时</option><option value="12">最近 12 小时</option><option value="24">最近 24 小时</option><option value="168">最近一周</option><option value="custom">自定义</option></select><input id="timeline-start" class="timeline-custom" type="datetime-local" onchange="customTimeline()"><span id="timeline-to" class="timeline-custom">至</span><input id="timeline-end" class="timeline-custom" type="datetime-local" onchange="customTimeline()"></div><button class="button" onclick="manualRefresh()">刷新数据</button></div></header><div id="errors"></div><div id="sync-sources" class="sync-sources" aria-label="数据同步状态"></div>
 <div class="rotation tuning-strip">
   <div><span id="rotation" aria-live="polite">正在读取调参状态</span><span id="tuning-message" role="status"></span></div>
-  <div class="pilot-actions">
-    <select id="pilot-account" disabled aria-label="选择试点账号"><option value="">选择试点账号</option></select>
-    <button type="button" id="pilot-verify" disabled aria-describedby="rotation">核验移组恢复</button>
-    <button type="button" id="pilot-scope" hidden disabled>核对扩量名单</button>
-    <button type="button" id="tuning-toggle" disabled aria-describedby="rotation">开启 首字调度与熔断</button>
+  <div class="policy-actions">
+    <div class="rule-switches" id="rule-switches" hidden>
+      <label><input type="checkbox" role="switch" id="rule-ttft" disabled>首字自动调档</label>
+      <label><input type="checkbox" role="switch" id="rule-breaker" disabled>503 静置移组</label>
+      <button type="button" id="rule-save" hidden disabled>保存开关</button>
+    </div>
+    <button type="button" id="scope-preview" disabled>核对全部账号</button>
+    <button type="button" id="tuning-toggle" hidden disabled aria-describedby="rotation">全局暂停</button>
   </div>
+  <details id="scope-saved" hidden><summary id="scope-count"></summary><div id="scope-members"></div></details>
   <div id="scope-options" hidden>
-    <span id="scope-eligible"></span>
-    <button type="button" id="scope-next">纳入下一批</button>
-    <button type="button" id="scope-one">缩回单账号</button>
+    <div id="scope-eligible"></div><div id="scope-excluded"></div>
+    <small>核对只读取账号。开启前请确认调参密钥可读取无分组账号，并有移出和恢复原组的权限。开启时会再次核对名单。</small>
+    <button type="button" id="scope-start" disabled>开启全部符合条件的账号</button>
+    <button type="button" id="scope-cancel">取消核对</button>
   </div>
 </div>
 <section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
@@ -79,7 +97,7 @@
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">优先级调整日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules">
 <div class="head"><div><h2>首字调度与 503 独立熔断</h2>
-<p>仅对核验后选定的账号生效，并发不变。约每 10 秒检查一次，首次同时命中状态码和完整过载文案即尝试移组，多个账号可同时静置。每次移组前逐模型核对备用容量。</p>
+<p>全部符合条件的账号按各自的请求独立判断，并发不变。约每 10 秒检查一次，开启静置移组后，首次同时命中状态码和完整过载文案即尝试移组。每次移组前逐模型核对备用容量。</p>
 <p>首字按同模型、服务档位和推理强度分开统计，取一小时内最近 10 条有效流式请求。至少 3 个其他账号共 30 条同类请求才作比较。</p></div></div>
 <div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复或保护</th></tr></thead><tbody>
 <tr><td>同一次上游尝试返回 503，且报错文案为<br><strong id="breaker-message">Our servers are currently overloaded. Please try again later.</strong></td><td>立即移组，回读确认后静置 72 小时</td><td>到期自动恢复原组，保留优先级与并发。容量不足等待复核</td></tr>
@@ -87,7 +105,7 @@
 <tr><td>至少两类各有 7/10 条首字超 5 秒</td><td>2 档降至 3 档</td><td>同样要求落后同类，每类需至少 5 条新样本</td></tr>
 <tr><td>样本满 10 条的每类请求均至多 2 条慢，慢率差低于 15 个百分点</td><td>恢复一档，最高 1 档</td><td>每类至少 5 条新样本。无流量不升档</td></tr>
 <tr><td>一小时内输出至少 128 token 的最近 10 条中，至少 3 条低于 15 tok/s</td><td>TPS 仅预警</td><td>不改优先级，不移组。看板的 20 tok/s 为参考线</td></tr>
-</tbody></table></div><p>暂停自动调参也会暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
+</tbody></table></div><p>关闭「503 静置移组」会停止新移组，已静置账号仍会到期恢复。全局暂停会同时暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
 </div>
 <details class="legacy-records"><summary>旧版恢复与静置记录 <span id="legacy-count"></span></summary>
 <section id="rotation-log"><div class="head"><div><h2>历史静置日志</h2><p>查看升级前的静置记录及后续恢复结果。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation"><div class="head"><div><h2>旧版待恢复</h2><p>升级前已离组的账号可按原记录提前恢复。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section>
@@ -235,106 +253,137 @@ function renderSyncSources() {
   for (const note of notes) items.push('<span class="sync-source">'+esc(note)+'</span>');
   $('sync-sources').innerHTML = items.join('');
 }
-let controlBusy = false, scopePreview = null;
+let controlBusy = false, scopePreview = null, ruleDraft = null;
+function ruleText(rules) {
+  return '首字自动调档'+(rules.ttft ? '开' : '关')+' · 503 静置移组'+(rules.breaker ? '开' : '关');
+}
+function ruleNotice(rules) {
+  return ruleText(rules)+'。TPS 仅预警。'+(rules.breaker ?
+    '同一次上游尝试返回 503 且报错文案为“'+$('breaker-message').textContent+'”时，首次即尝试移组静置 72 小时，可能同时静置多个账号，并发不变。请确认调参密钥具有移组、无组读取和回组权限，否则账号可能无法回组。' :
+    '不再发起新的静置移组，已静置的账号到期仍会恢复。')+'全局暂停期间不执行到期恢复。';
+}
+function scopeFields(t) {
+  return {group_id:t.group_id,version:t.version,key_ref:t.key_ref};
+}
+function currentScope(t, draft) {
+  return draft && draft.version === t.version && draft.group_id === t.group_id && draft.key_ref === t.key_ref;
+}
 function renderTuningStatus(tuning = {}, rotation = {}) {
   const ready = tuning.policy === 'ttft_503' && tuning.can_control === true;
+  const bound = Boolean(tuning.verified_at || tuning.confirmed_at);
+  const members = tuning.members || [];
+  const rules = tuning.rules || {ttft:true,breaker:true};
+  if (!ready || !currentScope(tuning, scopePreview)) scopePreview = null;
+  if (!ready || !currentScope(tuning, ruleDraft))
+    ruleDraft = ready ? {...scopeFields(tuning), rules:{...rules}} : null;
+  const draft = ruleDraft?.rules || rules;
+  const changed = draft.ttft !== rules.ttft || draft.breaker !== rules.breaker;
   const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ?
-    (tuning.active === false ? '调参任务待命 · 自动写入已暂停' : '自动调参已启用') :
-    tuning.running === false ? '自动调参已暂停' : '自动调参未就绪'];
-  status.push('首字调档 · TPS 仅预警 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
+    (tuning.active ? '策略运行中' : '自动写入已暂停') :
+    tuning.running === false ? '全局已暂停' : '自动调参未就绪'];
+  if (ready && tuning.group_id) status.push('分组 '+tuning.group_id);
+  if (tuning.member_count) status.push('已纳入 '+tuning.member_count+' 个账号');
+  if (tuning.rules && tuning.member_count) status.push(ruleText(rules));
+  if (!tuning.member_count && tuning.enabled) status.push('首字调档 · TPS 仅预警 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
   if (ready) {
-    status.push('分组 '+tuning.group_id+(tuning.pilot_id ? ' · 账号 #'+tuning.pilot_id : ' · 仅选一个账号'));
-    status.push(tuning.checking ? '正在核验，留意回组记录' : tuning.verified_at ?
-      '移组恢复已核验 '+rotationTime(tuning.verified_at) : '待核验移组恢复');
-    if (tuning.members?.length) status.push('已选 '+tuning.members.length+' / 登记 '+tuning.registered+' 个 · #'+tuning.members.join('、#'));
+    if (!tuning.group_id || !tuning.key_ref) status.push('请配置一个分组和有效的调参密钥');
+    else if (tuning.checking) status.push('旧版移组核验待恢复');
+    else if (!bound && !members.length) status.push(tuning.all_group ? '范围为组内全部账号' : '登记名单共 '+tuning.registered+' 个账号');
+    else if (!bound) status.push('授权已变化，请核对记录');
     if (tuning.pending) status.push('有静置或待核对记录');
-    if (tuning.can_verify === false) status.push('核验需要单个登记分组和可识别的调参密钥');
     if (tuning.key_ref) status.push('授权标识 '+tuning.key_ref);
+    if (changed && bound && !scopePreview) status.push('开关修改待保存');
   }
   if (tuning.last_evaluated_at) status.push('最近评估 ' + time(tuning.last_evaluated_at));
-  if (tuning.error || (tuning.running !== false && tuning.waiting))
-    status.push(tuning.error || tuning.waiting);
+  if (tuning.error || (tuning.running !== false && tuning.waiting)) status.push(tuning.error || tuning.waiting);
   if (tuning.enabled && tuning.readonly && !tuning.error) status.push(tuning.readonly);
   if (rotation.storage_error) status.push('旧版恢复记录异常：' + rotation.storage_error);
   const pending = new Set([...(rotation.pending || []), ...(rotation.active || [])].map(x => x.key)).size;
   $('legacy-count').textContent = pending ? '（待处理 '+pending+' 个）' : '';
   if (pending) status.push('调度策略中有 '+pending+' 个旧版记录待处理');
   $('rotation').textContent = status.join(' · ');
-  const select = $('pilot-account'), verify = $('pilot-verify'), button = $('tuning-toggle');
-  const ids = ready ? (tuning.candidates || []).filter(Number.isSafeInteger) : [];
-  const selected = tuning.pilot_id || Number(select.value);
-  const options = ids.join(',');
-  if (options !== select.pilotOptions) {
-    select.innerHTML = '<option value="">选择试点账号</option>'+ids.map(id =>
-      '<option value="'+id+'">#'+id+'</option>').join('');
-    select.pilotOptions = options;
+  const toggle = $('tuning-toggle'), preview = $('scope-preview'), save = $('rule-save');
+  const canPreview = ready && tuning.group_id && tuning.key_ref && !tuning.pending && !tuning.checking &&
+    !(tuning.running && members.length);
+  if (!canPreview) scopePreview = null;
+  preview.hidden = !ready || Boolean(tuning.running && members.length);
+  preview.disabled = controlBusy || !canPreview;
+  preview.textContent = scopePreview ? '重新核对名单' : '核对全部账号';
+  toggle.hidden = !ready || !members.length || Boolean(scopePreview);
+  toggle.disabled = toggle.hidden || controlBusy || (!tuning.running && (!bound || changed));
+  toggle.textContent = tuning.running ? '全局暂停' : '恢复原名单';
+  $('rule-switches').hidden = !ready || !(bound || canPreview);
+  for (const name of ['ttft','breaker']) {
+    const input = $('rule-'+name);
+    input.checked = draft[name];
+    input.disabled = controlBusy || $('rule-switches').hidden;
   }
-  select.value = ids.includes(selected) ? String(selected) : '';
-  select.disabled = controlBusy || !ready || Boolean(tuning.pilot_id);
-  verify.disabled = controlBusy || !ready || tuning.can_verify === false || !select.value || !tuning.group_id || tuning.running ||
-    Boolean(tuning.pending || tuning.verified_at || tuning.checking);
-  button.disabled = controlBusy || !ready || (!tuning.running && (!tuning.pilot_id || !tuning.verified_at));
-  button.textContent = tuning.running ? '暂停 首字调度与熔断' : '开启 首字调度与熔断';
-  button.title = tuning.readonly || '只调整已选择账号的优先级和原分组，并发不变';
-  const scope = $('pilot-scope');
-  scope.hidden = !ready || !tuning.verified_at || !(tuning.registered > 1);
-  scope.disabled = scope.hidden || controlBusy || tuning.running || Boolean(tuning.pending);
-  if (!ready || scopePreview?.version !== tuning.version || scopePreview?.pilot !== tuning.pilot_id)
-    scopePreview = null;
-  $('scope-options').hidden = !scopePreview || scope.disabled;
-  $('scope-eligible').textContent = scopePreview ? '符合条件 '+scopePreview.ids.length+' 个 · #'+scopePreview.ids.join('、#') : '';
-  $('scope-next').disabled = !scopePreview || scope.disabled || scopePreview.ids.every(id => tuning.members.includes(id));
-  $('scope-one').disabled = !scopePreview || scope.disabled || tuning.members?.length <= 1;
+  save.hidden = !bound || !changed || !ready || Boolean(scopePreview);
+  save.disabled = save.hidden || controlBusy;
+  $('scope-saved').hidden = !ready || !members.length;
+  $('scope-count').textContent = ready && members.length ? '当前名单 · '+members.length+' 个账号' : '';
+  $('scope-members').textContent = ready && members.length ? '#'+members.join('、#') : '';
+  $('scope-options').hidden = !scopePreview;
+  const ids = scopePreview?.eligible || [], excluded = scopePreview?.excluded || [];
+  $('scope-eligible').textContent = scopePreview ? '符合条件 '+ids.length+' 个'+(ids.length ? ' · #'+ids.join('、#') : '') : '';
+  $('scope-excluded').textContent = excluded.length ? '排除 '+excluded.length+' 个 · #'+excluded.join('、#')+'。请核对暂挂、可用性、分组、优先级及模型。' : '';
+  $('scope-start').disabled = !ids.length || controlBusy || !canPreview;
+  $('scope-cancel').disabled = controlBusy;
+  $('scope-start').textContent = '开启全部 '+ids.length+' 个符合条件的账号';
 }
-$('pilot-account').onchange = () => renderTuningStatus(state.tuning, state.rotation);
-$('pilot-verify').onclick = () => submitPilot(true);
-$('tuning-toggle').onclick = () => submitPilot(false);
-async function submitPilot(verify) {
-  const tuning = state.tuning;
-  if (controlBusy || !tuning?.can_control || $(verify ? 'pilot-verify' : 'tuning-toggle').disabled) return;
-  const running = !tuning.running;
-  const account_id = verify ? Number($('pilot-account').value) : tuning.pilot_id;
-  if (!verify && !running && !account_id) {
-    if (confirm('确认暂停未绑定账号的调参任务？不会改变主站账号。'))
-      return postTuning('control', {version:tuning.version,running:false}, tuning);
-    return;
-  }
-  const subject = '分组 '+tuning.group_id+' 的账号 #'+(verify ? account_id : tuning.members.join('、#'));
-  const message = verify ? '将锁定'+subject+'，真实移出并立即自动加回原组。短时间内无法接单。不改并发或优先级，核验后保持暂停。确认核验？' :
-    running ? '仅对'+subject+'开启首字调度。TPS 只预警，同一次上游尝试返回 503 且报错文案为“'+$('breaker-message').textContent+'”时，首次即移组 72 小时，到期自动回组。可能同时静置多个账号，并发不变。确认开启？' :
-    '暂停'+subject+' 的自动调参也会暂停到期恢复。确认暂停？';
-  if (!confirm(message)) return;
-  const body = {account_id, version:tuning.version, ...(verify ? {group_id:tuning.group_id} : {running,members:tuning.members})};
-  return postTuning(verify ? 'verify' : 'control', body, tuning);
+for (const name of ['ttft','breaker']) {
+  $('rule-'+name).onchange = () => {
+    if (controlBusy || !state.tuning?.can_control || !currentScope(state.tuning, ruleDraft)) return;
+    ruleDraft.rules[name] = $('rule-'+name).checked;
+    renderTuningStatus(state.tuning, state.rotation);
+  };
 }
-$('pilot-scope').onclick = () => {
+$('scope-preview').onclick = () => {
   const t = state.tuning;
-  if (controlBusy || !t?.can_control || $('pilot-scope').disabled) return;
-  return postTuning('preview', {account_id:t.pilot_id,group_id:t.group_id,version:t.version}, t);
+  if (controlBusy || !t?.can_control || $('scope-preview').disabled) return;
+  scopePreview = null;
+  return postTuning('preview', scopeFields(t), t);
 };
-function nextBatch(members, eligible) {
-  const target = members.length < 3 ? 3 : members.length < 8 ? 8 : 16;
-  const added = eligible.filter(id => !members.includes(id)).slice(0, target - members.length);
-  return members.concat(added).sort((x,y) => x-y);
-}
-$('scope-next').onclick = () => saveScope(false);
-$('scope-one').onclick = () => saveScope(true);
-function saveScope(reduce) {
+$('scope-cancel').onclick = () => {
+  if (controlBusy) return;
+  scopePreview = ruleDraft = null;
+  renderTuningStatus(state.tuning, state.rotation);
+};
+$('scope-start').onclick = () => {
   const t = state.tuning;
-  if (controlBusy || !t?.can_control || !scopePreview || scopePreview.version !== t.version ||
-      $(reduce ? 'scope-one' : 'scope-next').disabled) return;
-  const members = reduce ? [t.pilot_id] : nextBatch(t.members, scopePreview.ids);
-  if (!confirm('确认设置分组 '+t.group_id+' 的 '+members.length+' 个账号为 #'+members.join('、#')+
-      '？只保存名单，不改变主站账号。保存后仍暂停，须另行开启。')) return;
-  return postTuning('rollout', {account_id:t.pilot_id,group_id:t.group_id,version:t.version,members}, t);
-}
+  if (controlBusy || !t?.can_control || $('scope-start').disabled || !currentScope(t, scopePreview) ||
+      !currentScope(t, ruleDraft)) return;
+  const members = scopePreview.eligible, rules = ruleDraft.rules;
+  if (!confirm('确认对分组 '+t.group_id+' 名单中全部 '+members.length+' 个账号开启策略？'+ruleNotice(rules))) return;
+  return postTuning('start', {...scopeFields(t),members,rules}, t);
+};
+$('rule-save').onclick = () => {
+  const t = state.tuning;
+  if (controlBusy || !t?.can_control || $('rule-save').disabled || !currentScope(t, ruleDraft)) return;
+  const rules = ruleDraft.rules;
+  if (!confirm('确认修改当前 '+t.members.length+' 个账号的开关？'+ruleNotice(rules))) return;
+  return postTuning('rules', {...scopeFields(t),members:t.members,rules}, t);
+};
+$('tuning-toggle').onclick = () => {
+  const t = state.tuning;
+  if (controlBusy || !t?.can_control || $('tuning-toggle').disabled) return;
+  const running = !t.running;
+  if (!confirm(running ? '确认恢复原名单中的 '+t.members.length+' 个账号？'+ruleNotice(t.rules) :
+      '全局暂停会同时暂停到期回组。如只需停止新移组，请关闭「503 静置移组」并保存。确认全局暂停？')) return;
+  const body = {version:t.version,running};
+  if (running) {
+    body.members = t.members;
+    if (t.pilot_id) body.account_id = t.pilot_id;
+  }
+  return postTuning('control', body, t);
+};
 async function postTuning(action, body, tuning) {
   controlBusy = true;
-  $('tuning-message').textContent = '';
+  $('tuning-message').textContent = action === 'preview' ? '正在只读核对全部账号…' : '正在确认策略状态…';
   renderTuningStatus(tuning, state.rotation);
   try {
-    const url = {control:'/api/tuning/control',verify:'/api/tuning/verify',
-      preview:'/api/tuning/preview',rollout:'/api/tuning/rollout'}[action];
+    const url = {control:'/api/tuning/control',rules:'/api/tuning/rules',
+      preview:'/api/tuning/all/preview',start:'/api/tuning/all/start'}[action];
     const response = await opsPost(url, {redirect:'manual', cache:'no-store',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     if (response.type === 'opaqueredirect' || response.status === 401) {
@@ -343,30 +392,40 @@ async function postTuning(action, body, tuning) {
     }
     const result = await response.json();
     if (!response.ok) throw Error(result.error || '请刷新并核对开关状态');
-    if (action === 'preview' && state.tuning?.version === tuning.version) {
-      scopePreview = {version:tuning.version, pilot:tuning.pilot_id, ids:result.eligible};
-    } else if (state.tuning && result.version >= state.tuning.version)
-      state.tuning = {...state.tuning, ...result, waiting:'', error:''};
+    $('tuning-message').textContent = '';
+    if (action === 'preview' && state.tuning?.can_control && currentScope(state.tuning, body)) {
+      scopePreview = {...body,eligible:result.eligible,excluded:result.excluded};
+    } else if (state.tuning?.can_control && result.version >= state.tuning.version) {
+      state.tuning = {...state.tuning,...result,waiting:'',error:''};
+      ruleDraft = scopePreview = null;
+    }
   } catch (error) {
+    scopePreview = null;
     $('tuning-message').textContent = '操作未确认，请刷新核对。'+error.message;
   } finally {
     controlBusy = false;
     renderTuningStatus(state.tuning, state.rotation);
     await loadData();
   }
-};
+}
 
 let journalGeneration = 0, journalPage = 1;
 function journalRow(row, priorityOnly = false) {
   const start = '<tr><td class="time">'+rotationTime(row.at)+'</td>';
   if (row.kind === 'hidden') return start+'<td colspan="'+(priorityOnly?5:6)+'" class="muted">账号当前不可见</td></tr>';
+  if (row.kind === 'rules' || (row.kind === 'start' && row.rules)) {
+    const action = row.kind === 'rules' ? '修改策略开关' : '全量开启';
+    return start+'<td>分组 '+esc(row.group)+'</td><td>'+action+'</td><td>—</td><td>—</td><td>'+
+      esc(ruleText(row.rules))+(row.members ? '<small>#'+esc(row.members.join('、#'))+'</small>' : '')+
+      (row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已保存</td></tr>';
+  }
   if (row.kind === 'scope') {
-    return start+'<td>试点范围</td><td>保存名单</td><td>—</td><td>—</td><td>'+esc(row.count)+' 个账号'+
+    return start+'<td>调参范围</td><td>保存名单</td><td>—</td><td>—</td><td>'+esc(row.count)+' 个账号'+
       (row.members ? ' · #'+esc(row.members.join('、#')) : '')+(row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已暂停</td></tr>';
   }
   if (row.kind === 'start' || row.kind === 'pause') {
     const action = row.kind === 'start' ? '开启自动调参' : '暂停自动调参';
-    return start+'<td>全部试点</td><td>'+action+'</td><td>—</td><td>—</td><td>手动控制'+
+    return start+'<td>全部账号</td><td>'+action+'</td><td>—</td><td>—</td><td>手动控制'+
       (row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已保存</td></tr>';
   }
   const before = row.previous, after = row.target;
