@@ -770,7 +770,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                                            f"http://127.0.0.1:{upstream.server_port}"))
             now = time.time()
             node = account_policy.fresh(now)
-            node["rest"] = dict(kind=account_policy.BREAKER_HIT, groups=[19], at=now, until=now+72*3600)
+            node["rest"] = dict(kind=account_policy.BREAKER_HIT, groups=[19], at=now, started_at=now, until=now+72*3600)
             state = tuner.read()
             state.update(paused=True, control_version=3, accounts={"21":{}}, event_policy={"21":node},
                          pilot=dict(id=21, members=[21], group=19, confirmed_at=now,
@@ -802,6 +802,18 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertEqual(after["rests"],[])
                 self.assertEqual(after["rows"][0]["actor"], IDENTITY["X-Ops-Operator"])
                 self.assertNotIn("actor",fetch(logs, headers=viewer)[2])
+                history = base + "/api/tuning/logs?kind=rest"
+                result = json.loads(fetch(history, headers=operator)[2])
+                self.assertEqual(result["rests"], [])
+                self.assertEqual(result["total"], 1)
+                restored, = result["rows"]
+                self.assertEqual(restored["rest_started_at"], now)
+                self.assertEqual(restored["scheduled_return"], now+72*3600)
+                self.assertTrue(restored["manual"])
+                self.assertGreaterEqual(restored["verified_at"], now)
+                public = fetch(history, headers=viewer)[2]
+                for private in ("actor", "return_ref", "original_group"):
+                    self.assertNotIn(private, public)
                 self.assertEqual(upstream.write_log,[("/api/v1/admin/accounts/21",{"group_ids":[19]})])
 
     def test_journal_hides_accounts_outside_the_current_successful_directory(self):

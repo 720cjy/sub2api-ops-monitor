@@ -4041,14 +4041,17 @@ class Handler(BaseHTTPRequestHandler):
             if len(pages) != 1 or not re.fullmatch(r"[1-9][0-9]{0,4}", pages[0]):
                 return self.send_json(400, {"error": "无效的日志页码"})
             kind = query.get("kind", ["all"])
-            if kind not in (["priority"], ["membership"], ["all"]):
+            if kind not in (["priority"], ["membership"], ["all"], ["rest"]):
                 return self.send_json(400, {"error": "无效的日志类型"})
             if not TUNING_ENABLED and not account_tuner.ledger.database.exists():
                 return self.send_json(200, {"page": 1, "total": 0, "rows": []})
             try:
-                result = account_tuner.journal(int(pages[0]), priority_only=kind == ["priority"],
-                                                membership_only=kind == ["membership"])
-                tuning = account_tuner.read()
+                if kind == ["rest"]:
+                    tuning, result = account_tuner.rest_history(int(pages[0]), account_policy.RETURNABLE_RESTS)
+                else:
+                    result = account_tuner.journal(int(pages[0]), priority_only=kind == ["priority"],
+                                                   membership_only=kind == ["membership"])
+                    tuning = account_tuner.read()
             except (*account_monitor.CARD_STORE_ERRORS, ValueError, TypeError):
                 return self.send_json(503, {"error": "调参记录暂不可读"})
             with store.lock:

@@ -105,9 +105,12 @@ class Tuning:
 
     def read(self):
         with self.ledger._db() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS account_tuning_state (
-                site TEXT PRIMARY KEY, state TEXT NOT NULL)""")
-            result = db.execute("SELECT state FROM account_tuning_state WHERE site=?", (self.ledger.site,)).fetchone()
+            return self._read(db)
+
+    def _read(self, db):
+        db.execute("""CREATE TABLE IF NOT EXISTS account_tuning_state (
+            site TEXT PRIMARY KEY, state TEXT NOT NULL)""")
+        result = db.execute("SELECT state FROM account_tuning_state WHERE site=?", (self.ledger.site,)).fetchone()
         if result is None:
             return {"trial": None, "window": None, "accounts": {}, "holds": []}
         return json.loads(result[0])
@@ -151,6 +154,43 @@ class Tuning:
                 ORDER BY seq DESC LIMIT ? OFFSET ?""",
                               (self.ledger.site, JOURNAL_PAGE_SIZE, (page - 1) * JOURNAL_PAGE_SIZE))
             return {"page": page, "total": total, "rows": [json.loads(row[0]) for row in rows]}
+
+    def rest_history(self, page, kinds):
+        """Snapshot active rests and verified returns together, before paging completed stays."""
+        with self.ledger._db() as db:
+            self._journal_schema(db)
+            db.execute("BEGIN")
+            state = self._read(db)
+            events = db.execute("""SELECT record FROM tuning_journal WHERE site=?
+                AND json_extract(record, '$.kind')='policy'
+                AND json_extract(record, '$.action') IN ('remove','return')
+                AND json_type(record, '$.verified_at') IN ('integer','real')
+                AND json_extract(record, '$.verified_at') > 0 ORDER BY seq""", (self.ledger.site,)).fetchall()
+        starts, completed = {}, []
+        for raw, in events:
+            event = json.loads(raw)
+            if event.get("rest_kind") not in kinds:
+                continue
+            removed = event["action"] == "remove"
+            due = event.get("rest_until" if removed else "scheduled_return")
+            # Pre-upgrade returns did not carry a start time. Only use a matching
+            # prior removal, never the rule-hit time or a guessed duration.
+            key = (event["account_id"], event.get("original_group"), event["rest_kind"], due)
+            if removed:
+                if due:
+                    starts[key] = event["verified_at"] if key not in starts else None
+                continue
+            start = starts.pop(key, None)
+            if not event.get("rest_started_at") and start and start <= event["verified_at"]:
+                event["rest_started_at"] = start
+            completed.append({field: event[field] for field in (
+                "at", "account_id", "rest_kind", "original_group", "rest_started_at",
+                "scheduled_return", "verified_at", "manual", "actor") if field in event})
+        completed.sort(key=lambda row: row["verified_at"], reverse=True)
+        total = len(completed)
+        page = max(1, min(page, (total + JOURNAL_PAGE_SIZE - 1) // JOURNAL_PAGE_SIZE))
+        offset = (page - 1) * JOURNAL_PAGE_SIZE
+        return state, {"page": page, "total": total, "rows": completed[offset:offset + JOURNAL_PAGE_SIZE]}
 
     def save(self, state, *, event=None):
         with self.ledger._db() as db:

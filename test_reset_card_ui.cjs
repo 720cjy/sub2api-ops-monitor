@@ -92,6 +92,27 @@ test('live inventory and operator identity do not grant spending permission', as
   reason = '';
   await ui.refresh();
   assert.match(ui.access(), /可使用重置卡/);
+  assert.match(ui.html(), /title="核对余额并确认使用 1 张重置卡" aria-disabled="false"/);
+});
+
+test('a changed account or cancelled confirmation cannot spend an available card', async () => {
+  let current = account, release, confirmations = 0;
+  const pending = new Promise(resolve => {release = resolve;});
+  const ui = await page({onList:() => ({accounts:[current]}),
+    onPrepare:async () => {
+      await pending;
+      return Response.json({source:'live', available_count:1, use_token:'one-use-token', operation_id:operationId});
+    }, onConfirm:() => { confirmations++; return false; }});
+  const first = ui.click('use');
+  current = {...account, name:'Renamed'};
+  await ui.refresh();
+  release();
+  await first;
+  assert.equal(confirmations, 0);
+  assert.match(ui.html(), /账号信息已变化/);
+  await ui.click('use');
+  assert.equal(confirmations, 1);
+  assert.ok(ui.requests.every(([method]) => method === 'GET'));
 });
 
 test('lost POST without a receipt keeps the recovery instructions despite denied quota read', async () => {

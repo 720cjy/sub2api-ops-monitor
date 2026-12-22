@@ -90,6 +90,15 @@ function cardOutput(state) {
   return [receipt, state?.quotaPending ? '扣卡已确认，额度待更新' : '', state?.message].filter(Boolean).join(' · ');
 }
 
+function cardUseHint(state) {
+  if (state?.pending) return '正在核对重置卡，请稍候';
+  if (cardBlocked(state)) return '上次用卡待核对，请先查询回执';
+  if (state?.countLoading) return '正在查询卡数';
+  if (state?.countSource === 'cached') return '缓存卡数仅供查看，用卡需要实时余额';
+  if (currentCardCount(state) === 0) return '没有可用的重置卡';
+  return spendableCount(state) ? '核对余额并确认使用 1 张重置卡' : '请先查询实时可用卡数';
+}
+
 function resetCardControl(account) {
   if (!account.reset_cards_supported || !Number.isSafeInteger(account.id) || account.id <= 0) return '';
   const state = cardLookups.get(account.id);
@@ -99,8 +108,8 @@ function resetCardControl(account) {
   return '<div class="reset-cards" data-card-count="'+account.id+'"><span class="reset-card-count" role="status" title="'+esc(count.title)+'">'+
     esc(count.label)+'</span><button type="button" data-card-action="use" data-account="'+account.id+
     '" aria-label="为'+esc(account.name)+'使用重置卡"'+
-    (useUnavailable ? ' disabled title="'+esc(useUnavailable)+'"' : '')+
-    ' aria-disabled="'+Boolean(useUnavailable || state?.pending || cardBlocked(state) || !spendableCount(state))+'">使用重置卡</button>'+
+    (useUnavailable ? ' disabled' : '')+' title="'+esc(useUnavailable || cardUseHint(state))+'"'+
+    ' aria-disabled="'+Boolean(useUnavailable || state?.pending || state?.countLoading || cardBlocked(state) || !spendableCount(state))+'">使用重置卡</button>'+
     '<button type="button" data-card-action="query" data-account="'+account.id+'" aria-label="'+esc(account.name)+
     ' 的重置卡查询" aria-disabled="'+Boolean(state?.pending)+'">重置卡查询</button>'+
     '<button type="button" data-card-action="acknowledge" data-account="'+account.id+'"'+
@@ -113,7 +122,8 @@ function showCardState(id, state) {
   if (cardLookups.get(id) !== state) return;
   const button = el('rows').querySelector('[data-card-action="use"][data-account="'+id+'"]');
   if (!button) return;
-  button.setAttribute('aria-disabled', String(button.disabled || state.pending || cardBlocked(state) || !spendableCount(state)));
+  button.setAttribute('aria-disabled', String(button.disabled || state.pending || state.countLoading || cardBlocked(state) || !spendableCount(state)));
+  if (!button.disabled) button.title = cardUseHint(state);
   const group = button.closest('.reset-cards');
   group.querySelector('[data-card-action="query"]').setAttribute('aria-disabled', String(state.pending));
   const acknowledge = group.querySelector('[data-card-action="acknowledge"]');
@@ -355,7 +365,12 @@ el('rows').addEventListener('click', async event => {
   const account = accounts.find(row => row.id === id);
   const state = cardLookups.get(id) || {};
   if (!account?.reset_cards_supported || state.pending || (action !== 'query' && !canReviewCards)) return;
-  if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || cardBlocked(state) || !spendableCount(state))) return;
+  if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || state.countLoading || cardBlocked(state))) return;
+  if (action === 'use' && !spendableCount(state)) {
+    showCardState(id, state);
+    updateVisibleCardCounts();
+    return;
+  }
   state.countRevision = (state.countRevision || 0) + 1;
   // A superseded background read must not keep the manual result in the loading state.
   state.countLoading = false;
@@ -389,7 +404,12 @@ el('rows').addEventListener('click', async event => {
     if (!response.ok) throw Error(result.error || '查询失败');
     setCardCount(state, result);
     state.message = state.countSummary;
+    const active = accounts.find(row => row.id === id);
     if (!canReviewCards || cardReadonlyReason || cardBlocked(state) || !spendableCount(state)) return;
+    if (!active?.reset_cards_supported || active.reset_card_shadow || active.name !== account.name) {
+      state.message = '账号信息已变化，请刷新后核对';
+      return;
+    }
     if (!result.use_token || !/^[0-9a-f]{32}$/.test(result.operation_id)) {
       state.message = result.available_count === 0 && result.source === 'live'
         ? '当前可用 0 张，无法使用重置卡' : '暂时无法使用重置卡，请检查写入权限';

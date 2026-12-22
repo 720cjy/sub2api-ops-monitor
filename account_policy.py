@@ -284,6 +284,9 @@ def settle(tuner, state, aid, node, now):
             if field in node:
                 saved[field] = max(node[field], saved.get(field, 0))
     if intent["action"] == "return":
+        # Keep both confirmed timestamps even when the removal rolls out of the journal.
+        if node["rest"].get("started_at"):
+            record["rest_started_at"] = node["rest"]["started_at"]
         saved = fresh(now)
         # Returning an old rest is not consent to start a new scheduling policy.
         if node.get("policy") != POLICY:
@@ -332,7 +335,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         if not set(intent["before"]["groups"] or intent["expected"]["groups"]) <= groups:
             return "原分组不在试点内，待核对"
         if backend.matches(aid, intent["expected"]):
-            settle(tuner, state, aid, node, now)
+            settle(tuner, state, aid, node, backend.now())
             return ""
         return "写入结果待核对，未重发"
     if resting and restore_actor is None and now < resting["until"]:

@@ -40,7 +40,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
     assert.deepEqual([...panels.keys()].filter(key => !panels.get(key).classList.contains('hidden')), [id]);
   }
   assertTab('logs');
-  assert.deepEqual(tabs.map(b => b.dataset.tab), ['upstream','request','logs','rotation-board','journal']);
+  assert.deepEqual(tabs.map(b => b.dataset.tab), ['upstream','request','logs','rotation-board','journal','rests']);
   assert.doesNotMatch(html, /本页请求成功率|success-rate/);
   assert.match(html, /<details class="legacy-records">/);
 
@@ -290,17 +290,45 @@ test('the home page opens today’s request logs and still switches tabs and dat
   context.activeRest = {account_id:'21',account_name:'<test>',group:19,
     started_at:now/1000,until:now/1000+72*3600,phase:'resting',return_ref:'a'.repeat(24)};
   const renderRest = () => vm.runInContext('restRow(activeRest,Date.now()/1000,false)',context);
-  assert.doesNotMatch(renderRest(),/手动恢复/);
+  assert.doesNotMatch(renderRest(),/解除静置/);
   vm.runInContext('state.tuning={can_control:true}',context);
-  assert.match(renderRest(),/&lt;test&gt;.*剩余 72 小时 0 分.*计划回组 2026-12-12 00:17:32.*手动恢复/);
+  assert.match(renderRest(),/&lt;test&gt;.*剩余 72 小时 0 分.*计划恢复 2026-12-12 00:17:32.*解除静置/);
   context.activeRest.rest_kind = 'tps_slow_10m';
   context.activeRest.until = now/1000+600;
-  assert.match(renderRest(),/TPS 低速 · 10 分钟.*剩余 10 分.*计划回组 2026-12-09 00:27:32.*手动恢复/);
+  assert.match(renderRest(),/TPS 低速 · 10 分钟.*剩余 10 分.*计划恢复 2026-12-09 00:27:32.*解除静置/);
   assert.doesNotMatch(renderRest(),/503|72 小时/);
   assert.match(logRow(4,4,{kind:'policy',action:'remove',rest_kind:'tps_slow_10m',reason:'低速 3/10',sample_at:now/1000}),
     /TPS 低速.*移组静置.*低速 3\/10.*采样截至 2026-12-09 00:17:32/);
+  const restored = {...context.activeRest, manual:true, actor:'<operator>',rest_started_at:now/1000,
+    scheduled_return:now/1000+600, verified_at:now/1000+36,original_group:19};
+  const previousFetch = context.fetch;
+  context.fetch = async url => {
+    assert.equal(url, '/api/tuning/logs?page=1&kind=rest');
+    return {ok:true,json:async()=>({page:1,total:1,rows:[restored],rests:[context.activeRest],now:now/1000})};
+  };
+  tabs.find(b=>b.dataset.tab==='rests').onclick();
+  await new Promise(setImmediate);
+  assertTab('rests');
+  const button = id => ({dataset:{returnId:id,returnRef:id.repeat(12),returnGroup:'19'}});
+  const left = button('21'), right = button('22');
+  const clickReturn = button => get('rest-list').onclick({target:{closest:()=>button}});
+  await clickReturn(left);
+  assert.equal(left.textContent, '确认回组');
+  await clickReturn(right);
+  assert.equal(left.textContent, '解除静置');
+  assert.equal(right.textContent, '确认回组');
+  await get('rests-refresh').onclick();
+  assert.equal(right.textContent, '解除静置');
+  assert.equal(get('return-note').textContent, '');
+  assert.match(get('rest-list').innerHTML, /开始静置 2026-12-09 00:17:32.*计划恢复 2026-12-09 00:27:32.*解除静置/);
+  assert.match(get('rests-body').innerHTML, /&lt;test&gt;.*原分组 19.*TPS 低速.*00:17:32.*00:27:32.*00:18:08.*手动恢复.*&lt;operator&gt;/);
+  assert.doesNotMatch(get('rests-body').innerHTML, /<operator>|data-return/);
+  assert.match(vm.runInContext('recoveryRow({kind:"hidden"})',context),/账号当前不可见/);
+  assert.match(vm.runInContext('recoveryRow({rest_kind:"503_exact_overload"})',context),/503 过载.*自动恢复/);
+  tabs.find(b=>b.dataset.tab==='logs').onclick();
+  context.fetch = previousFetch;
   context.activeRest.phase = 'returning';
-  assert.doesNotMatch(renderRest(),/手动恢复/);
+  assert.doesNotMatch(renderRest(),/解除静置/);
   assert.match(renderRest(),/回组待核对/);
   assert.match(logRow(2,2,{kind:'policy',action:'return',manual:true,actor:'<x>',verified_at:now/1000}),
     /手动恢复原分组.*&lt;x&gt;.*已恢复.*2026-12-09 00:17:32/);
@@ -349,6 +377,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('production-count').textContent, '—');
   assert.equal(get('priorities').innerHTML, '—');
   assert.equal(get('logs-body').innerHTML, '');
+  assert.equal(get('rests-body').innerHTML, '');
+  assert.equal(get('rest-list').innerHTML, '');
   assert.equal(chart.innerHTML, '');
   assert.deepEqual(events, ['ops-access-expired']);
 
