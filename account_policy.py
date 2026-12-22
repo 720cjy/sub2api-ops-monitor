@@ -1,4 +1,4 @@
-"""Opt-in TTFT scheduling and independent upstream 503 breaker. Only JSON-safe, non-customer data is checkpointed."""
+"""Opt-in TTFT/TPS scheduling and independent upstream 503 breaker. Persist aggregate signals only."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -14,7 +14,11 @@ DAY = 24 * HOUR
 POLICY = "ttft_503"
 # Never reuse v0.1.22's status-only deferred removals as proof of overload.
 BREAKER_HIT = "503_exact_overload"
-BREAKER_RESTS = (BREAKER_HIT, "upstream503")
+TPS_REST = "tps_slow_10m"
+RETURNABLE_RESTS = (BREAKER_HIT, "upstream503", TPS_REST)
+TPS_WINDOW = 10
+TPS_MIN_RATE = 15
+TPS_REST_SECONDS = 10 * 60
 POLL = 10
 OVERLAP = 60
 LAG = 0
@@ -113,8 +117,8 @@ def assess(rows, nodes, group, end):
         duration, tokens = row.get("duration_ms"), row.get("output_tokens")
         if not positive(duration):
             continue
-        if eligible and positive(tokens) and tokens >= 128 and len(tps[aid]) < 10:
-            tps[aid].append(tokens * 1000 < 15 * duration)
+        if eligible and positive(tokens) and tokens >= 128 and len(tps[aid]) < TPS_WINDOW:
+            tps[aid].append((at, tokens * 1000 < TPS_MIN_RATE * duration))
         ttft = row.get("first_token_ms")
         if row.get("stream") is not True or not positive(ttft) or ttft > duration:
             continue
@@ -128,10 +132,13 @@ def assess(rows, nodes, group, end):
             windows[aid, bucket].append((at, slow))
 
     signals = {}
-    for aid in nodes:
+    for aid, node in nodes.items():
         speeds = tps[aid]
-        signals[aid] = dict(at=end, tps_count=len(speeds), low_tps=sum(speeds),
-                            warning=len(speeds) == 10 and sum(speeds) >= 3,
+        # The warning is rolling. An action requires a completely new batch, including after a restart.
+        low = sum(slow for _, slow in speeds)
+        fresh_count = sum(at > node["changed"] and at >= node.get("tps_since", 0) for at, _ in speeds)
+        signals[aid] = dict(at=end, tps_count=len(speeds), low_tps=low, tps_new=fresh_count,
+                            warning=len(speeds) == TPS_WINDOW and low >= 3,
                             full=0, worst=0, behind=0, severe=0, healthy=0)
     for (aid, bucket), samples in windows.items():
         if len(samples) != 10:
@@ -173,7 +180,28 @@ def pending_overload(node):
     return node.get("deferred", {}).get("kind") == BREAKER_HIT
 
 
-def advance(previous, priority, events, end, score=None, *, adjust=True):
+def tps_batch(score):
+    return score.get("tps_new") == TPS_WINDOW
+
+
+def slow_backup(node, score, stamp):
+    # Breaker polls run more often than usage assessments. A quiet poll isn't a recovery.
+    if score and tps_batch(score):
+        return score["warning"]
+    return "tps_slow_at" in node and node["tps_slow_at"] > stamp - HOUR
+
+
+def may_adjust(score, *, adjust=True, tps=False):
+    if not score:
+        return False
+    if adjust and score["behind"] >= 2:
+        return True
+    if tps:
+        return tps_batch(score) and (score["warning"] or score["low_tps"] <= 1)
+    return adjust and score["full"] and score["full"] == score["healthy"]
+
+
+def advance(previous, priority, events, end, score=None, *, adjust=True, tps=False):
     node = deepcopy(previous)
     if "rest" in node or end <= node["cursor"]:
         return node, priority, ""
@@ -191,12 +219,31 @@ def advance(previous, priority, events, end, score=None, *, adjust=True):
         node["rest"] = dict(kind=BREAKER_HIT, seconds=72*HOUR, at=hit)
         node.pop("score", None)
         return node, priority, "上游 503 与指定过载文案同时命中，移组静置 72 小时"
-    if score is not None:
-        node["score"] = score
-        if adjust:
-            priority, reason = priority_step(priority, score)
-            return node, priority, reason
-    return node, priority, ""
+    if score is None:
+        return node, priority, ""
+    node["score"] = score
+    target, reason = priority_step(priority, score) if adjust else (priority, "")
+    rule = "ttft"
+    if tps:
+        # TTFT alone cannot promote a slow account. Either signal can demote it by one.
+        if target < priority:
+            target, reason = priority, ""
+        if tps_batch(score) and score["at"] > node.get("tps_since", 0):
+            node["tps_since"] = score["at"]  # Exclusive end. Consume even neutral and best-rank batches.
+            node.pop("tps_slow_at", None)
+            evidence = f'TPS 低于 {TPS_MIN_RATE} tok/s 的新请求 {score["low_tps"]}/{TPS_WINDOW}'
+            if score["warning"]:
+                node["tps_slow_at"] = score["at"]
+                if priority == 4:
+                    node["rest"] = dict(kind=TPS_REST, seconds=TPS_REST_SECONDS, at=score["at"])
+                    return node, priority, evidence + "，4 档持续低速，移组静置 10 分钟"
+                target, reason, rule = priority + 1, evidence + "，降低一档", "tps"
+            elif (score["low_tps"] <= 1 and priority > 1 and target == priority
+                  and (not adjust or score["worst"] <= 2)):
+                target, reason, rule = priority - 1, evidence + "，恢复一档", "tps"
+    if target != priority:
+        node["priority_rule"] = rule
+    return node, target, reason
 
 
 def active(state):
@@ -231,9 +278,11 @@ def settle(tuner, state, aid, node, now):
     saved = intent["next"]
     # An operator may have toggled a policy while this receipt was outstanding.
     if saved is not None:
-        for field in ("ttft_since", "breaker_since"):
+        if node.get("tps_since", 0) > saved.get("tps_since", 0):
+            saved.pop("tps_slow_at", None)
+        for field in ("ttft_since", "breaker_since", "tps_since"):
             if field in node:
-                saved[field] = node[field]
+                saved[field] = max(node[field], saved.get(field, 0))
     if intent["action"] == "return":
         saved = fresh(now)
         # Returning an old rest is not consent to start a new scheduling policy.
@@ -262,10 +311,6 @@ def settle(tuner, state, aid, node, now):
     checkpoint(tuner, state, aid, saved, record["reason"], (intent["id"], record))
 
 
-def may_adjust(score):
-    return score and (score["behind"] >= 2 or (score["full"] and score["full"] == score["healthy"]))
-
-
 def process(tuner, state, backend, aid, events, end, groups, *, verify=False, score=None, restore_actor=None):
     """Must hold tuning and rotation write locks. Persist intent before any mutation."""
     key = str(aid)
@@ -273,8 +318,8 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
     now = backend.now()
     resting = node.get("rest")
     if restore_actor is not None and (not restore_actor or verify or "intent" in node or not resting
-                                      or resting.get("kind") not in BREAKER_RESTS):
-        return "无可手动恢复的已确认 503 静置记录"
+                                      or resting.get("kind") not in RETURNABLE_RESTS):
+        return "无可手动恢复的已确认静置记录"
     if aid in state["holds"]:
         return "人工暂挂"
     if "intent" in node:
@@ -291,13 +336,14 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         return ""
     rules = state.get("rules", {})
     adjust = rules.get("ttft", True)
+    tps = rules.get("tps") is True
     if not rules.get("breaker", True) and not resting and not verify:
         events = ()
         node = {k: v for k, v in node.items() if k != "deferred"}
-    actionable = adjust and may_adjust(score)
+    actionable = may_adjust(score, adjust=adjust, tps=tps)
     if not resting and not verify and not events and not pending_overload(node) and not actionable:
         # A clean breaker poll or a warning needs no account-detail reads.
-        planned, _, _ = advance(node, 1, (), end, score, adjust=adjust)
+        planned, _, _ = advance(node, 1, (), end, score, adjust=adjust, tps=tps)
         checkpoint(tuner, state, aid, planned, "")
         return ""
     if not resting and state.get("pilot", {}).get("auto_enroll"):
@@ -319,7 +365,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         target = resting["groups"]
         planned = None
     else:
-        planned, priority, reason = advance(node, priority, events, end, score, adjust=adjust)
+        planned, priority, reason = advance(node, priority, events, end, score, adjust=adjust, tps=tps)
         target = before["groups"]
         if "rest" in planned:
             action = "remove"
@@ -328,16 +374,23 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         if priority == before["priority"] and action == "adjust":
             checkpoint(tuner, state, aid, planned, reason)
             return ""
+    rule = planned.pop("priority_rule") if action == "adjust" else None
     after = dict(before, priority=priority, groups=target)
     uncertain = any(item.get("intent", {}).get("action") == "remove"
                     for item in state["event_policy"].values())
     if action == "remove" and (uncertain or not backend.allowed(aid, before, after)):
         reason = "移组回执待核对" if uncertain else "备用容量不足或状态已变化"
-        if not verify:
+        if planned["rest"]["kind"] == TPS_REST:
+            # A stale slowdown must never become an unconditional queued removal.
+            planned.pop("rest")
+            checkpoint(tuner, state, aid, planned, "TPS 低速未移组，等待新样本 · " + reason)
+        elif not verify:
             planned["deferred"] = planned.pop("rest")
             checkpoint(tuner, state, aid, planned, "503 移组等待复核 · " + reason)
         return reason
     if action != "remove" and not backend.allowed(aid, before, after):
+        if rule == "tps":
+            checkpoint(tuner, state, aid, planned, "TPS 未调档，等待新样本 · 备用容量不足或状态已变化")
         return "备用容量不足或状态已变化"
     ref = secrets.token_hex(16)
 
@@ -346,6 +399,8 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
 
     record = dict(kind="policy", action=action, at=backend.now(), account_id=key, reason=reason,
                   previous=params(before), target=params(after))
+    if rule:
+        record["rule"] = rule
     if action in ("remove", "return"):
         rest = resting if action == "return" else planned["rest"]
         record.update(rest_kind=rest["kind"], original_group=rest["groups"][0])
@@ -353,6 +408,8 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
             record["scheduled_return"] = rest["until"]
             if restore_actor:
                 record.update(manual=True, actor=restore_actor)
+    if rule == "tps" or (action == "remove" and record["rest_kind"] == TPS_REST):
+        record.update(sample_at=score["at"], low_tps=score["low_tps"])
     if state.get("pilot", {}).get("checking"):
         record["actor"] = state["pilot"]["operator"]
     intent = dict(id=ref, action=action, expected=after, before=before, next=planned, event=record)

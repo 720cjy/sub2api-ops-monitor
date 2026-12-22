@@ -78,7 +78,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.doesNotMatch(html, /api\/rotation\/(settings|toggle)/);
   assert.doesNotMatch(html, /并发与优先级|并发和优先级|window-rules/);
   vm.runInContext("renderTuningStatus({enabled:true, waiting:'等待完整采样'})", context);
-  assert.match(get('rotation').textContent, /首字调档.*TPS 仅预警.*503 \+ 指定过载文案才移组 72 小时.*并发不变.*等待完整采样/);
+  assert.match(get('rotation').textContent, /首字调档.*TPS.*10 分钟.*503 \+ 指定过载文案才移组 72 小时.*并发不变.*等待完整采样/);
   get('timeline-select').value = '6';
   const onChange = select.match(/onchange="([^"]+)"/)[1];
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
@@ -166,19 +166,25 @@ test('the home page opens today’s request logs and still switches tabs and dat
   get('rule-breaker').onchange();
   vm.runInContext('renderTuningStatus(policy)',context);
   assert.equal(get('rule-breaker').checked, false);
+  assert.equal(get('rule-tps').checked, true);
+  assert.match(vm.runInContext('ruleNotice(ruleDraft.rules)',context),/4 档.*10 分钟.*回组权限/);
   get('scope-start').onclick();
   assert.deepEqual(posts.pop(), ['start',{group_id:19,version:0,key_ref:'writer',members:context.roster,
-    rules:{ttft:true,breaker:false},auto_enroll:true}]);
+    rules:{ttft:true,tps:true,breaker:false},auto_enroll:true}]);
   vm.runInContext('state.tuning={...policy,version:1,members:roster,member_count:46,running:true,active:true,confirmed_at:2}; renderTuningStatus(state.tuning)',context);
   assert.equal(get('scope-options').hidden, true);
   assert.equal(get('scope-preview').disabled, true);
-  assert.match(get('rotation').textContent, /分组 19.*已纳入 46 个账号.*首字自动调档开.*503 静置移组开/);
+  assert.match(get('rotation').textContent, /分组 19.*已纳入 46 个账号.*首字自动调档开.*TPS 调档与静置关.*503 静置移组开/);
+  assert.equal(get('rule-tps').checked,false);
+  get('rule-tps').checked=true;
+  get('rule-tps').onchange();
+  assert.equal(get('rule-save').disabled,false);
   get('rule-ttft').checked=false;
   get('rule-ttft').onchange();
   assert.equal(get('rule-save').disabled,false);
   get('rule-save').onclick();
   assert.deepEqual(posts.pop(), ['rules',{group_id:19,version:1,key_ref:'writer',members:context.roster,
-    rules:{ttft:false,breaker:true}}]);
+    rules:{ttft:false,tps:true,breaker:true}}]);
   get('tuning-toggle').onclick();
   assert.deepEqual(posts.pop(), ['control',{version:1,running:false}]);
   vm.runInContext('postTuning=originalPost; state.tuning=undefined; renderTuningStatus({enabled:true})',context);
@@ -197,13 +203,19 @@ test('the home page opens today’s request logs and still switches tabs and dat
   const priority = vm.runInContext('journalRow(row, true)', context);
   assert.match(html, /value="all" selected>全部调参记录/);
   assert.match(html, /value="membership">移组与恢复/);
-  assert.match(html, /503 静置与恢复/);
+  assert.match(html, /静置与恢复 · TPS 低速 \/ 503 过载/);
   context.activeRest = {account_id:'21',account_name:'<test>',group:19,
     started_at:now/1000,until:now/1000+72*3600,phase:'resting',return_ref:'a'.repeat(24)};
   const renderRest = () => vm.runInContext('restRow(activeRest,Date.now()/1000,false)',context);
   assert.doesNotMatch(renderRest(),/手动恢复/);
   vm.runInContext('state.tuning={can_control:true}',context);
   assert.match(renderRest(),/&lt;test&gt;.*剩余 72 小时 0 分.*计划回组 2026-12-12 00:17:32.*手动恢复/);
+  context.activeRest.rest_kind = 'tps_slow_10m';
+  context.activeRest.until = now/1000+600;
+  assert.match(renderRest(),/TPS 低速 · 10 分钟.*剩余 10 分.*计划回组 2026-12-09 00:27:32.*手动恢复/);
+  assert.doesNotMatch(renderRest(),/503|72 小时/);
+  assert.match(logRow(4,4,{kind:'policy',action:'remove',rest_kind:'tps_slow_10m',reason:'低速 3/10',sample_at:now/1000}),
+    /TPS 低速.*移组静置.*低速 3\/10.*采样截至 2026-12-09 00:17:32/);
   context.activeRest.phase = 'returning';
   assert.doesNotMatch(renderRest(),/手动恢复/);
   assert.match(renderRest(),/回组待核对/);
@@ -300,6 +312,9 @@ test('pilot summaries show fresh independent TPS alerts and hide stale recommend
   const tuning = {score, selected: true};
   const render = () => context.tuningSummary({tuning});
   assert.match(render(), /单类异常，仅观察.*TPS 预警.*3\/10/);
+  tuning.tps_enabled = true;
+  score.tps_new = 6;
+  assert.match(render(), /本次 TPS 新样本 6\/10/);
   score.at -= 300;
   assert.match(render(), /样本已过期/);
   assert.doesNotMatch(render(), /TPS 预警/);
