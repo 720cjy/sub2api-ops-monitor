@@ -303,6 +303,13 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
     tuning.running === false ? '全局已暂停' : '自动调参未就绪'];
   if (ready && tuning.group_id) status.push('分组 '+tuning.group_id);
   if (ready && !bound && !members.length && !tuning.checking) status.push('尚未开启，勾选规则后需核对名单并确认开启');
+  if (ready && tuning.auto_enroll) {
+    status.push(tuning.running ? '每分钟自动纳入新增投产账号' : '新增账号同步已暂停');
+    const r = tuning.roster || {};
+    if (r.checked) status.push('上次核对 '+beijingTime(r.checked)+' · 组内开启调度 '+r.operating+' 个 · 未纳入 '+r.excluded+' 个');
+    if (r.error) status.push(r.error);
+  } else if (ready && tuning.can_follow && !bound) status.push('全组开启后自动纳入新增投产账号');
+  else if (ready && bound) status.push('固定名单，不自动扩展');
   if (tuning.member_count) status.push('已纳入 '+tuning.member_count+' 个账号');
   if (tuning.rules && tuning.member_count) status.push(ruleText(rules));
   if (!tuning.member_count && tuning.enabled) status.push('首字调档 · TPS 仅预警 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
@@ -325,14 +332,14 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   $('rotation').textContent = status.join(' · ');
   const toggle = $('tuning-toggle'), preview = $('scope-preview'), save = $('rule-save');
   const canPreview = ready && tuning.group_id && tuning.key_ref && !tuning.pending && !tuning.checking &&
-    !(tuning.running && members.length);
+    !(tuning.running && (members.length || bound));
   if (!canPreview) scopePreview = null;
-  preview.hidden = !ready || Boolean(tuning.running && members.length);
+  preview.hidden = !ready || Boolean(tuning.running && (members.length || bound));
   preview.disabled = controlBusy || !canPreview;
   preview.textContent = scopePreview ? '重新核对名单' : '核对全部账号';
-  toggle.hidden = !ready || !members.length || Boolean(scopePreview);
+  toggle.hidden = !ready || (!members.length && !bound) || Boolean(scopePreview);
   toggle.disabled = toggle.hidden || controlBusy || (!tuning.running && (!bound || changed));
-  toggle.textContent = tuning.running ? '全局暂停' : '恢复原名单';
+  toggle.textContent = tuning.running ? '全局暂停' : tuning.auto_enroll ? '恢复全组调参' : '恢复原名单';
   $('rule-switches').hidden = !ready || !(bound || canPreview);
   for (const name of ['ttft','breaker']) {
     const input = $('rule-'+name);
@@ -350,7 +357,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   $('scope-excluded').textContent = excluded.length ? '排除 '+excluded.length+' 个 · #'+excluded.join('、#')+'。请核对暂挂、可用性、分组、优先级及模型。' : '';
   $('scope-start').disabled = !ids.length || controlBusy || !canPreview;
   $('scope-cancel').disabled = controlBusy;
-  $('scope-start').textContent = '开启全部 '+ids.length+' 个符合条件的账号';
+  $('scope-start').textContent = '开启全部 '+ids.length+' 个符合条件的账号'+(tuning.can_follow?'，新增投产账号自动加入':'');
 }
 for (const name of ['ttft','breaker']) {
   $('rule-'+name).onchange = () => {
@@ -375,8 +382,9 @@ $('scope-start').onclick = () => {
   if (controlBusy || !t?.can_control || $('scope-start').disabled || !currentScope(t, scopePreview) ||
       !currentScope(t, ruleDraft)) return;
   const members = scopePreview.eligible, rules = ruleDraft.rules;
-  if (!confirm('确认对分组 '+t.group_id+' 名单中全部 '+members.length+' 个账号开启策略？'+ruleNotice(rules))) return;
-  return postTuning('start', {...scopeFields(t),members,rules}, t);
+  const follow = t.can_follow ? '此后每分钟核对该组，新增符合条件的投产账号自动加入，停调或离组后停止新调参。' : '';
+  if (!confirm('确认对分组 '+t.group_id+' 名单中全部 '+members.length+' 个账号开启策略？'+follow+ruleNotice(rules))) return;
+  return postTuning('start', {...scopeFields(t),members,rules,...(t.can_follow ? {auto_enroll:true} : {})}, t);
 };
 $('rule-save').onclick = () => {
   const t = state.tuning;
@@ -389,7 +397,7 @@ $('tuning-toggle').onclick = () => {
   const t = state.tuning;
   if (controlBusy || !t?.can_control || $('tuning-toggle').disabled) return;
   const running = !t.running;
-  if (!confirm(running ? '确认恢复原名单中的 '+t.members.length+' 个账号？'+ruleNotice(t.rules) :
+  if (!confirm(running ? (t.auto_enroll ? '确认恢复全组调参并自动纳入新增投产账号？' : '确认恢复原名单中的 '+t.members.length+' 个账号？')+ruleNotice(t.rules) :
       '全局暂停会同时暂停到期回组。如只需停止新移组，请关闭「503 静置移组」并保存。确认全局暂停？')) return;
   const body = {version:t.version,running};
   if (running) {
@@ -487,8 +495,13 @@ $('rest-list').onclick = async event => {
 function journalRow(row, priorityOnly = false) {
   const start = '<tr><td class="time">'+beijingTime(row.at).replace(' ','<br>')+'</td>';
   if (row.kind === 'hidden') return start+'<td colspan="'+(priorityOnly?5:6)+'" class="muted">账号当前不可见</td></tr>';
+  if (row.kind === 'scope' && row.action === 'sync') {
+    const delta = (ids,label) => ids?.length ? '<small>'+label+' #'+esc(ids.join('、#'))+'</small>' : '';
+    return start+'<td>分组 '+esc(row.group)+'</td><td>自动同步投产名单</td><td>—</td><td>—</td><td>当前 '+esc(row.count)+' 个'+
+      delta(row.added,'新增')+delta(row.removed,'退出调参')+'</td><td>已保存</td></tr>';
+  }
   if (row.rules && ['scope','rules','start'].includes(row.kind)) {
-    const action = row.kind === 'start' ? '全量开启' : '修改策略开关';
+    const action = row.kind === 'start' ? '全量开启'+(row.auto_enroll?' · 自动纳入新增账号':'') : '修改策略开关';
     return start+'<td>分组 '+esc(row.group)+'</td><td>'+action+'</td><td>—</td><td>—</td><td>'+
       esc(ruleText(row.rules))+(row.members ? '<small>#'+esc(row.members.join('、#'))+'</small>' : '')+
       (row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已保存</td></tr>';

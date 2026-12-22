@@ -316,7 +316,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         self.assertTrue(status["all_group"])
                         preview = dict(version=0, group_id=19, key_ref=status["key_ref"])
                         rules = dict(ttft=True, breaker=True)
-                        start = dict(preview, members=[21,22], rules=rules)
+                        start = dict(preview, members=[21,22], rules=rules, auto_enroll=True)
                         viewer = {**operator, "X-Ops-Operator":"viewer"}
                         for path, body in (("all/preview",preview),("all/start",start),("rules",start)):
                             for denied in (IDENTITY,viewer):
@@ -326,6 +326,9 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                             self.assertEqual(result[0],code,result[2])
                             return json.loads(result[2])
                         self.assertEqual(post("all/preview", preview), dict(eligible=[21,22],excluded=[]))
+                        self.assertTrue(status["can_follow"])
+                        post("all/start",dict(preview,members=[21,22],rules=rules),400)
+                        post("all/start",dict(start,auto_enroll=1),400)
                         post("all/start",dict(start,members=[21]),409)
                         post("all/start",dict(start,rules=dict(ttft=1,breaker=True)),400)
                         post("all/start",dict(start,group_id=20),409)
@@ -336,9 +339,10 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         self.assertIn("HTTP 503", failed["error"])
                         self.assertNotIn(PRIVATE_FIELD, failed["error"])
                         upstream.detail_status.clear()
-                        self.assertTrue(post("all/start", start)["active"])
+                        started = post("all/start", start)
+                        self.assertTrue(started["active"] and started["auto_enroll"])
                         post("all/start",start,409)
-                        change = dict(start,version=1,rules=dict(ttft=False,breaker=True))
+                        change = dict(preview,members=[21,22],version=1,rules=dict(ttft=False,breaker=True))
                         post("rules",dict(change,members=[21]),409)
                         self.assertEqual(post("rules", change)["rules"], change["rules"])
                         post("rules",change,409)
@@ -352,6 +356,27 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         self.assertEqual(status["members"],[21,22])
                         self.assertEqual(status["rules"],change["rules"])
                         self.assertEqual(status["version"],4)
+                        self.assertTrue(status["auto_enroll"])
+                    # The real background worker must discover changes even across restarts.
+                    previous_accounts = upstream.accounts
+                    for online in (False,True):
+                        upstream.accounts = lambda: [dict(r,schedulable=online or r["id"]==21)
+                                                     for r in previous_accounts()]
+                        with running_monitor(**config) as (base, _):
+                            deadline = time.monotonic()+5
+                            expected = [21,22] if online else [21]
+                            while True:
+                                status = json.loads(fetch(base+"/api/status",headers=IDENTITY)[2])["tuning"]
+                                if status["members"] == expected or time.monotonic() >= deadline:
+                                    break
+                                time.sleep(.05)
+                            self.assertEqual(status["members"],expected)
+                            self.assertEqual(status["rules"],change["rules"])
+                            self.assertEqual(status["version"],6 if online else 5)
+                            rows=json.loads(fetch(base+"/api/tuning/logs",headers=viewer)[2])["rows"]
+                            self.assertEqual(rows[0]["action"],"sync")
+                            self.assertFalse(set(rows[0]) & {"actor","added","removed","members"})
+                    upstream.accounts = previous_accounts
             self.assertFalse(upstream.write_log)
 
     def test_removed_trial_can_be_closed_by_an_authorized_operator_without_writing_upstream(self):
