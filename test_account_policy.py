@@ -117,7 +117,7 @@ class Assessment(unittest.TestCase):
         self.assertEqual(policy.assess(records,{1:policy.fresh(0)},19,H+120)[1]["full"],0)
         self.assertEqual(self.score(history(2,count=12))["worst"],0)
 
-    def test_tps_warning_min_length_strict_threshold_and_no_action(self):
+    def test_tps_warning_min_length_strict_threshold_and_legacy_mode(self):
         rows=[usage(1,i,output_tokens=149 if i<3 else 150) for i in range(10)]
         self.assertFalse(self.score(rows[1:])["warning"])
         s=self.score(rows)
@@ -129,6 +129,32 @@ class Assessment(unittest.TestCase):
         self.assertTrue(self.score(rows)["warning"])
         rows[1]["output_tokens"]=150
         self.assertFalse(self.score(rows)["warning"])
+
+    def test_tps_only_counts_distinct_valid_successes_and_gates_on_latest_batch(self):
+        rows = [usage(1,i,output_tokens=128) for i in reversed(range(10))]
+        for field,value in (("duration_ms",0),("output_tokens",127),("group_id",20),
+                            ("status","error"),("account_id",2),("ts",200)):
+            s = self.score([dict(rows[0], **{field:value})]+rows[1:]*2)
+            self.assertEqual(s["tps_new"],9)
+            self.assertEqual(policy.advance(policy.fresh(0),3,[],210,s,tps=True)[1],3)
+        self.assertEqual(self.score(rows,changed=100)["tps_new"],9)
+        self.assertEqual(policy.assess(rows,{1:policy.fresh(0)},19,H+110)[1]["tps_new"],0)
+        s = self.score(rows)
+        self.assertEqual(policy.advance(policy.fresh(0),3,[],210,s,tps=True)[1],4)
+        node, p, _ = policy.advance(policy.fresh(0),4,[ev(150)],210,s,tps=True)
+        self.assertEqual((p,node["rest"]["kind"],node["rest"]["seconds"]),(4,policy.BREAKER_HIT,72*H))
+
+    def test_conflicting_signals_never_double_step_or_promote_over_bad_ttft_or_tps(self):
+        def decide(p, slow, tokens, changed=0):
+            rows = [dict(r,output_tokens=tokens) for r in history(slow)]
+            s = self.score(rows,changed=changed)
+            return policy.advance(policy.fresh(0),p,[],210,s,tps=True)[1]
+        self.assertEqual(decide(1,8,128),2)
+        self.assertEqual(decide(2,0,128),3)
+        self.assertEqual(decide(2,8,150),3)
+        self.assertEqual(decide(4,8,150),4)
+        self.assertEqual(decide(4,0,150),3)
+        self.assertEqual(decide(3,0,127),3)
 
 
 class Collector(unittest.TestCase):
@@ -426,7 +452,7 @@ class Integration(unittest.TestCase):
         self.cycle(ev(self.tm+1))
         self.assertEqual(self.writes[-1],{"group_ids":[]})
 
-    def test_tps_warning_never_removes_even_at_priority_four(self):
+    def test_legacy_tps_warning_never_removes_even_at_priority_four(self):
         self.rows[1]["priority"]=4
         score=policy.assess([usage(1,i,output_tokens=130) for i in range(10)],{1:policy.fresh(0)},19,200)
         with patch.object(app, "policy_scores", return_value=score):
@@ -434,6 +460,177 @@ class Integration(unittest.TestCase):
         self.assertTrue(self.tuner.read()["accounts"]["1"]["score"]["warning"])
         self.cycle(wait=2*H)
         self.assertFalse(self.writes)
+
+    def tps_feed(self, *, ttft=False, breaker=False):
+        self.enterContext(patch.object(app.time, "time", side_effect=lambda:self.tm))
+        self.snapshot = dict(sources={"usage":{"state":"ok"}}, usage_history={"state":"ok"}, usage_logs=[])
+        self.enterContext(patch.multiple(app.store, value=self.snapshot, source_cursors={"usage":self.tm+D}))
+        self.tps_switch(True, ttft=ttft, breaker=breaker)
+
+    def tps_switch(self, on, *, ttft=False, breaker=False):
+        s = self.tuner.read()
+        self.assertFalse(app.change_rules(19,s["control_version"],"operator",app.writer_ref(),
+                                         list(app.selected_accounts(s["pilot"])),dict(ttft=ttft,breaker=breaker,tps=on)))
+
+    def tps_rows(self, slow, *, aid=1, count=10):
+        self.snapshot["usage_logs"][:0] = [
+            usage(aid, self.tm+i, ts=self.tm+i+1, output_tokens=128 if i<slow else 150)
+            for i in reversed(range(count))]
+
+    def test_tps_steps_down_rests_exactly_ten_minutes_then_recovers_on_new_traffic(self):
+        self.tps_feed()
+        with patch.object(app, "policy_logs", side_effect=AssertionError("503 disabled")):
+            for rank in (2,3,4):
+                self.tps_rows(3)
+                self.assertFalse(self.cycle(wait=180))
+                self.assertEqual(self.writes[-1],{"priority":rank})
+                self.cycle(wait=180)
+                self.assertEqual(len(self.writes),rank-1)
+            self.tps_rows(3,count=9)
+            self.cycle(wait=180)
+            self.assertEqual(self.node()["score"]["tps_new"],9)
+            self.assertEqual(len(self.writes),3)
+            self.tps_rows(0,count=1)
+            self.cycle(wait=180)
+        self.assertEqual(self.writes[-1],{"group_ids":[]})
+        rest=app.breaker_status(self.tuner.read(),{},True)[0]
+        self.assertEqual((rest["rest_kind"],rest["started_at"],rest["until"]),(policy.TPS_REST,self.tm,self.tm+600))
+        self.tps_switch(False)
+        with patch.object(app,"account_tuner",account_tuning.Tuning(self.tuner.ledger)):
+            self.cycle(wait=599)
+            self.assertEqual(self.rows[1]["group_ids"],[])
+            self.cycle(wait=1)
+        self.assertEqual(self.writes[-1],{"group_ids":[19]})
+        self.assertEqual(self.rows[1]["priority"],4)
+        self.tps_switch(True)
+        self.cycle(wait=180)
+        self.assertEqual(self.node()["score"]["tps_new"],0)
+        self.tps_rows(2)
+        self.cycle(wait=180)
+        self.assertEqual(len(self.writes),5)
+        for rank in (3,2,1,1):
+            self.tps_rows(1)
+            self.cycle(wait=180)
+            self.assertEqual(self.rows[1]["priority"],rank)
+        self.assertEqual(self.writes,[{"priority":2},{"priority":3},{"priority":4},{"group_ids":[]},
+                                      {"group_ids":[19]},{"priority":3},{"priority":2},{"priority":1}])
+        journal = self.tuner.journal(1,priority_only=True)["rows"]
+        self.assertEqual(len(journal),6)
+        self.assertTrue(all(r["rule"]=="tps" and r["verified_at"] and "/10" in r["reason"] for r in journal))
+        self.assertEqual([r["low_tps"] for r in journal],[1,1,1,3,3,3])
+        self.assertTrue(all(r["sample_at"] < r["verified_at"] for r in journal))
+        self.assertNotIn("request_id",str(self.node()))
+        membership = self.tuner.journal(1,membership_only=True)["rows"]
+        self.assertEqual([r["rest_kind"] for r in membership],[policy.TPS_REST]*2)
+        self.assertEqual(membership[0]["verified_at"],membership[1]["rest_until"])
+
+    def test_tps_neutral_batch_is_consumed_and_toggle_never_replays_old_samples(self):
+        self.tps_feed(ttft=True)
+        self.rows[1]["priority"]=3
+        self.tps_rows(2)
+        self.cycle(wait=180)
+        self.tps_rows(2,count=2)
+        self.cycle(wait=180)
+        self.assertEqual(self.node()["score"]["tps_new"],2)
+        self.tps_switch(False)
+        self.tps_rows(10)
+        self.cycle(wait=180)
+        self.assertTrue(self.node()["score"]["warning"])
+        self.tps_switch(True)
+        self.cycle(wait=180)
+        self.assertFalse(self.writes)
+        self.tps_rows(3)
+        self.snapshot["usage_history"]["state"]="loading"
+        self.cycle(wait=180)
+        self.assertFalse(self.writes)
+        self.snapshot["usage_history"]["state"]="ok"
+        self.cycle()
+        self.assertEqual(self.writes,[{"priority":4}])
+
+    def test_tps_lost_receipt_starts_timer_at_readback_and_allows_single_manual_return(self):
+        self.tps_feed()
+        self.rows[1]["priority"]=4
+        self.tps_rows(10)
+        original = app.EventBackend.apply
+        def lost(backend,*args):
+            original(backend,*args)
+            raise app.APIError("lost")
+        with patch.object(app.EventBackend,"apply",lost):
+            self.assertTrue(self.cycle(wait=180))
+        self.assertIsNone(app.return_reference(self.tuner.read(),1))
+        self.tps_switch(False)
+        self.cycle(wait=90)
+        self.assertEqual(self.node()["rest"]["until"],self.tm+600)
+        ref = app.return_reference(self.tuner.read(),1)
+        self.assertTrue(app.manual_return(1,ref,"viewer"))
+        self.assertFalse(app.manual_return(1,ref,"operator"))
+        self.assertTrue(app.manual_return(1,ref,"operator"))
+        self.assertEqual(self.writes,[{"group_ids":[]},{"group_ids":[19]}])
+
+    def test_tps_and_503_on_same_account_only_trigger_long_rest(self):
+        self.tps_feed(ttft=True,breaker=True)
+        self.rows[1]["priority"]=4
+        self.tps_rows(10)
+        self.cycle(ev(self.tm+1),wait=180)
+        self.assertEqual(self.writes,[{"group_ids":[]}])
+        self.assertEqual(self.node()["rest"]["until"],self.tm+72*H)
+
+    def test_same_cycle_tps_and_503_failures_cannot_back_each_other_up(self):
+        self.enroll_all(3)
+        self.tps_feed(breaker=True)
+        self.rows[2]["priority"]=4
+        self.tps_rows(10,aid=2)
+        self.assertIn("备用容量不足",self.cycle(ev(self.tm+1),wait=180))
+        self.assertFalse(self.writes)
+        nodes = self.tuner.read()["event_policy"]
+        self.assertTrue(policy.pending_overload(nodes["1"]))
+        self.assertNotIn("deferred",nodes["2"])
+        self.assertIn("备用容量不足",self.cycle(wait=10))
+        self.assertIn("备用容量不足",self.cycle(wait=180))
+        self.assertFalse(self.writes)
+        self.rows[4]=dict(self.original,id=4)
+        self.cycle(wait=180)
+        self.assertEqual(self.writes,[{"group_ids":[]}])
+        self.assertEqual(self.rows[2]["group_ids"],[19])
+
+    def test_blocked_tps_demotion_needs_new_samples_and_does_not_stall_503_forever(self):
+        self.enroll_all(3)
+        self.tps_feed(breaker=True)
+        self.tps_rows(3,aid=2)
+        self.assertIn("备用容量不足",self.cycle(ev(self.tm+1),wait=180))
+        self.assertFalse(self.writes)
+        self.cycle(wait=10)
+        self.assertFalse(self.writes)
+        self.tps_rows(2,aid=2)
+        self.cycle(wait=180)
+        self.assertEqual(self.writes,[{"group_ids":[]}])
+        self.assertEqual(self.rows[2]["priority"],1)
+        self.assertFalse(policy.slow_backup({"tps_slow_at":self.tm-H},None,self.tm))
+
+    def test_sampling_error_does_not_delay_confirmed_breaker(self):
+        self.tps_feed(ttft=True,breaker=True)
+        with patch.object(app,"policy_scores",side_effect=ValueError("malformed")):
+            self.assertIn("采样异常",self.cycle(ev(self.tm+1)))
+        self.assertEqual(self.writes,[{"group_ids":[]}])
+        self.assertEqual(self.node()["rest"]["until"],self.tm+72*H)
+
+    def test_new_production_member_can_tune_and_return_without_roster_loss(self):
+        self.start_group(4)
+        self.tps_feed()
+        self.tps_rows(10,aid=5)
+        self.tm+=180
+        self.rows[5]=dict(self.original,id=5,priority=3)
+        app.sync_roster()
+        self.cycle(wait=180)
+        self.assertFalse(self.writes)
+        for _ in range(2):
+            self.tps_rows(4,aid=5)
+            self.cycle(wait=180)
+        self.assertEqual(self.writes,[{"priority":4},{"group_ids":[]}])
+        app.sync_roster()
+        self.assertIn(5,self.tuner.read()["pilot"]["members"])
+        self.cycle(wait=600)
+        self.assertEqual(self.rows[5]["group_ids"],[19])
 
     def test_operator_must_be_able_to_pause_policy(self):
         for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},

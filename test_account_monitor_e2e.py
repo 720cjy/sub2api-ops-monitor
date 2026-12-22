@@ -315,7 +315,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                             continue
                         self.assertTrue(status["all_group"])
                         preview = dict(version=0, group_id=19, key_ref=status["key_ref"])
-                        rules = dict(ttft=True, breaker=True)
+                        rules = dict(ttft=True, breaker=True, tps=True)
                         start = dict(preview, members=[21,22], rules=rules, auto_enroll=True)
                         viewer = {**operator, "X-Ops-Operator":"viewer"}
                         for path, body in (("all/preview",preview),("all/start",start),("rules",start)):
@@ -331,6 +331,8 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         post("all/start",dict(start,auto_enroll=1),400)
                         post("all/start",dict(start,members=[21]),409)
                         post("all/start",dict(start,rules=dict(ttft=1,breaker=True)),400)
+                        post("all/start",dict(start,rules=dict(rules,tps=1)),400)
+                        post("all/start",dict(start,rules=dict(rules,seconds=1)),400)
                         post("all/start",dict(start,group_id=20),409)
                         post("all/start",dict(start,account_id=21),400)
                         upstream.detail_status["accounts/22"] = 503
@@ -341,8 +343,11 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                         upstream.detail_status.clear()
                         started = post("all/start", start)
                         self.assertTrue(started["active"] and started["auto_enroll"])
+                        self.assertEqual(started["rules"],rules)
                         post("all/start",start,409)
                         change = dict(preview,members=[21,22],version=1,rules=dict(ttft=False,breaker=True))
+                        post("rules",change,409)  # Old clients cannot silently disable TPS.
+                        change["rules"]["tps"] = False
                         post("rules",dict(change,members=[21]),409)
                         self.assertEqual(post("rules", change)["rules"], change["rules"])
                         post("rules",change,409)

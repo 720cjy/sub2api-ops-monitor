@@ -706,6 +706,9 @@ function tuningSummary(account) {
       checks.push(signal.full ? '首字最慢一类超 5 秒 '+signal.worst+'/10，落后同类 '+signal.behind+' 类' : '首字同类样本不足');
       if (signal.behind === 1) checks.push('单类异常，仅观察');
       checks.push((signal.warning ? 'TPS 预警' : '长回复')+' · 低于 15 tok/s '+signal.low_tps+'/'+signal.tps_count);
+      if (tuning.tps_enabled && Number.isInteger(signal.tps_new)) {
+        checks.push('本次 TPS 新样本 '+signal.tps_new+'/10');
+      }
     }
   }
   const reason = [tuning.selected === false ? '候选 · 未参与' : '', tuning.reason, tuning.notice, policy, ...checks].filter(Boolean).join(' · ');

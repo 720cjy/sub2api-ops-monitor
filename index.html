@@ -91,6 +91,7 @@
   <div class="policy-actions">
     <div class="rule-switches" id="rule-switches" hidden>
       <label><input type="checkbox" role="switch" id="rule-ttft" disabled>首字自动调档</label>
+      <label><input type="checkbox" role="switch" id="rule-tps" disabled>TPS 调档与静置</label>
       <label><input type="checkbox" role="switch" id="rule-breaker" disabled>503 静置移组</label>
       <button type="button" id="rule-save" hidden disabled>保存开关</button>
     </div>
@@ -109,23 +110,25 @@
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
 <button class="tab" data-tab="journal">调参日志</button></nav><section id="rotation-board" class="panel hidden"><div id="event-rules">
-<div class="head"><div><h2>首字调度与 503 独立熔断</h2>
-<p>全部符合条件的账号按各自的请求独立判断，并发不变。约每 10 秒检查一次，开启静置移组后，首次同时命中状态码和完整过载文案即尝试移组。每次移组前逐模型核对备用容量。</p>
-<p>首字按同模型、服务档位和推理强度分开统计，取一小时内最近 10 条有效流式请求。至少 3 个其他账号共 30 条同类请求才作比较。</p></div></div>
+<div class="head"><div><h2>首字、Token 输出速度与 503 熔断</h2>
+<p>每个账号独立判断，并发不变。每分钟评估首字和 TPS，约每 10 秒检查 503 和到期回组。503 熔断优先，降档和移组前逐模型核对备用容量。</p>
+<p>首字按同模型、服务档位和推理强度分开统计，取一小时内最近 10 条有效流式请求。至少 3 个其他账号共 30 条同类请求才作比较。</p>
+<p>TPS 为输出 Token 数除以请求总秒数，含首字等待。一小时内取最近 10 条输出至少 128 个 Token 的成功请求，必须全是新样本。看板的 20 tok/s 仅供参考。</p></div></div>
 <div class="scroll"><table class="table"><thead><tr><th>触发条件</th><th>处理</th><th>恢复或保护</th></tr></thead><tbody>
 <tr><td>同一次上游尝试返回 503，且报错文案为<br><strong id="breaker-message">Our servers are currently overloaded. Please try again later.</strong></td><td>立即移组，回读确认后静置 72 小时</td><td>到期自动恢复原组，保留优先级与并发。容量不足等待复核</td></tr>
 <tr><td>至少两类各有 5/10 条首字超 5 秒</td><td>1 档降至 2 档</td><td>每类慢率须比同类高至少 15 个百分点，单类异常只提醒</td></tr>
 <tr><td>至少两类各有 7/10 条首字超 5 秒</td><td>2 档降至 3 档</td><td>同样要求落后同类，每类需至少 5 条新样本</td></tr>
-<tr><td>样本满 10 条的每类请求均至多 2 条慢，慢率差低于 15 个百分点</td><td>恢复一档，最高 1 档</td><td>每类至少 5 条新样本。无流量不升档</td></tr>
-<tr><td>一小时内输出至少 128 token 的最近 10 条中，至少 3 条低于 15 tok/s</td><td>TPS 仅预警</td><td>不改优先级，不移组。看板的 20 tok/s 为参考线</td></tr>
-</tbody></table></div><p>关闭「503 静置移组」会停止新移组，已静置账号仍会到期恢复。全局暂停会同时暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
+<tr><td>仅用首字调档时，每个满窗类型均至多 2 条慢，慢率差低于 15 个百分点</td><td>恢复一档，最高 1 档</td><td>每类至少 5 条新样本。无流量不升档</td></tr>
+<tr><td>TPS 低于 15 tok/s 的请求至少 3 条</td><td>每批降一档，1 → 2 → 3 → 4</td><td>已在 4 档仍命中，即使没有 503 也移组静置 10 分钟。到期回原组，保留 4 档并重新采样</td></tr>
+<tr><td>TPS 低于 15 tok/s 的请求至多 1 条</td><td>每批恢复一档，最高 1 档</td><td>恰好 2 条时 TPS 不调档。两项都开启时，首字任一满窗超 5 秒超过 2 条或 TPS 新样本不足，均不升档</td></tr>
+</tbody></table></div><p>TPS 和 503 可以分别移组。要停止所有新移组，请同时关闭这两项并保存。已静置账号仍会到期恢复。全局暂停会同时暂停到期恢复。<a href="/accounts">核对账号和静置期限</a></p>
 </div>
 <details class="legacy-records"><summary>旧版恢复与静置记录 <span id="legacy-count"></span></summary>
 <section id="rotation-log"><div class="head"><div><h2>历史静置日志</h2><p>查看升级前的静置记录及后续恢复结果。</p></div></div><div class="scroll"><table class="table rotation-log"><thead><tr><th>操作时间</th><th>错误时间</th><th>操作</th><th>账号 / 分组</th><th>命中策略 / 档位</th><th>静置时长</th><th>恢复时间</th><th>错误原因</th></tr></thead><tbody id="rotation-log-body"></tbody></table></div><div class="pager"><button id="rotationLog-prev" onclick="changePage('rotationLog',-1)">上一页</button><span id="rotationLog-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="rotationLog-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('rotationLog')"></label><button onclick="jumpPage('rotationLog')">确定</button><button id="rotationLog-next" onclick="changePage('rotationLog',1)">下一页</button></div></section><section id="active-rotation"><div class="head"><div><h2>旧版待恢复</h2><p>升级前已离组的账号可按原记录提前恢复。</p></div></div><div class="scroll"><table class="table active-table"><thead><tr><th>账号 / 分组</th><th>错误次数</th><th>本次静置</th><th>预计恢复时间</th><th>最后错误</th><th>操作</th></tr></thead><tbody id="active-rotation-body"></tbody></table></div><div class="pager"><button id="activeRotation-prev" onclick="changePage('activeRotation',-1)">上一页</button><span id="activeRotation-page-info" class="page-info">第 1 / 1 页</span><label class="page-jump">跳转 <input id="activeRotation-page-input" type="number" min="1" value="1" onkeydown="if(event.key==='Enter')jumpPage('activeRotation')"></label><button onclick="jumpPage('activeRotation')">确定</button><button id="activeRotation-next" onclick="changePage('activeRotation',1)">下一页</button></div></section>
 </details></section>
 <section id="journal" class="panel hidden">
   <div id="rest-board">
-    <h3>503 静置与恢复</h3>
+    <h3>静置与恢复 · TPS 低速 / 503 过载</h3>
     <p id="rest-summary">正在读取当前静置记录…</p>
     <div id="rest-list"></div>
     <p id="return-note" role="status"></p>
@@ -274,12 +277,17 @@ function renderSyncSources() {
   $('sync-sources').innerHTML = items.join('');
 }
 let controlBusy = false, scopePreview = null, ruleDraft = null;
+const ruleNames = ['ttft','tps','breaker'];
 function ruleText(rules) {
-  return '首字自动调档'+(rules.ttft ? '开' : '关')+' · 503 静置移组'+(rules.breaker ? '开' : '关');
+  return '首字自动调档'+(rules.ttft ? '开' : '关')+' · TPS 调档与静置'+(rules.tps ? '开' : '关')+
+    ' · 503 静置移组'+(rules.breaker ? '开' : '关');
 }
 function ruleNotice(rules) {
-  return ruleText(rules)+'。TPS 仅预警。'+(rules.breaker ?
-    '同一次上游尝试返回 503 且报错文案为“'+$('breaker-message').textContent+'”时，首次即尝试移组静置 72 小时，可能同时静置多个账号，并发不变。请确认调参密钥具有移组、无组读取和回组权限，否则账号可能无法回组。' :
+  return ruleText(rules)+'。'+(rules.tps ?
+    '每 10 条新长回复至少 3 条低于 15 tok/s 则降一档，4 档再次低速会移组静置 10 分钟。至多 1 条低速且首字无冲突才能恢复一档。' :
+    'TPS 只预警。')+(rules.breaker ?
+    '同一次上游尝试返回 503 且报错文案为“'+$('breaker-message').textContent+'”时，首次即尝试移组静置 72 小时。' : '')+
+    (rules.tps || rules.breaker ? '可能同时静置多个账号，并发不变。请确认调参密钥具有移组、无组读取和回组权限，否则账号可能无法回组。' :
     '不再发起新的静置移组，已静置的账号到期仍会恢复。')+'全局暂停期间不执行到期恢复。';
 }
 function scopeFields(t) {
@@ -292,12 +300,13 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   const ready = tuning.policy === 'ttft_503' && tuning.can_control === true;
   const bound = Boolean(tuning.verified_at || tuning.confirmed_at);
   const members = tuning.members || [];
-  const rules = tuning.rules || {ttft:true,breaker:true};
+  const rules = {tps:false,...(tuning.rules || {ttft:true,breaker:true})};
   if (!ready || !currentScope(tuning, scopePreview)) scopePreview = null;
   if (!ready || !currentScope(tuning, ruleDraft))
-    ruleDraft = ready ? {...scopeFields(tuning), rules:{...rules}} : null;
+    ruleDraft = ready ? {...scopeFields(tuning), rules:{...rules,
+      tps:tuning.rules?.tps ?? (!bound && !members.length && !tuning.checking)}} : null;
   const draft = ruleDraft?.rules || rules;
-  const changed = draft.ttft !== rules.ttft || draft.breaker !== rules.breaker;
+  const changed = ruleNames.some(name => draft[name] !== rules[name]);
   const status = [!tuning.enabled ? '自动调参未启用' : tuning.running === true ?
     (tuning.active ? '策略运行中' : '自动写入已暂停') :
     tuning.running === false ? '全局已暂停' : '自动调参未就绪'];
@@ -311,8 +320,8 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   } else if (ready && tuning.can_follow && !bound) status.push('全组开启后自动纳入新增投产账号');
   else if (ready && bound) status.push('固定名单，不自动扩展');
   if (tuning.member_count) status.push('已纳入 '+tuning.member_count+' 个账号');
-  if (tuning.rules && tuning.member_count) status.push(ruleText(rules));
-  if (!tuning.member_count && tuning.enabled) status.push('首字调档 · TPS 仅预警 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
+  if (tuning.rules && (bound || tuning.member_count)) status.push(ruleText(rules));
+  else if (tuning.enabled) status.push('首字调档 · TPS 低速 4 档再慢静置 10 分钟 · 503 + 指定过载文案才移组 72 小时 · 并发不变');
   if (ready) {
     if (!tuning.group_id || !tuning.key_ref) status.push('请配置一个分组和有效的调参密钥');
     else if (tuning.checking) status.push('旧版移组核验待恢复');
@@ -341,7 +350,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   toggle.disabled = toggle.hidden || controlBusy || (!tuning.running && (!bound || changed));
   toggle.textContent = tuning.running ? '全局暂停' : tuning.auto_enroll ? '恢复全组调参' : '恢复原名单';
   $('rule-switches').hidden = !ready || !(bound || canPreview);
-  for (const name of ['ttft','breaker']) {
+  for (const name of ruleNames) {
     const input = $('rule-'+name);
     input.checked = draft[name];
     input.disabled = controlBusy || $('rule-switches').hidden;
@@ -359,7 +368,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   $('scope-cancel').disabled = controlBusy;
   $('scope-start').textContent = '开启全部 '+ids.length+' 个符合条件的账号'+(tuning.can_follow?'，新增投产账号自动加入':'');
 }
-for (const name of ['ttft','breaker']) {
+for (const name of ruleNames) {
   $('rule-'+name).onchange = () => {
     if (controlBusy || !state.tuning?.can_control || !currentScope(state.tuning, ruleDraft)) return;
     ruleDraft.rules[name] = $('rule-'+name).checked;
@@ -398,7 +407,7 @@ $('tuning-toggle').onclick = () => {
   if (controlBusy || !t?.can_control || $('tuning-toggle').disabled) return;
   const running = !t.running;
   if (!confirm(running ? (t.auto_enroll ? '确认恢复全组调参并自动纳入新增投产账号？' : '确认恢复原名单中的 '+t.members.length+' 个账号？')+ruleNotice(t.rules) :
-      '全局暂停会同时暂停到期回组。如只需停止新移组，请关闭「503 静置移组」并保存。确认全局暂停？')) return;
+      '全局暂停会同时暂停到期回组。如只需停止新移组，请关闭「TPS 调档与静置」和「503 静置移组」并保存。确认全局暂停？')) return;
   const body = {version:t.version,running};
   if (running) {
     body.members = t.members;
@@ -445,16 +454,17 @@ function beijingTime(seconds) {
   return new Date((seconds+8*3600)*1000).toISOString().slice(0,19).replace('T',' ');
 }
 function restRow(row, now, paused) {
+  const source = row.rest_kind === 'tps_slow_10m' ? 'TPS 低速 · 10 分钟' : '503 过载 · 72 小时';
   const labels = {removing:'移组待核对', returning:'回组待核对', waiting:'待复核，尚未移组', held:'人工暂挂'};
   const minutes = Math.ceil((row.until-now)/60);
-  const remaining = minutes > 0 ? '剩余 '+Math.floor(minutes/60)+' 小时 '+minutes%60+' 分' : '已到期，等待回组';
+  const remaining = minutes > 0 ? '剩余 '+(minutes>=60 ? Math.floor(minutes/60)+' 小时 ' : '')+minutes%60+' 分' : '已到期，等待回组';
   const status = labels[row.phase] || (paused ? '已暂停自动回组' : remaining);
   const action = row.return_ref && row.phase === 'resting' && state.tuning?.can_control
     ? '<button type="button" data-return-id="'+esc(row.account_id)+'" data-return-ref="'+esc(row.return_ref)+
       '" data-return-group="'+esc(row.group)+'"'+(returning?' disabled':'')+'>手动恢复</button>' : '';
   return '<div class="rest-item"><div><b>'+esc(row.account_name || '账号')+'</b><small>#'+esc(row.account_id)+
     (row.group ? ' · 原分组 '+esc(row.group) : '')+'</small></div><div>'+beijingTime(row.started_at || row.hit_at)+
-    '<small>'+(row.started_at?'确认移组':'命中 503')+'</small></div><div><b>'+status+'</b><small>'+
+    '<small>'+source+(row.started_at?' · 确认移组':' · 命中规则')+'</small></div><div><b>'+status+'</b><small>'+
     (row.until ? '计划回组 '+beijingTime(row.until) : '移组回读确认后开始计时')+'</small></div>'+action+'</div>';
 }
 function showRests(result) {
@@ -462,8 +472,8 @@ function showRests(result) {
   const paused = result.paused || state.tuning?.running === false;
   const count = rows.filter(row => row.until).length;
   $('rest-summary').textContent = (rows.length ? '已静置 '+count+' 个 · 待移组 '+(rows.length-count)+' 个 · 北京时间。' :
-    '当前没有可见的 503 静置记录。')+(paused ? ' 全局暂停中，自动移组和到期回组均暂停。' :
-    ' 确认移组后静置 72 小时，到期自动核对并恢复原组。');
+    '当前没有可见的静置记录。')+(paused ? ' 全局暂停中，自动移组和到期回组均暂停。' :
+    ' 确认移组后开始计时，TPS 低速静置 10 分钟，503 过载静置 72 小时，到期核对并恢复原组。');
   $('rest-list').innerHTML = rows.map(row=>restRow(row,result.now,paused)).join('');
 }
 $('rest-list').onclick = async event => {
@@ -519,12 +529,14 @@ function journalRow(row, priorityOnly = false) {
   const priority = after.priority < before.priority ? '优先级升级' : after.priority > before.priority ? '优先级降级' : '';
   const concurrency = priorityOnly ? '' : after.concurrency > before.concurrency ? '升并发' : after.concurrency < before.concurrency ? '降并发' : '';
   const breaker = ['503_exact_overload','upstream503'].includes(row.rest_kind) || /503/.test(row.reason || '');
-  const membership = row.kind === 'policy' ? ({remove:breaker?'503 移组静置':'移组静置',
-    return:row.manual?'手动恢复原分组':row.rest_kind==='verify'?'核验恢复原分组':'恢复原分组'})[row.action] : '';
+  const source = row.rest_kind === 'tps_slow_10m' ? 'TPS 低速 · ' : breaker ? '503 ' : '';
+  const membership = row.kind === 'policy' ? ({remove:source+'移组静置',
+    return:source+(row.manual?'手动恢复原分组':row.rest_kind==='verify'?'核验恢复原分组':'恢复原分组')})[row.action] : '';
   const action = [priority, concurrency, membership].filter(Boolean).join(' · ');
   const reason = {stable:'连续两窗稳定', reduce:'过载为主', severe:'高失败率且过载为主'};
   const restore = row.kind === 'restore';
   const evidence = row.kind === 'policy' ? esc(row.reason)+
+    (row.sample_at ? '<small>采样截至 '+beijingTime(row.sample_at)+'</small>' : '')+
     (row.original_group ? '<small>原分组 '+esc(row.original_group)+'</small>' : '')+
     (row.rest_until ? '<small>计划到期 '+beijingTime(row.rest_until)+'</small>' : '')+
     (row.scheduled_return ? '<small>原计划回组 '+beijingTime(row.scheduled_return)+'</small>' : '')+

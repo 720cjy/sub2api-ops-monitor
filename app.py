@@ -2487,9 +2487,19 @@ class EventBackend(TuningBackend):
             raise APIError("写入未绑定授权名单或操作记录")
         if not pilot.get("checking"):
             flags = policy_flags(state)
-            if ((before["groups"] and not after["groups"] and not flags["breaker"])
-                    or (before["priority"] != after["priority"] and not flags["ttft"])):
-                raise APIError("对应自动策略已关闭")
+            event = pending.get("event", {})
+            if before["groups"]:
+                if not after["groups"]:
+                    rule = {account_policy.BREAKER_HIT: "breaker",
+                            account_policy.TPS_REST: "tps"}.get(event.get("rest_kind"))
+                    if not rule or (rule == "tps" and before["priority"] != 4):
+                        raise APIError("无效移组策略")
+                else:
+                    rule = event.get("rule")
+                    if rule not in ("ttft", "tps") or abs(before["priority"] - after["priority"]) != 1:
+                        raise APIError("无效调档策略")
+                if flags.get(rule) is not True:
+                    raise APIError("对应自动策略已关闭")
         if (not TUNING_API_KEY.startswith("adm_sc_")
                 or not account_policy.positive(after["priority"]) or after["priority"] > 4):
             raise APIError("无效策略范围")
@@ -2554,7 +2564,7 @@ def eligible_member(backend, aid, group):
 
 
 def policy_flags(state):
-    # Existing deployments used both policies together.
+    # Missing tps means warning-only. Never enable a new source of writes on upgrade.
     return state.get("rules", {"ttft": True, "breaker": True})
 
 
@@ -2566,7 +2576,7 @@ def return_reference(state, aid):
     until = rest.get("until")
     if (not TUNING_ENABLED or not TUNING_READY or not scope_confirmed(pilot) or pilot.get("checking") or state.get("trial")
             or not pilot_matches(pilot, aid) or aid in state["holds"] or "intent" in node
-            or rest.get("kind") not in account_policy.BREAKER_RESTS
+            or rest.get("kind") not in account_policy.RETURNABLE_RESTS
             or rest.get("groups") != [pilot["group"]] or type(until) not in (int, float)
             or not math.isfinite(until) or until <= 0):
         return None
@@ -2584,7 +2594,7 @@ def breaker_status(state, names, authorized):
         if not removing and "rest" not in node and not account_policy.pending_overload(node):
             continue
         rest = intent["next"]["rest"] if removing else node.get("rest") or node.get("deferred") or {}
-        if rest.get("kind") not in account_policy.BREAKER_RESTS:
+        if rest.get("kind") not in account_policy.RETURNABLE_RESTS:
             continue
         aid = int(key)
         # A removed account can disappear from a scoped directory. Only the operator
@@ -2594,7 +2604,7 @@ def breaker_status(state, names, authorized):
         phase = ("removing" if removing else "returning" if intent.get("action") == "return"
                  else "waiting" if "rest" not in node else "held" if aid in state["holds"] else "resting")
         row = dict(account_id=key, account_name=names.get(key), phase=phase, hit_at=rest.get("at"),
-                   started_at=rest.get("started_at"), until=rest.get("until"))
+                   started_at=rest.get("started_at"), until=rest.get("until"), rest_kind=rest["kind"])
         if authorized:
             row["group"] = state.get("pilot", {}).get("group")
             if phase == "resting":
@@ -2714,6 +2724,8 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, au
     # Fail the whole preview on a read failure. Never silently shrink a requested rollout.
     allowed = eligible_subset(backend, group, candidates, state["holds"])
     if requested is not None:
+        if policy_flags(state).get("tps") and "tps" not in rules:
+            return "请刷新页面并确认 TPS 开关", {}
         if (not allowed or requested != allowed or not all(account_policy.positive(i) for i in requested)):
             return "可用名单已变化或没有符合条件的账号，请重新核对全部账号", {}
         if rules["breaker"]:
@@ -2828,7 +2840,7 @@ def roster_loop():
 
 
 def change_rules(group, version, actor, key_ref, members, rules):
-    """Pause either source of new actions without interrupting pending receipts or timed returns."""
+    """Pause new actions without interrupting pending receipts or timed returns."""
     global tuning_status
     with tuning_write_lock:
         state = account_tuner.read()
@@ -2840,7 +2852,9 @@ def change_rules(group, version, actor, key_ref, members, rules):
                 or not (pilot_matches(pilot, members[0]) if members else follows_group(pilot))):
             return "策略、名单或授权已变化，请刷新后重试"
         previous = policy_flags(state)
-        if rules == previous:
+        if previous.get("tps") and "tps" not in rules:
+            return "请刷新页面并确认 TPS 开关"
+        if {"tps": False, **rules} == {"tps": False, **previous}:
             return "开关未变化"
         stamp = time.time()
         for aid in members:
@@ -2852,10 +2866,13 @@ def change_rules(group, version, actor, key_ref, members, rules):
                 node.pop("deferred", None)
                 if summary.pop("waiting_503", False):
                     summary.pop("reason", None)
-            if previous["ttft"] != rules["ttft"]:
-                node["ttft_since"] = stamp
-                node.pop("score", None)
-                summary.pop("score", None)
+            for flag in ("ttft", "tps"):
+                if previous.get(flag, False) != rules.get(flag, False):
+                    node[flag + "_since"] = stamp
+                    if flag == "tps":
+                        node.pop("tps_slow_at", None)
+                    node.pop("score", None)
+                    summary.pop("score", None)
         state.update(rules=rules, control_version=version+1)
         # Use the existing scope audit schema so a rules edit does not block a subsequent release.
         event = dict(kind="scope", action="rules", count=len(members), at=stamp, actor=redact_text(actor),
@@ -3066,7 +3083,7 @@ def change_tuning(running, version, actor, aid, members=None):
 
 def event_cycle(stamp):
     if not policy_control_available():
-        return "首字调度与 503 熔断缺少可暂停调参的授权操作员，未运行"
+        return "自动调参缺少可暂停调参的授权操作员，未运行"
     end = int(stamp) - account_policy.LAG
     with tuning_write_lock:
         state = account_tuner.read()
@@ -3135,36 +3152,40 @@ def event_cycle(stamp):
         if member in pending or member in state["holds"] or node["cursor"] >= end:
             continue
         if node.get("policy") != account_policy.POLICY:
-            waiting = "策略已变更，需先暂停并确认开启首字调度"
+            waiting = "策略已变更，需先暂停并确认开启自动调参"
             continue
         cursors[member] = max(node["cursor"], end - account_policy.DAY)
     if not cursors:
         return waiting or ("" if pending else "等待首个完整采样区间")
     events = policy_logs(cursors, end, cancel=tuning_wakeup) if rules["breaker"] else {}
-    # Two failing members must never count as each other's backup.
-    excluded_backups.update(str(i) for i in cursors
-                            if events.get(i) or account_policy.pending_overload(nodes[str(i)]))
-    # Prioritize every detected breaker before attempting a single TTFT adjustment.
-    regular = {}
-    for member in cursors:
-        node = nodes[str(member)]
-        if rules["breaker"] and (events.get(member) or account_policy.pending_overload(node)):
-            error = evaluate(member, events.get(member, ()))
-            waiting = waiting or error
-        else:
-            regular[member] = node
-    scores = policy_scores(regular, pilot["group"], stamp)
+    breaking = {i for i in cursors if rules["breaker"]
+                and (events.get(i) or account_policy.pending_overload(nodes[str(i)]))}
+    regular = {i: nodes[str(i)] for i in cursors if i not in breaking}
+    tps = rules.get("tps") is True
+    # Exclude simultaneous failures across both policies, but never depend on usage for a 503.
+    excluded_backups.update(map(str, breaking))
+    try:
+        scores = policy_scores(regular, pilot["group"], stamp)
+    except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
+        scores = {}
+        waiting = waiting or "用量采样异常，本轮跳过首字和 TPS 调参"
+    if tps:
+        excluded_backups.update(str(i) for i, node in regular.items()
+                                if account_policy.slow_backup(node, scores.get(i), stamp))
+    for member in sorted(breaking):
+        error = evaluate(member, events.get(member, ()))
+        waiting = waiting or error
     observations = {}
     for member, node in regular.items():
         score = scores.get(member)
-        if rules["ttft"] and account_policy.may_adjust(score):
+        if account_policy.may_adjust(score, adjust=rules["ttft"], tps=tps):
             error = evaluate(member, (), score)
             waiting = waiting or error
         else:
             # A clean poll needs one ledger commit for the whole roster, not one per account.
             if not rules["breaker"] and "deferred" in node:
                 node = {k:v for k,v in node.items() if k != "deferred"}
-            observations[member] = account_policy.advance(node, 1, (), end, score, adjust=False)[0]
+            observations[member] = account_policy.advance(node, 1, (), end, score, adjust=False, tps=tps)[0]
     if observations:
         with tuning_write_lock:
             live = account_tuner.read()
@@ -3193,8 +3214,9 @@ def tuning_display(row, state, snapshot):
         summary.update(verified_at=verified, source="主站回读")
     if not state.get("paused") and row["id"] in selected_accounts(state.get("pilot", {})) and (
             summary.get("reason", "").startswith("移组核验通过")):
-        summary["reason"] = "首字调度与 503 熔断已开启"
+        summary["reason"] = "已纳入自动调参"
     return {**summary, "hold": row["id"] in state["holds"],
+            "tps_enabled": policy_flags(state).get("tps") is True,
             "selected": row["id"] in selected_accounts(state.get("pilot", {}))}
 
 
@@ -3202,7 +3224,7 @@ def tuning_controls(actor):
     if not TUNING_ENABLED:
         return {"can_control": False, "readonly": "服务端未启用自动调参"}
     if not policy_control_available():
-        return {"can_control": False, "readonly": "首字调度与 503 熔断需要可暂停调参的授权操作员"}
+        return {"can_control": False, "readonly": "自动调参需要可暂停调参的授权操作员"}
     if not TUNING_READY:
         return {"can_control": False, "readonly": "账号范围或调参密钥未配置完整"}
     try:
@@ -3237,7 +3259,7 @@ def tuning_controls(actor):
 def tuning_loop():
     global tuning_status
     if TUNING_READY and not policy_control_available():
-        tuning_status = {**tuning_status, "waiting": "", "error": "首字调度与 503 熔断缺少可暂停调参的授权操作员，未运行"}
+        tuning_status = {**tuning_status, "waiting": "", "error": "自动调参缺少可暂停调参的授权操作员，未运行"}
         return
     if not TUNING_READY:
         # An opt-in pilot can be absent on an otherwise healthy monitor.
@@ -4010,7 +4032,8 @@ class Handler(BaseHTTPRequestHandler):
                         or ("auto_enroll" in fields and payload.get("auto_enroll") is not True)
                         or not all(account_policy.positive(i) for i in members)
                         or members != sorted(set(members)) or not isinstance(rules, dict)
-                        or set(rules) != {"ttft", "breaker"} or any(type(v) is not bool for v in rules.values())))):
+                        or set(rules) not in ({"ttft", "breaker"}, {"ttft", "breaker", "tps"})
+                        or any(type(v) is not bool for v in rules.values())))):
                 return self.send_json(400, {"error": "请核对分组、开关、授权标识和完整名单"})
             args = (payload["group_id"], payload["version"], actor, payload["key_ref"], members, rules)
             try:

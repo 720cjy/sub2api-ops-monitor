@@ -241,6 +241,7 @@ class Tuning:
                 stamp = time.time()
                 node.update(since=stamp, cursor=stamp, hour=stamp, slow=[], seen={})
                 node.pop("deferred", None)
+                node.pop("tps_slow_at", None)
             state["holds"].remove(account_id)
         state["accounts"].setdefault(str(account_id), {}).update(
             reason="人工解除自动调参暂挂", current=live, verified_at=time.time(), pending=False)
