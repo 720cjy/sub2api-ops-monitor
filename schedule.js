@@ -41,5 +41,11 @@ const scheduleClient = (() => {
       ((response.ok && ['confirmed','verified'].includes(result.outcome)) ||
        ['conflict','rejected'].includes(result.outcome));
   }
-  return {load, save, change, send, verified};
+  function tuningNote(result) {
+    if (result.tuning_schedule_hold && result.schedulable === false) return ' · 自动调参已随调度暂停';
+    if (result.tuning_hold) return ' · 自动调参已暂挂，可在账号页核对';
+    if (result.tuning_resumed) return ' · 已解除自动调参暂挂';
+    return '';
+  }
+  return {load, save, change, send, verified, tuningNote};
 })();

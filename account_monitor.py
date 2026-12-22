@@ -468,13 +468,16 @@ class ScheduleJournal:
                 WHERE site=? AND account_id=? AND pending=1""", (self.store.site, account_id)).fetchone()
             return dict(row) if row else None
 
-    def finish(self, account_id, operation_id, state):
+    def finish(self, account_id, operation_id, state, *, on_verified=None):
         with self._db() as db:
             cursor = db.execute("""UPDATE schedule_operations SET pending=0,state=?,verified_at=?
                 WHERE site=? AND account_id=? AND id=? AND pending=1""",
                                 (json.dumps(state), time.time(), self.store.site, account_id, operation_id))
             if cursor.rowcount != 1:
                 raise sqlite3.DatabaseError('missing schedule intent')
+            # A crash must leave either both changes committed or the receipt pending.
+            if on_verified is not None:
+                return on_verified(db)
 
     def observe(self, account_id, state):
         # Record an authoritative detail read even when the upstream changed

@@ -269,7 +269,7 @@
         throw Error('无法确认调度结果');
       });
       if (current !== generation) return;
-      const hold = result.tuning_hold === true ? ' · 自动调参已暂挂，可在账号页核对' : '';
+      const hold = scheduleClient.tuningNote(result);
       if (response.status === 403 && result.outcome !== 'rejected') {
         expireAccess();
         return;

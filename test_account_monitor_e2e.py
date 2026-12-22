@@ -381,8 +381,22 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 code, _, raw = fetch(url, headers=headers, data=pause)
                 self.assertEqual(code, 200, raw)
                 self.assertTrue(json.loads(raw)["tuning_hold"])
+                self.assertTrue(json.loads(raw)["tuning_schedule_hold"])
                 self.assertNotIn("credentials", raw)
-                self.assertEqual(upstream.write_log, [("/api/v1/admin/accounts/21/schedulable", {"schedulable":False})])
+                enable = dict(expected=False, schedulable=True, operation_id="b"*32)
+                upstream.fail_readback = True
+                code, _, raw = fetch(url, headers=headers, data=enable)
+                self.assertEqual(code, 502, raw)
+                self.assertTrue(json.loads(raw)["tuning_hold"])
+                upstream.fail_readback = False
+                code, _, raw = fetch(url, headers=headers)
+                self.assertEqual(code, 200, raw)
+                self.assertTrue(json.loads(raw)["tuning_resumed"])
+                self.assertFalse(json.loads(raw)["tuning_hold"])
+                accounts = json.loads(fetch(base+"/api/accounts", headers=headers)[2])["accounts"]
+                self.assertFalse(next(a for a in accounts if a["id"] == 21)["tuning"]["hold"])
+                self.assertEqual(upstream.write_log, [("/api/v1/admin/accounts/21/schedulable",
+                                                       {"schedulable":flag}) for flag in (False, True)])
 
     def test_control_link_is_navigation_only_on_read_only_replica(self):
         with running_monitor(overload=False, control_url="https://ops.example.org/",

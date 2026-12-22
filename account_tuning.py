@@ -249,7 +249,7 @@ class Tuning:
             return False
         event = state["trial"].get("event")
         state["trial"] = None
-        state["holds"] = sorted(set(state["holds"]) | {account_id})
+        self.mark_hold(state, account_id)
         summary = state["accounts"].setdefault(str(account_id), {})
         summary.update(pending=False, reason="人工已核对并结案，账号自动调参暂挂")
         with self.ledger._db() as db:
@@ -264,28 +264,61 @@ class Tuning:
                 self._record(db, operation_id, event)
         return True
 
-    def hold(self, account_id):
-        state = self.read()
+    @staticmethod
+    def mark_hold(state, account_id, *, schedule=False):
+        # Only a newly created scheduling hold can be released by the switch.
+        # Unmarked (including legacy) holds and later reviews take precedence.
         if account_id not in state["holds"]:
             state["holds"].append(account_id)
-            self.save(state)
+            if schedule:
+                state.setdefault("schedule_holds", []).append(account_id)
+        if not schedule and account_id in state.get("schedule_holds", ()):
+            state["schedule_holds"].remove(account_id)
+
+    def hold(self, account_id, *, schedule=False):
+        state = self.read()
+        if account_id in state["holds"] and (schedule or account_id not in state.get("schedule_holds", ())):
+            return
+        self.mark_hold(state, account_id, schedule=schedule)
+        self.save(state)
 
     def resume(self, account_id, live):
         state = self.read()
+        if not self._resume(state, account_id, live, "人工解除自动调参暂挂"):
+            return False
+        self.save(state)
+        return True
+
+    def resume_scheduled(self, db, account_id, live):
+        """Called inside the verified schedule receipt transaction."""
+        state = self._read(db)
+        if account_id not in state.get("schedule_holds", ()) or account_id not in state["holds"]:
+            return False
+        if not self._resume(state, account_id, live, "调度已开启，自动解除调度暂挂"):
+            return False
+        self._save(db, state)
+        return True
+
+    @staticmethod
+    def _resume(state, account_id, live, reason):
         trial = state["trial"]
         node = state.get("event_policy", {}).get(str(account_id))
         if (trial and trial["id"] == account_id) or (node and "intent" in node):
             return False
+        summary = state["accounts"].setdefault(str(account_id), {})
+        stamp = time.time()
         if account_id in state["holds"]:
             if node and "rest" not in node:
-                stamp = time.time()
-                node.update(since=stamp, cursor=stamp, hour=stamp, slow=[], seen={})
+                node.update(since=stamp, cursor=stamp, changed=stamp, hour=stamp, slow=[], seen={})
                 node.pop("deferred", None)
                 node.pop("tps_slow_at", None)
+                node.pop("score", None)
+                summary.pop("score", None)
+                summary["waiting_503"] = False
             state["holds"].remove(account_id)
-        state["accounts"].setdefault(str(account_id), {}).update(
-            reason="人工解除自动调参暂挂", current=live, verified_at=time.time(), pending=False)
-        self.save(state)
+        if account_id in state.get("schedule_holds", ()):
+            state["schedule_holds"].remove(account_id)
+        summary.update(reason=reason, current=live, verified_at=stamp, pending=False)
         return True
 
     @staticmethod
@@ -330,7 +363,7 @@ class Tuning:
         verified_at = backend.now()
         summary.update(current=desired, verified_at=verified_at, reason=action, pending=False, changed_at=verified_at)
         if final_phase == "restored":
-            state["holds"] = sorted(set(state["holds"]) | {account_id})
+            self.mark_hold(state, account_id)
             state["trial"] = None
         else:
             trial.update(phase=final_phase, applied_at=backend.now())
@@ -355,7 +388,7 @@ class Tuning:
             if (account_id in state["holds"] or account_id not in pilot or parameters(live) != trial["after"]
                     or not backend.in_scope(live, groups) or set(backend.groups(live)) != set(map(int, trial["baseline"]))):
                 summary.update(reason="账号已暂停、移出试点或被人工修改，已停止自动调参", pending=False)
-                state["holds"] = sorted(set(state["holds"]) | {account_id})
+                self.mark_hold(state, account_id)
                 state["trial"] = None
                 self.save(state)
                 return

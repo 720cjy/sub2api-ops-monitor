@@ -302,12 +302,19 @@ class Integration(unittest.TestCase):
         fixture = self
         class Client:
             def get(self,path,*args,**kwargs):
+                if path.endswith('/ops/account-availability'):
+                    return {}
                 if path.endswith('/accounts'):
                     return dict(data=dict(items=list(fixture.rows.values()),pages=1))
                 row = copy.deepcopy(fixture.rows[int(path.split('/')[-1])])
                 if key.startswith("adm_sc_"):
                     row.pop("credentials",None)
                 return dict(data=row)
+            def post(self, path, body):
+                fixture.assertEqual(path, "/api/v1/admin/accounts/1/schedulable")
+                fixture.assertEqual(set(body), {"schedulable"})
+                fixture.rows[1].update(body)
+                return dict(code=0)
             def put(self,path,body):
                 fixture.assertEqual(key,"adm_sc_"+"a"*24+"_"+"c"*64)
                 aid=int(path.split("/")[-1])
@@ -1098,6 +1105,117 @@ class Integration(unittest.TestCase):
                                     [event], self.tm + 10, {19}, score=dict(behind=2))
             self.assertIn("状态变化", result)
             self.assertFalse(self.writes)
+
+    def schedule(self, enabled):
+        with patch.object(app, "API_KEY", "full-read-only"):
+            status, result = app.account_schedule(1, "operator", expected=not enabled, desired=enabled)
+        self.assertEqual(status, 200, result)
+        return result
+
+    def test_schedule_round_trip_restarts_samples_and_keeps_global_switches(self):
+        self.start_group(4)
+        original = self.tuner.read()
+        self.assertTrue(self.schedule(False)["tuning_schedule_hold"])
+        old_hit = ev(self.tm+1)
+        self.cycle(old_hit)
+        self.assertEqual(self.node()["cursor"], original["event_policy"]["1"]["cursor"])
+        self.assertTrue(self.schedule(True)["tuning_resumed"])
+        self.assertEqual(self.node()["since"], self.tm)
+        self.assertEqual(self.node()["cursor"], self.tm)
+        self.cycle(old_hit)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.tuner.read()["rules"], original["rules"])
+        self.cycle(ev(self.tm+1))
+        self.assertEqual(self.writes, [{"group_ids":[]}])
+
+    def test_schedule_rejoins_after_roster_removal_and_process_restart(self):
+        self.start_group(4)
+        self.assertTrue(self.schedule(False)["tuning_hold"])
+        app.sync_roster()
+        self.assertNotIn(1, self.tuner.read()["pilot"]["members"])
+        app.roster_wakeup.clear()
+        self.tm += 120
+        with patch.object(app, "account_tuner", account_tuning.Tuning(self.tuner.ledger)):
+            result = self.schedule(True)
+        self.assertTrue(result["tuning_resumed"])
+        self.assertFalse(result["tuning_hold"])
+        self.assertTrue(app.roster_wakeup.is_set())
+        self.assertNotIn(1, self.tuner.read()["pilot"]["members"])
+        self.rows[1]["group_ids"] = [20]
+        app.sync_roster()
+        self.assertNotIn(1, self.tuner.read()["pilot"]["members"])
+        self.rows[1]["group_ids"] = [19]
+        app.sync_roster()
+        self.assertIn(1, self.tuner.read()["pilot"]["members"])
+        self.assertEqual(self.node()["since"], self.tm)
+        self.assertFalse(self.writes)
+
+    def test_schedule_recovery_requires_verified_enable_and_commits_with_receipt(self):
+        self.start_group(4)
+        self.schedule(False)
+        with patch.object(app, "API_KEY", "full-read-only"):
+            def verify():
+                return app.account_schedule(1, "operator")
+            # An external change or an observation alone cannot remove a hold.
+            self.rows[1]["schedulable"] = True
+            self.assertTrue(verify()[1]["tuning_hold"])
+            self.rows[1]["schedulable"] = False
+            app.schedule_journal.begin(1, "a"*32, True)
+            self.assertEqual(verify()[1]["outcome"], "pending")
+            self.assertIn(1, self.tuner.read()["holds"])
+            self.rows[1]["schedulable"] = True
+            with patch.object(self.tuner, "_save", side_effect=OSError("disk full")):
+                self.assertEqual(verify()[0], 503)
+            self.assertIsNotNone(app.schedule_journal.pending(1))
+            self.assertIn(1, self.tuner.read()["holds"])
+            self.assertTrue(verify()[1]["tuning_resumed"])
+            self.assertIsNone(app.schedule_journal.pending(1))
+            self.assertNotIn("tuning_resumed", verify()[1])
+
+    def test_schedule_cannot_override_pending_review_or_end_a_rest(self):
+        self.start_group(4)
+        self.schedule(False)
+        state = self.tuner.read()
+        node = state["event_policy"]["1"]
+        node["intent"] = {"action":"adjust"}
+        self.tuner.save(state)
+        self.assertTrue(self.schedule(True)["tuning_hold"])
+        del node["intent"]
+        node["rest"] = dict(kind=policy.TPS_REST, groups=[19], until=self.tm+600)
+        self.tuner.save(state)
+        self.rows[1]["schedulable"] = False
+        self.assertTrue(self.schedule(True)["tuning_resumed"])
+        self.assertEqual(self.node()["rest"], node["rest"])
+        self.assertFalse(self.writes)
+
+    def test_schedule_only_operator_cannot_resume_tuning(self):
+        self.start_group(4)
+        self.schedule(False)
+        with patch.multiple(app, AUDIT_PROXY_SECRET="", SCHEDULING_OPERATORS={"@local"},
+                            REMOTE_BIND_REQUIRES_OPERATOR=False, API_KEY="full-read-only"):
+            self.assertTrue(app.can_schedule_accounts("@local"))
+            status, result = app.account_schedule(1, "@local", expected=False, desired=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(result["schedulable"])
+        self.assertTrue(result["tuning_hold"])
+        self.assertNotIn("tuning_resumed", result)
+
+    def test_schedule_does_not_release_manual_holds_or_start_global_policy(self):
+        self.start_group(4)
+        state = self.tuner.read()
+        state.update(paused=True, holds=[1])  # Legacy hold with no known source.
+        self.tuner.save(state)
+        self.assertFalse(self.schedule(False)["tuning_schedule_hold"])
+        self.assertTrue(self.schedule(True)["tuning_hold"])
+        self.assertTrue(self.tuner.resume(1, account_tuning.parameters(self.rows[1])))
+        self.schedule(False)
+        self.tuner.hold(1)  # Review after the switch takes precedence too.
+        self.assertTrue(self.schedule(True)["tuning_hold"])
+        self.assertTrue(self.tuner.resume(1, account_tuning.parameters(self.rows[1])))
+        self.schedule(False)
+        self.assertTrue(self.schedule(True)["tuning_resumed"])
+        self.assertTrue(self.tuner.read()["paused"])
+        self.assertFalse(self.writes)
 
     def test_follow_group_45_new_member_only_uses_new_samples_and_preserves_rules(self):
         self.start_group()
