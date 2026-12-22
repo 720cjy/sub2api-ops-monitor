@@ -790,7 +790,8 @@ def error_dedup_id(error: dict[str, Any]) -> str:
     return f"fingerprint:{fingerprint}"
 
 
-def candidate_available(account: dict[str, Any], model: str | None, current: float) -> bool:
+def candidate_available(account: dict[str, Any], model: str | None, current: float, *,
+                        breaker_removal: bool = False) -> bool:
     """Conservative subset of Sub2API's account scheduling checks."""
     if account.get("schedulable") is not True or str(account.get("status") or "").lower() != "active":
         return False
@@ -831,7 +832,9 @@ def candidate_available(account: dict[str, Any], model: str | None, current: flo
         for name in model_keys.intersection(limits):
             value = limits[name]
             until = parse_time(value.get("rate_limit_reset_at") if isinstance(value, dict) else value)
-            if until is None or until > current:
+            # Only the confirmed 503 target can leave during a valid model cooldown.
+            # Malformed data and all account-wide restrictions still block the write.
+            if until is None or (until > current and not breaker_removal):
                 return False
     return True
 
@@ -2426,7 +2429,7 @@ class EventBackend(TuningBackend):
     def scope():
         return TUNING_GROUPS
 
-    def inspect(self, aid, groups, resting=None, *, ungrouped=False, candidate=False):
+    def inspect(self, aid, groups, resting=None, *, ungrouped=False, candidate=False, breaker_removal=False):
         if (not TUNING_ALL and aid not in TUNING_ACCOUNTS) or schedule_journal.pending(aid):
             return None
         with store.rotation.lock:
@@ -2472,8 +2475,9 @@ class EventBackend(TuningBackend):
             return None
         if candidate:
             models = explicit_models(full)
-            if (not models or not candidate_available(full, None, self.now())
-                    or not all(candidate_available(full, m, self.now()) for m in models)):
+            now = self.now()
+            if (not models or not candidate_available(full, None, now)
+                    or not all(candidate_available(full, m, now, breaker_removal=breaker_removal) for m in models)):
                 return None
         return dict(params, groups=members)
 
