@@ -106,7 +106,7 @@ def ledger_status(ledger):
 
 
 def directory(accounts, names, *, complete, available, models, groups, now):
-    """Allowlist only the fields needed for capacity and configuration continuity."""
+    """Allowlist the public directory fields used by TPS and capacity analysis."""
     result = {}
     for aid, row in accounts.items():
         if not identifier(aid):
@@ -121,6 +121,7 @@ def directory(accounts, names, *, complete, available, models, groups, now):
                         sorted(identifier(v.get(key)) for v in values) != ids):
                     verified = False
         limit = row.get("concurrency")
+        priority = row.get("priority")
         valid = type(limit) is int and limit > 0
         supported = sorted(models(row))
         mapping = (row.get("credentials") or {}).get("model_mapping") if supported else {}
@@ -137,6 +138,8 @@ def directory(accounts, names, *, complete, available, models, groups, now):
                                        [(g.get("group_id"), g.get("priority")) for g in row["account_groups"]
                                         if isinstance(g, dict)]], sort_keys=True))
         result[aid] = dict(name=readable(row.get("name")) or f"账号 #{aid}",
+                           priority=priority if type(priority) is int and 0 <= priority < 2**53 else None,
+                           schedulable=row.get("schedulable") if type(row.get("schedulable")) is bool else None,
                            groups={g: readable(names.get(g)) or f"分组 #{g}" for g in ids},
                            complete=verified, limit=limit if valid else None, signature=signature,
                            platform=row.get("platform"), proxy=identifier(row.get("proxy_id")),

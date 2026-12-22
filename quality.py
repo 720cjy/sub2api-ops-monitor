@@ -102,6 +102,7 @@ def recent_tps(usage_logs, accounts, cutoff, now_ts):
         speeds = [s["tps"] for s in samples if s["tps"] is not None]
         firsts = [s["first_ms"] for s in samples if s["first_ms"] is not None]
         result.append(dict(id=aid, name=account["name"],
+                           priority=account.get("priority"), schedulable=account.get("schedulable"),
                            groups=[dict(id=g, name=n) for g, n in account["groups"].items()],
                            samples=samples, valid=len(speeds),
                            average_tps=statistics.fmean(speeds) if speeds else None,

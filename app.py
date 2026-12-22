@@ -128,6 +128,14 @@ def can_schedule_accounts(actor: str) -> bool:
             and account_operator_allowed(actor, SCHEDULING_OPERATORS))
 
 
+def schedule_readonly_reason(actor):
+    if not ACCOUNT_MONITOR_ENABLED or not ACCOUNT_SCHEDULING_ENABLED:
+        return "服务端未开启账号调度写入"
+    if SCHEDULING_API_KEY and not SCHEDULING_API_KEY.startswith("adm_sc_"):
+        return "调度写入密钥需要使用主站受限管理密钥"
+    return "" if can_schedule_accounts(actor) else "当前登录身份未获调度授权"
+
+
 def policy_control_available():
     # A pilot able to remove memberships must also have an authorized stop control.
     return any(actor != "@local" and can_schedule_accounts(actor) for actor in SCHEDULING_OPERATORS)
@@ -1710,6 +1718,7 @@ class Store:
                     return {"error": "账号目录不完整，已隐藏旧数据"}
             rows = quality.recent_tps(usage_logs, accounts, stamp - DATA_RETENTION_HOURS * 3600, stamp)
             result = sanitize(dict(rows=rows, generated_at=stamp,
+                                   directory_updated_at=parse_time(directory["updated_at"]),
                                    updated_at=parse_time(usage_source["updated_at"]),
                                    retention_hours=DATA_RETENTION_HOURS, complete=history == "ok"))
             with self.lock:
@@ -3325,7 +3334,7 @@ def read_html() -> str:
     # Read per request so UI edits show up on a browser refresh without restarting.
     html = (ROOT / "index.html").read_text(encoding="utf-8")
     return html.replace("__ACCOUNT_NAV_HIDDEN__", "" if ACCOUNT_MONITOR_ENABLED else "hidden").replace("__OPS_WRITE_TOKEN__", WRITE_TOKEN).replace(
-        "</body>", '<script src="/quality.js"></script></body>')
+        "</body>", '<script src="/schedule.js"></script><script src="/quality.js"></script></body>')
 
 
 def query_number(query: dict[str, list[str]], key: str) -> float | None:
@@ -3356,6 +3365,32 @@ def schedule_pending(account_id, operation, observed=None):
     if type(observed) is bool:
         result["observed_schedulable"] = observed
     return result
+
+
+def recent_tps_controls(result, actor):
+    """Keep schedule changes ahead of a cached poll without exposing private receipts."""
+    reason = schedule_readonly_reason(actor)
+    result.update(scheduling_enabled=False, scheduling_readonly_reason=reason)
+    if reason:
+        return
+    # Browser writes require an exact numeric ID. Larger IDs remain viewable.
+    visible = {int(r["id"]): r for r in result["rows"]
+               if re.fullmatch(r"[1-9][0-9]{0,15}", r["id"]) and int(r["id"]) < 2**53}
+    try:
+        changes = schedule_journal.changes({"directory_started_at": result["directory_updated_at"],
+                                            "accounts": [{"id": aid} for aid in visible]})
+    except (*account_monitor.CARD_STORE_ERRORS, ValueError, KeyError, TypeError):
+        result["scheduling_readonly_reason"] = "调度记录不可读取，暂时无法更改调度"
+        return
+    # Only recent/unfinished changes need the same bounded, live access check as /accounts.
+    if changes:
+        access, live = account_monitor.receipt_access(changes)
+        for aid, change in changes.items():
+            visible[aid]["schedulable"] = (live.get(aid, {}).get("schedulable")
+                                            if "schedule_operation_id" not in change else None)
+        denied = {str(aid) for aid, status in access.items() if status == "denied"}
+        result["rows"] = [row for row in result["rows"] if row["id"] not in denied]
+    result["scheduling_enabled"] = True
 
 
 def read_pause_backups(client, protected, resting, excluded, platform, deadline):
@@ -3712,16 +3747,10 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = account_monitor.snapshot(force=force)
         except account_monitor.SnapshotUnavailable as exc:
             return self.send_json(503, {"error": str(exc)})
-        can_schedule = can_schedule_accounts(actor)
+        readonly_reason = schedule_readonly_reason(actor)
+        can_schedule = not readonly_reason
         schedule_error = ""
         schedule_changes = {}
-        readonly_reason = ""
-        if not ACCOUNT_SCHEDULING_ENABLED:
-            readonly_reason = "服务端未开启账号调度写入"
-        elif SCHEDULING_API_KEY and not SCHEDULING_API_KEY.startswith("adm_sc_"):
-            readonly_reason = "调度写入密钥需要使用主站受限管理密钥"
-        elif not can_schedule:
-            readonly_reason = "当前登录身份未获调度授权"
         if can_schedule:
             try:
                 schedule_changes = schedule_journal.changes(snapshot)
@@ -3824,9 +3853,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(403, {"error": str(exc)})
         if parsed.path in {"/", "/index.html"}:
             return self.send_bytes(200, read_html().encode("utf-8"), "text/html; charset=utf-8")
-        if parsed.path == "/quality.js":
-            return self.send_bytes(200, (ROOT / "quality.js").read_bytes(), "application/javascript; charset=utf-8")
-        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css", "/usage.js"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
+        if parsed.path in {"/monitor-shell.js", "/monitor-shell.css", "/usage.js", "/quality.js", "/schedule.js"} or (ACCOUNT_MONITOR_ENABLED and parsed.path == "/accounts.js"):
             content_type = "text/css" if parsed.path.endswith(".css") else "application/javascript"
             return self.send_bytes(200, (ROOT / parsed.path[1:]).read_bytes(), content_type + "; charset=utf-8")
         if parsed.path in {"/api/usage", "/api/usage/catalog"}:
@@ -3942,6 +3969,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/quality":
             if query.get("view") == ["recent-tps"]:
                 result = store.recent_tps_snapshot()
+                if "error" not in result:
+                    recent_tps_controls(result, actor)
             else:
                 result = store.quality_snapshot(review=query.get("view") == ["accounts"])
             return self.send_json(503 if "error" in result else 200, result)

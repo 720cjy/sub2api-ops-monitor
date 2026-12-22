@@ -298,6 +298,59 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
 
 
 class IntegratedAccountMonitorTests(unittest.TestCase):
+    def test_tps_schedule_uses_account_permissions_and_live_verification(self):
+        with running_monitor(overload=False, scheduling=True,
+                             scheduling_operators=IDENTITY["X-Ops-Operator"]) as (base, upstream):
+            headers = account_write_headers(base)
+            viewer = {**headers, "X-Ops-Operator": "viewer"}
+            for path, script in (("/", "quality.js"), ("/accounts", "accounts.js")):
+                page = fetch(base + path, headers=IDENTITY)[2]
+                self.assertLess(page.index('src="/schedule.js"'), page.index('src="/'+script+'"'))
+            url = base + "/api/quality?view=recent-tps"
+            action = base + "/api/accounts/21/schedulable"
+            operation = dict(expected=True, schedulable=False, operation_id="a"*32)
+
+            def view(identity=headers):
+                for _ in range(25):
+                    status, _, raw = fetch(url, headers=identity)
+                    if status == 200:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(status, 200, raw[:100])
+                for hidden in (PRIVATE_FIELD, "operation_id", operation["operation_id"], "b"*32, "credentials", "schedule_revision"):
+                    self.assertNotIn(hidden, raw)
+                data = json.loads(raw)
+                self.assertGreater(data["directory_updated_at"], 0)
+                return data, {r["id"]:r for r in data["rows"]}
+
+            readonly, rows = view(viewer)
+            self.assertFalse(readonly["scheduling_enabled"])
+            self.assertTrue(readonly["scheduling_readonly_reason"])
+            self.assertTrue(rows["21"]["schedulable"])
+            self.assertEqual(rows["21"]["priority"], 0)
+            self.assertFalse(rows["22"]["schedulable"])
+            self.assertEqual(rows["22"]["priority"], 1)
+            self.assertEqual(fetch(action, headers=viewer, data=operation)[0], 403)
+            self.assertEqual(fetch(action, headers=IDENTITY, data=operation)[0], 403)
+            self.assertTrue(view()[0]["scheduling_enabled"])
+            self.assertFalse(upstream.write_log)
+            self.assertEqual(fetch(action, headers=headers, data=operation)[0], 200)
+            self.assertFalse(view()[1]["21"]["schedulable"])
+            self.assertEqual(fetch(action, headers=headers, data=operation)[0], 409)
+            self.assertEqual(len(upstream.write_log), 1)
+            upstream.drop_write = True
+            reverse = dict(expected=False, schedulable=True, operation_id="b"*32)
+            self.assertEqual(fetch(action, headers=headers, data=reverse)[0], 502)
+            self.assertIsNone(view()[1]["21"]["schedulable"])
+            upstream.detail_status["accounts/21"] = 403
+            self.assertNotIn("21", view()[1])
+            upstream.detail_status.clear()
+            upstream.schedulable[21] = True
+            self.assertTrue(json.loads(fetch(action, headers=headers)[2])["schedulable"])
+            self.assertTrue(view()[1]["21"]["schedulable"])
+            self.assertEqual(upstream.write_log, [("/api/v1/admin/accounts/21/schedulable", {"schedulable": x})
+                                                  for x in (False, True)])
+
     def test_control_link_is_navigation_only_on_read_only_replica(self):
         with running_monitor(overload=False, control_url="https://ops.example.org/",
                              scheduling=True, scheduling_operators=IDENTITY["X-Ops-Operator"]) as (base, upstream):

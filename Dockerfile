@@ -6,7 +6,7 @@ RUN pip install --no-cache-dir --disable-pip-version-check certifi==2024.8.30 \
     && mkdir -p /app/data \
     && chown -R 10001:10001 /app
 COPY app.py quality.py quality_review.py quality_sampler.py account_monitor.py account_tuning.py account_policy.py index.html quality.js accounts.html accounts.js monitor-shell.css monitor-shell.js ./
-COPY usage.py usage.html usage.js ./
+COPY usage.py usage.html usage.js schedule.js ./
 ENV OPS_MONITOR_PORT=8095
 # Named operators and tuning scope stay in the deployment environment.
 ENV OPS_ACCOUNT_TUNING_ENABLED=true

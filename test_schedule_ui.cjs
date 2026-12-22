@@ -5,7 +5,7 @@ const {join} = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const script = readFileSync(join(__dirname, 'accounts.js'), 'utf8');
+const script = ['schedule.js', 'accounts.js'].map(file => readFileSync(join(__dirname, file), 'utf8')).join('\n');
 const path = '/api/accounts/21/schedulable';
 const status = schedulable => ({id:21, schedulable, healthy:schedulable === true,
   status:schedulable ? '正常' : '调度停止', status_category:schedulable ? 'normal' : 'stopped'});

@@ -4,7 +4,7 @@ const {join} = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const script = readFileSync(join(__dirname, 'accounts.js'), 'utf8');
+const script = ['schedule.js', 'accounts.js'].map(file => readFileSync(join(__dirname, file), 'utf8')).join('\n');
 const cardPath = '/api/accounts/21/reset-cards';
 const operationId = 'a'.repeat(32);
 const account = {id:21, name:'Test account', reset_cards_supported:true, groups:[],
