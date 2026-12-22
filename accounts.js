@@ -694,10 +694,9 @@ function accountParameters(account) {
   const tuning = account.tuning;
   const current = tuning?.current || account;
   if (current.concurrency == null && current.priority == null) return '';
-  const source = tuning?.current ? tuning.source : '目录快照';
   const stamp = tuning?.current ? tuning.verified_at * 1000 : Date.parse(updated);
-  const verified = source && Number.isFinite(stamp) && stamp > 0
-    ? '<small>'+esc(source)+' <time>'+esc(sampleFormatter.format(stamp))+'</time></small>' : '';
+  const verified = Number.isFinite(stamp) && stamp > 0
+    ? '<small><time>'+esc(sampleFormatter.format(stamp))+'</time></small>' : '';
   return '<small>并发 '+esc(current.concurrency ?? '—')+' · 优先级 '+esc(current.priority ?? '—')+'</small>'+verified;
 }
 
@@ -872,8 +871,8 @@ const compactDetail = window.matchMedia?.('(max-width: 1080px)');
 let selectedAccount = null;
 let currentOperator;
 
-function accountAvatar(row) {
-  return '<span class="avatar" aria-hidden="true">'+esc(Array.from(row.name || '?')[0])+'</span>';
+function accountEmail(row) {
+  return '<small class="account-email">'+esc(row.email || '邮箱未提供')+'</small>';
 }
 
 function accountName(row) {
@@ -881,7 +880,7 @@ function accountName(row) {
   if (!Number.isSafeInteger(row.id) || row.id <= 0) return name;
   return '<button class="view-account" type="button" data-view-account="'+row.id+
     '" aria-label="查看 '+esc(row.name)+' 的账号详情" aria-controls="account-detail" aria-expanded="'+
-    (selectedAccount === row.id)+'">'+accountAvatar(row)+name+'</button>';
+    (selectedAccount === row.id)+'">'+name+'</button>';
 }
 
 function renderDetail(row) {
@@ -890,8 +889,7 @@ function renderDetail(row) {
   const field = (name, value) => '<dt>'+name+'</dt><dd>'+esc(value ?? '—')+'</dd>';
   const groupNames = (row.groups || []).join('、') || groupFallback(row);
   el('detail-content').innerHTML =
-    '<div class="detail-name">'+accountAvatar(row)+'<div><strong>'+esc(row.name)+'</strong>'+
-      '<small>'+esc(row.email || '邮箱未提供')+'</small></div></div>'+
+    '<div class="detail-name"><strong>'+esc(row.name)+'</strong>'+accountEmail(row)+'</div>'+
     '<dl class="detail-status">'+field('当前状态', accountStatus(row).label)+field('调度', schedule)+
       field('分组', groupNames)+field('代理', proxyLabel(row))+
       (row.proxy_name ? field('代理剩余', remaining(row)) : '')+'</dl>'+
@@ -1023,8 +1021,8 @@ function renderRow(account, hidden) {
     || '<span class="muted">'+groupFallback(account)+'</span>';
   const proxyTime = account.proxy_name
     ? '<small class="remaining '+(proxyExpiring(account)?'danger':'')+'">'+esc(remaining(account))+'</small>' : '';
-  return '<tr'+(hidden?' hidden':'')+'><td class="identity">'+accountName(account)+'<small>'+esc(account.email||'邮箱未提供')+
-    '</small><small>IP：'+esc(proxyLabel(account))+'</small>'+proxyTime+accountParameters(account)+'</td>'+
+  return '<tr'+(hidden?' hidden':'')+'><td class="identity">'+accountName(account)+accountEmail(account)+
+    '<small>IP：'+esc(proxyLabel(account))+'</small>'+proxyTime+accountParameters(account)+'</td>'+
     '<td class="schedule-cell">'+scheduleControl(account)+tuningResume(account)+'</td><td class="status-cell">'+status+'</td><td><div class="groups">'+groups+
     '</div></td><td>'+quotaCell(account)+resetCardControl(account)+'</td><td class="expiry '+(expiryStates.has(account.id)?'danger':'')+'">'+
     esc(expiry(account))+(expired && category !== 'expired' ? '<br>已过期' : '')+

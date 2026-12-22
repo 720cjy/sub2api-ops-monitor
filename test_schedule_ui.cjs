@@ -330,7 +330,7 @@ test('an unhealthy account with scheduling off counts as stopped and has an icon
   assert.doesNotMatch(ui.html(), /调度已关/);
 });
 
-const visible = view => Array.from(view.html().matchAll(/<tr><td class="identity"><button[^>]*><span[^>]*>.*?<\/span><strong>(.*?)<\/strong>/g), m => m[1]);
+const visible = view => Array.from(view.html().matchAll(/<tr><td class="identity"><button[^>]*><strong>(.*?)<\/strong>/g), m => m[1]);
 const sections = view => Array.from(view.html().matchAll(/data-fold="(\w+)"/g), m => m[1]);
 
 test('independent account sections preserve session state, count overlaps once and never submit writes', async () => {
@@ -551,12 +551,25 @@ test('account rows stop at current parameters and the snapshot time, keeping tun
       tps_enabled:true, score:{at:now/1000, full:0, low_tps:0, tps_count:0, tps_new:0}, notice:'<tag>'}};
   const ui = await page(() => Response.json({accounts:[row],updated_at:new Date(now).toISOString()}));
   await ui.fold('normal');
-  assert.match(ui.html(), /ops@example\.test.*IP_TEST.*IP 剩余 26 天.*并发 1 · 优先级 1.*目录快照 <time>[^<]+<\/time><\/small><\/td>/);
-  assert.doesNotMatch(ui.html(), /采样截至|首字同类样本不足|本次 TPS 新样本|低于 15 tok|&lt;tag/);
+  assert.match(ui.html(), /<strong>Fixture<\/strong><\/button><small class="account-email">ops@example\.test<\/small>.*IP_TEST.*IP 剩余 26 天.*并发 1 · 优先级 1<\/small><small><time>[^<]+<\/time><\/small><\/td>/);
+  assert.doesNotMatch(ui.html(), /avatar|目录快照|采样截至|首字同类样本不足|本次 TPS 新样本|低于 15 tok|&lt;tag/);
   await ui.viewAccount(row.id);
   const details = ui.element('detail-content').innerHTML;
   assert.match(details, /优先级<\/dt><dd>1<.*&lt;tag&gt;.*采样截至.*首字同类样本不足.*本次 TPS 新样本 0\/10/);
-  assert.doesNotMatch(details, /<tag>/);
+  assert.match(details, /<small class="account-email">ops@example\.test<\/small>/);
+  assert.doesNotMatch(details, /avatar|<tag>/);
+});
+
+test('parameter times show the verified timestamp without a source label or stale fallback', async () => {
+  const row = {...status(true), name:'Fixture', groups:[], tuning:{current:{priority:2, concurrency:1},
+    source:'主站回读', verified_at:Date.parse('2026-12-22T02:03:41Z')/1000}};
+  const ui = await page(() => Response.json({accounts:[row],updated_at:'2026-12-22T01:00:07Z'}));
+  await ui.fold('normal');
+  assert.match(ui.html(), /<time>[^<]+:41<\/time>/);
+  assert.doesNotMatch(ui.html(), /主站回读|目录快照/);
+  row.tuning.verified_at = null;
+  await ui.refresh();
+  assert.doesNotMatch(ui.html(), /<time>|Invalid Date/);
 });
 
 test('desktop detail uses escaped snapshot fields, updates in place and clears on fold or filter', async () => {
@@ -565,7 +578,8 @@ test('desktop detail uses escaped snapshot fields, updates in place and clears o
   const storage = new Map();
   const ui = await page(() => Response.json({accounts:[row],updated_at:new Date().toISOString()}), storage);
   await ui.fold('normal');
-  assert.match(ui.html(), /并发 4 · 优先级 0.*目录快照 <time>/);
+  assert.match(ui.html(), /并发 4 · 优先级 0<\/small><small><time>[^<]+<\/time>/);
+  assert.doesNotMatch(ui.html(), /目录快照|avatar/);
   await ui.viewAccount(row.id);
   const dialog = ui.element('account-detail'), details = ui.element('detail-content');
   assert.equal(dialog.open, true);
