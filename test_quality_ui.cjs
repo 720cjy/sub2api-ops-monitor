@@ -40,6 +40,7 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   const info = () => get('#quality-info').textContent;
   await load();
   assert.equal(count(),20);
+  assert.match(get('#quality-message').textContent,/20 tok\/s 仅供看板参考.*128 个 token.*3 条低于 15 tok\/s/);
   assert.match(get('#quality-rows').innerHTML,/&lt;b&gt;test/);
   get('#quality-rows').click({target:{dataset:{account:'0'}}});
   assert.match(get('#quality-rows').innerHTML,/最新在前/);

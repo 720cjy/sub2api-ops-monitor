@@ -378,7 +378,8 @@
       }
       options(group,'全部分组',grouping);
       options(model,'全部模型',models);
-      el('message').textContent='每个账号取最近 10 条成功请求，逐条用输出 token 数除以总耗时（秒），再对有效值取算术平均。';
+      el('message').textContent='最近 10 条成功请求含短回复，逐条计算输出 token 数 ÷ 总耗时（秒），取有效值的算术平均。20 tok/s 仅供看板参考。'+
+        'TPS 自动调档只看近 1 小时内输出至少 128 个 token 的新样本，每批 10 条中至少 3 条低于 15 tok/s 才触发降档或静置判断。';
       el('coverage').textContent='账号目录 '+time(data.directory_updated_at)+' · 用量 '+time(data.updated_at)+' · 最多回看 '+fmt(data.retention_hours)+' 小时 · 均值不随筛选或顶部时间轴变化。';
       el('note').textContent=data.complete?'':'用量历史尚未完整同步，仅统计已同步的请求。';
       render();

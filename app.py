@@ -3430,6 +3430,33 @@ def read_pause_backups(client, protected, resting, excluded, platform, deadline)
     return backups
 
 
+def check_tuned_pause(account_id, row):
+    """Called under the tuning and rotation locks before reserving a manual pause."""
+    state = account_tuner.read()
+    if account_id not in registered_accounts(state) and not TUNING_GROUPS.intersection(group_ids_for(row)):
+        return
+    store.rotation.ensure_storage()
+    backend = EventBackend()
+    # A live directory can still list accounts with unsettled operations, a
+    # deferred 503 removal or a recent slow batch. They cannot cover this pause.
+    rules = policy_flags(state)
+    stamp = time.time()
+    backend.excluded_backups = {
+        key for key, node in state.get("event_policy", {}).items()
+        if "rest" in node or "intent" in node
+        or (rules["breaker"] and account_policy.pending_overload(node))
+        or (rules.get("tps") and account_policy.slow_backup(node, None, stamp))
+    }
+    # Scoped detail omits model mappings. Keep discovery scoped and
+    # use the same full read-only detail checks as automatic tuning.
+    scoped = backend.detail(account_id)
+    full = read_account(backend.membership_reader, str(account_id))
+    if (not backend.full_groups_match(account_id, scoped, full=full)
+            or scoped.get("schedulable") is not True or full.get("schedulable") is not True
+            or not backend.backups(account_id, full, detail_reader=backend.membership_reader)):
+        raise RotationConflict("无法确认该账号暂停后的逐模型备用容量")
+
+
 def begin_schedule_change(client, account_id, row, operation_id, desired, membership_version):
     """Serialize pause intents with stock membership writes, including after restart."""
     if desired or not STOCK_ROTATION:
@@ -3558,19 +3585,8 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
             if desired == expected:
                 return 200, {**observe(row), "outcome": "verified"}
             try:
-                if TUNING_ENABLED and desired is False:
-                    if TUNING_READY and (account_id in registered_accounts() or TUNING_GROUPS.intersection(group_ids_for(row))):
-                        with store.rotation.lock:
-                            store.rotation.ensure_storage()
-                            # Scoped detail omits model mappings. Keep discovery scoped and
-                            # use the same full read-only detail checks as automatic tuning.
-                            backend = EventBackend()
-                            scoped = backend.detail(account_id)
-                            full = read_account(backend.membership_reader, str(account_id))
-                            if (not backend.full_groups_match(account_id, scoped, full=full)
-                                    or scoped.get("schedulable") is not True or full.get("schedulable") is not True
-                                    or not backend.backups(account_id, full, detail_reader=backend.membership_reader)):
-                                raise RotationConflict("无法确认该账号暂停后的逐模型备用容量")
+                if TUNING_ENABLED and TUNING_READY and desired is False:
+                    check_tuned_pause(account_id, row)
                 intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired, membership_version)
             except RotationConflict as exc:
                 audit("capacity_blocked")

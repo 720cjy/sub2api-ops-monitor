@@ -644,6 +644,25 @@ class Integration(unittest.TestCase):
         self.cycle(wait=600)
         self.assertEqual(self.rows[5]["group_ids"],[19])
 
+    def test_manual_pause_does_not_count_an_unhealthy_or_unsettled_backup(self):
+        self.enroll_all(2)
+        state = self.tuner.read()
+        state["rules"]["tps"] = True
+        with patch.object(app, "API_KEY", "full-read-only"), \
+                patch.object(app, "begin_schedule_change", return_value=None) as reserve:
+            for evidence in (dict(tps_slow_at=self.tm-1), dict(deferred=dict(kind=policy.BREAKER_HIT, at=self.tm)),
+                             dict(intent=dict(action="remove")), dict(rest=dict(groups=[19]))):
+                with self.subTest(evidence=evidence):
+                    state["event_policy"]["2"] = dict(policy.fresh(self.tm), **evidence)
+                    self.tuner.save(state)
+                    status, result = app.account_schedule(1, "operator", expected=True, desired=False)
+                    self.assertEqual((status, result["outcome"]), (409, "not_sent"))
+                    reserve.assert_not_called()
+            state["event_policy"]["2"] = dict(policy.fresh(self.tm), tps_slow_at=self.tm-H)
+            self.tuner.save(state)
+            app.account_schedule(1, "operator", expected=True, desired=False)
+            reserve.assert_called_once()
+
     def test_operator_must_be_able_to_pause_policy(self):
         for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},
                          {"SCHEDULING_OPERATORS":{"@local"}}, {"SCHEDULING_API_KEY":"wrong-key-type"},
