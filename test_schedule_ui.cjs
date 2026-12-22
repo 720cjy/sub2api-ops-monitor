@@ -101,6 +101,23 @@ test('resuming a held account needs no dialog and ignores pending or already res
   assert.equal(ui.prompts.length,0);
 });
 
+test('schedule confirms automatic pause and release without another request or dialog', async () => {
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[{...status(true),name:'A',groups:[],
+      tuning:{can_resume:true,hold:false}}], updated_at:new Date().toISOString(), scheduling_enabled:true});
+    assert.equal(url, path);
+    const on = JSON.parse(options.body).schedulable;
+    return Response.json({...status(on),outcome:'confirmed',tuning_hold:!on,tuning_schedule_hold:!on,tuning_resumed:on});
+  });
+  await ui.click();
+  assert.match(ui.element('schedule-notice').textContent, /自动调参已随调度暂停/);
+  await ui.click();
+  assert.match(ui.element('schedule-notice').textContent, /已解除自动调参暂挂/);
+  assert.doesNotMatch(ui.html(), /data-tuning-resume/);
+  assert.equal(ui.requests.filter(r=>r.method==='POST').length, 2);
+  assert.equal(ui.prompts.length, 0);
+});
+
 test('a failed manual collection retries a recent stale snapshot within a minute', async () => {
   const ui = await page(() => Response.json({accounts:[], stale:true,
     updated_at:new Date(Date.now() - 300000).toISOString()}));

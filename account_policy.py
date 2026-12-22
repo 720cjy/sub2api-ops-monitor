@@ -474,7 +474,7 @@ def reconcile(tuner, backend, aid, ref, actor):
     if state.get("pilot", {}).get("checking") and intent["action"] == "remove":
         state["pilot"]["checking"] = False
         state["control_version"] += 1
-    state["holds"] = sorted(set(state["holds"]) | {aid})
+    tuner.mark_hold(state, aid)
     event = dict(intent["event"], reviewer=actor, reviewed_at=backend.now())
     checkpoint(tuner, state, aid, node, "人工核对未执行，账号暂挂", (ref, event))
     return True

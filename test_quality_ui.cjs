@@ -188,6 +188,16 @@ test('TPS schedule uses the original flag and token once, ignoring a late poll a
   assert.match(ui.html(), /自动调参已暂挂/);
 });
 
+test('TPS row shows that a verified enable cleared its scheduling hold', async () => {
+  const ui=scheduleView({row:{schedulable:false}, action:()=>Response.json(
+    {id:21,schedulable:true,outcome:'confirmed',tuning_hold:false,tuning_resumed:true})});
+  await ui.load();
+  await ui.click();
+  assert.match(ui.html(), /已解除自动调参暂挂/);
+  assert.equal(ui.calls.length,1);
+  assert.equal(ui.prompts.length,0);
+});
+
 test('priority selects submit one bound change and display only the verified level', async () => {
   let reply;
   const row={priority:1,priority_ref:'a'.repeat(24)};

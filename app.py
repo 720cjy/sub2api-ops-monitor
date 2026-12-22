@@ -3598,8 +3598,9 @@ def account_schedule(account_id, actor, **options):
             try:
                 if TUNING_ALL or account_id in TUNING_ACCOUNTS:
                     state = account_tuner.read()
-                    if account_id in registered_accounts(state):
+                    if account_id in registered_accounts(state) or result.get("tuning_resumed"):
                         result["tuning_hold"] = account_id in state["holds"]
+                        result["tuning_schedule_hold"] = account_id in state.get("schedule_holds", ())
             except account_monitor.CARD_STORE_ERRORS:
                 result["tuning_hold"] = None
             return status, result
@@ -3620,6 +3621,25 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
         state = account_monitor.update_account(row, publish=False)
         seq = schedule_journal.observe(account_id, state)
         return {**state, "schedule_revision": 2 * seq + 1}
+
+    def confirm(operation, row, availability=None):
+        state = account_monitor.update_account(row, availability, publish=False)
+        # Use the same path for immediate readback and late verification. A GET
+        # without a pending operation, a conflict or a rejection cannot resume tuning.
+        def resume(db):
+            return account_tuner.resume_scheduled(db, account_id, account_tuning.parameters(row))
+
+        enabling = (row["schedulable"] and operation["desired"] and can_control_tuning(actor)
+                    and (TUNING_ALL or account_id in TUNING_ACCOUNTS))
+        resumed = schedule_journal.finish(account_id, operation["id"], state,
+                                          on_verified=resume if enabling else None)
+        if resumed:
+            state["tuning_resumed"] = True
+        if enabling and TUNING_ALL:
+            # The roster may have dropped this account during a long pause.
+            # Recheck membership and eligibility instead of inserting it directly.
+            roster_wakeup.set()
+        return state
 
     intent_seq = None
     if not API_KEY:
@@ -3645,10 +3665,9 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
                     return 409, schedule_pending(account_id, pending)
                 if row["schedulable"] != bool(pending["desired"]) and not acknowledge:
                     return 200, schedule_pending(account_id, pending, row["schedulable"])
-                state = account_monitor.update_account(row, publish=False)
                 if TUNING_ENABLED and account_id in registered_accounts() and pending["desired"] == 0:
-                    account_tuner.hold(account_id)
-                schedule_journal.finish(account_id, pending["id"], state)
+                    account_tuner.hold(account_id, schedule=True)
+                state = confirm(pending, row)
                 audit("acknowledged" if acknowledge else "verified", pending["id"])
                 return 200, {**state, "outcome": "verified", "operation_id": pending["id"],
                              "schedule_revision": 2 * pending["seq"] + 1}
@@ -3692,7 +3711,7 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
             except (APIError, HTTPException, OSError):
                 pass  # Only an authoritative account read may confirm this change.
             if TUNING_ENABLED and account_id in registered_accounts() and desired is False:
-                account_tuner.hold(account_id)
+                account_tuner.hold(account_id, schedule=True)
             try:
                 row = read_schedule(client, path, account_id)
             except (APIError, HTTPException, OSError):
@@ -3710,8 +3729,7 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
                         availability = states.get(str(account_id))
                 except (APIError, HTTPException, OSError):
                     pass
-            state = account_monitor.update_account(row, availability, publish=False)
-            schedule_journal.finish(account_id, operation_id, state)
+            state = confirm(operation, row, availability)
             audit("confirmed")
             return 200, {**state, "outcome": "confirmed", "operation_id": operation_id, "schedule_revision": 2 * intent_seq + 1}
     except account_monitor.CARD_STORE_ERRORS:

@@ -641,8 +641,7 @@ el('rows').addEventListener('click', async event => {
       if (revision < seen) return;
       scheduleServerRevisions.set(id, revision);
     } else if (seen > startingRevision) return;
-    const holdNote = typeof result.tuning_hold === 'boolean' ?
-      ' · 自动调参'+(result.tuning_hold ? '已暂挂' : '未暂挂') : '';
+    const holdNote = scheduleClient.tuningNote(result);
     if (row.tuning && typeof result.tuning_hold === 'boolean') row.tuning.hold = result.tuning_hold;
     if (result.outcome === 'pending' && result.id === id && /^[0-9a-f]{32}$/.test(result.operation_id)) {
       scheduleUncertain.set(id, {request:request || result.operation_id, serverId:result.operation_id,
