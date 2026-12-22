@@ -110,7 +110,9 @@ th { color: #506278; background: #edf2f7; font-size: 12px; font-weight: 650; }
 .section-pending:empty { display: none; }
 .identity { overflow-wrap: anywhere; }
 .identity strong, .identity small { display: block; }
-.identity small { line-height: 1.3; }
+.identity small { line-height: 1.5; }
+.account-email { white-space: nowrap; overflow-x: auto; }
+.identity .account-email { max-width: 32em; }
 .identity small, .quota-sample { color: #576a81; font-size: 11px; }
 .identity .remaining.danger, .expiry.danger { color: #a1414d; font-weight: 650; }
 
@@ -229,18 +231,14 @@ th { color: #506278; background: #edf2f7; font-size: 12px; font-weight: 650; }
 #account-table tbody tr { background: var(--hub-surface); }
 #account-table tbody tr:hover { background: var(--hub-hover); }
 #account-table .identity { width: 23%; }
-#account-table .identity small { line-height: 1.5; margin-left: 39px; }
 #account-list .view-account:focus-visible { outline-offset: 0; }
 .identity .view-account {
-  display: flex; align-items: center; gap: 9px; max-width: 100%; text-align: left;
+  display: block; max-width: 100%; text-align: left;
   border: none; padding: 0; background: none; color: var(--hub-text); font: inherit; overflow-wrap: anywhere;
 }
-.view-account strong { min-width: 0; }
+.view-account strong { line-height: 1.5; }
 .view-account strong::after { content: " ›"; color: var(--hub-accent); }
 .view-account:hover strong, .view-account[aria-expanded=true] strong { color: var(--hub-accent); text-decoration: underline; }
-.avatar { flex: none; width: 30px; height: 30px; display: grid; place-items: center; background: var(--hub-accent-bg); color: var(--hub-accent); border-radius: 50%; font-weight: 700; }
-tr:nth-child(3n) .avatar { color: var(--hub-success); background: var(--hub-success-bg); }
-tr:nth-child(3n+1) .avatar { color: var(--hub-warning); background: var(--hub-warning-bg); }
 #account-table tr:has(.view-account[aria-expanded=true]) { background: var(--hub-accent-bg); }
 #account-table .group, #account-table .pill { padding: 3px 8px; border-radius: 7px; }
 #account-table .quota-meter { height: 6px; }
@@ -263,8 +261,7 @@ body:has(#account-detail:modal) { overflow: hidden; }
 }
 .detail-head button:hover { background: var(--hub-hover); }
 #detail-content { padding: 13px 18px 18px; overflow-wrap: anywhere; }
-.detail-name { display: flex; align-items: center; gap: 10px; margin-bottom: 15px; }
-.detail-name .avatar { width: 39px; height: 39px; font-size: 17px; }
+.detail-name { margin-bottom: 15px; }
 .detail-name strong { display: block; font-size: 15px; }
 .detail-name small { display: block; color: var(--hub-muted); font-size: 12px; }
 .detail-quota { background: var(--hub-subtle); border-radius: 10px; padding: 13px; }
