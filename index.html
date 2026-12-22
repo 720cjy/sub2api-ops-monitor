@@ -108,6 +108,11 @@
 }
 #journal-body td{white-space:normal;overflow-wrap:anywhere;max-width:250px}
 #journal-body small{display:block;margin-top:4px;color:var(--muted)}
+#journal-body .journal-members{margin-top:4px}
+.journal-members summary{width:fit-content;cursor:pointer;color:var(--hub-accent);font-size:12px;font-weight:600;line-height:22px;white-space:nowrap}
+.journal-members summary:hover{text-decoration:underline}
+.journal-members summary:focus-visible{outline:2px solid var(--hub-focus);outline-offset:2px;border-radius:3px}
+.journal-members small{padding:6px 9px;background:var(--hub-subtle);border-radius:6px;line-height:1.7;font-variant-numeric:tabular-nums}
 #journal-body .event-date{display:block}
 #journal-body td.time{white-space:nowrap}
 #rest-board{padding:16px 20px;border-bottom:1px solid #8796ac44;background:color-mix(in srgb,var(--hub-primary) 4%,transparent)}
@@ -697,23 +702,31 @@ $('rest-list').onclick = async event => {
     if (state.tuning?.can_control) { await loadJournal(1); loadData(); }
   }
 };
+function journalMembers(row, field = 'members', label = '') {
+  const ids = row[field];
+  if (!Array.isArray(ids) || !ids.length) return '';
+  const list = '#'+esc(ids.join('、#'));
+  if (label && ids.length === 1) return '<small>'+label+' '+list+'</small>';
+  const key = [row.at, row.kind, row.action, row.group, field].join(':');
+  return '<details class="journal-members" data-list="'+esc(key)+'"><summary>'+
+    (label ? label+' ' : '')+ids.length+' 个账号</summary><small>'+list+'</small></details>';
+}
 function journalRow(row, priorityOnly = false) {
   const start = '<tr><td class="time">'+beijingTime(row.at).replace(' ','<br>')+'</td>';
   if (row.kind === 'hidden') return start+'<td colspan="'+(priorityOnly?5:6)+'" class="muted">账号当前不可见</td></tr>';
   if (row.kind === 'scope' && row.action === 'sync') {
-    const delta = (ids,label) => ids?.length ? '<small>'+label+' #'+esc(ids.join('、#'))+'</small>' : '';
     return start+'<td>分组 '+esc(row.group)+'</td><td>自动同步投产名单</td><td>—</td><td>—</td><td>当前 '+esc(row.count)+' 个'+
-      delta(row.added,'新增')+delta(row.removed,'退出调参')+'</td><td>已保存</td></tr>';
+      journalMembers(row,'added','新增')+journalMembers(row,'removed','退出调参')+'</td><td>已保存</td></tr>';
   }
   if (row.rules && ['scope','rules','start'].includes(row.kind)) {
     const action = row.kind === 'start' ? '全量开启'+(row.auto_enroll?' · 自动纳入新增账号':'') : '修改策略开关';
     return start+'<td>分组 '+esc(row.group)+'</td><td>'+action+'</td><td>—</td><td>—</td><td>'+
-      esc(ruleText(row.rules))+(row.members ? '<small>#'+esc(row.members.join('、#'))+'</small>' : '')+
+      esc(ruleText(row.rules))+journalMembers(row)+
       (row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已保存</td></tr>';
   }
   if (row.kind === 'scope') {
-    return start+'<td>调参范围</td><td>保存名单</td><td>—</td><td>—</td><td>'+esc(row.count)+' 个账号'+
-      (row.members ? ' · #'+esc(row.members.join('、#')) : '')+(row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已暂停</td></tr>';
+    return start+'<td>调参范围</td><td>保存名单</td><td>—</td><td>—</td><td>'+
+      (journalMembers(row) || esc(row.count)+' 个账号')+(row.actor ? '<small>'+esc(row.actor)+'</small>' : '')+'</td><td>已暂停</td></tr>';
   }
   if (row.kind === 'start' || row.kind === 'pause') {
     const action = row.kind === 'start' ? '开启自动调参' : '暂停自动调参';
@@ -776,8 +789,13 @@ async function loadJournal(page) {
     const pages = Math.max(1, Math.ceil(result.total/pageSize));
     const empty = history ? '暂无已确认的恢复记录。' : priorityOnly ? '暂无优先级调整记录。可切换到“全部调参记录”查看其他操作。' :
       kind === 'membership' ? '暂无移组或恢复记录。普通 503 不会触发移组。' : '暂无调参记录。';
+    // Keep an expanded list on the same event when polling inserts newer rows.
+    const expanded = new Set([...document.querySelectorAll('#journal-body .journal-members[open]')].map(el=>el.dataset.list));
     part('body').innerHTML = result.rows.map(row=>history ? recoveryRow(row) : journalRow(row,priorityOnly)).join('') ||
       '<tr><td colspan="'+(history || priorityOnly?6:7)+'" class="empty">'+empty+'</td></tr>';
+    if (!history && expanded.size) {
+      for (const el of part('body').querySelectorAll('.journal-members')) el.open = expanded.has(el.dataset.list);
+    }
     part('info').textContent = '第 '+result.page+' / '+pages+' 页 · 共 '+result.total+' 条';
     part('prev').disabled = result.page <= 1;
     part('next').disabled = result.page >= pages;
