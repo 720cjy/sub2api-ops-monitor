@@ -360,7 +360,7 @@ body:has(#account-detail:modal) { overflow: hidden; }
       </div>
       <div class="scroll" tabindex="0" role="region" aria-label="账号统计表，可横向滚动">
         <table id="account-table" aria-labelledby="account-list-title">
-          <thead><tr><th>账号 / 邮箱 / 代理</th><th>调度</th><th>状态</th><th>分组</th><th>7d 已使用额度</th><th>账号过期时间</th><th class="rate-column" title="缓存读取 token ÷（未缓存输入 + 缓存写入 + 缓存读取 token）。低于 50% 为红色，50% 至不足 80% 为琥珀色，80% 及以上为绿色。">缓存命中率 · 1h</th><th class="rate-column" title="最近 24 小时，带过载标记的上游 503 次数 ÷ 已记录的上游尝试总数（含重试）。低于 1% 为绿色，1% 至不足 5% 为琥珀色，5% 及以上为红色。">503 过载率 · 24h</th></tr></thead>
+          <thead><tr><th>账号 / 邮箱 / 代理</th><th>调度</th><th>状态</th><th>分组</th><th>7d 已使用额度</th><th>账号过期时间</th><th class="rate-column" title="北京时间今日 00:00 至采样时刻，缓存读取 token ÷（未缓存输入 + 缓存写入 + 缓存读取 token）。低于 50% 为红色，50% 至不足 80% 为琥珀色，80% 及以上为绿色。">缓存命中率 · 今日</th><th class="rate-column" title="北京时间今日 00:00 至采样时刻，带过载标记的上游 503 次数 ÷ 已记录的上游尝试总数（含重试）。低于 1% 为绿色，1% 至不足 5% 为琥珀色，5% 及以上为红色。">503 过载率 · 今日</th></tr></thead>
           <tbody id="rows"><tr><td colspan="8" class="empty">正在加载账号…</td></tr></tbody>
         </table>
       </div>

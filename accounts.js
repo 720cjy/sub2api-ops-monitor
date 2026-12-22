@@ -54,6 +54,10 @@ const sampleFormatter = new Intl.DateTimeFormat('zh-CN', {
   year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit',
   minute:'2-digit', second:'2-digit', hourCycle:'h23'
 });
+const dailyFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit',
+  hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'
+});
 function quotaCell(account) {
   const used = account.used_7d_percent;
   if (!Number.isFinite(used)) return '<span class="muted">未提供</span>';
@@ -444,7 +448,8 @@ function updateExpiryStates() {
   const now = Date.now();
   clearTimeout(accountBoundaryTimer);
   expiryStates.clear();
-  nextBoundary = Infinity;
+  // Redraw the list and open detail even if the midnight refresh is still pending.
+  nextBoundary = dailyExpiresAt > now ? dailyExpiresAt : Infinity;
   for (const row of accounts) {
     const end = Date.parse(row.expires_at || '');
     if (!Number.isFinite(end)) continue;
@@ -507,17 +512,18 @@ function coloredRate(rate, tone) {
 }
 
 function cacheRateCell(account) {
-  const rate = account.cache_hit_rate_1h;
-  const sample = account.cache_sample_1h;
+  if (Date.now() >= dailyExpiresAt) return '<span class="muted">待更新</span>';
+  const rate = account.cache_hit_rate_today;
+  const sample = account.cache_sample_today;
   let reason = '统计未取得';
   if (sample?.requests === 0) reason = '无请求';
   else if (sample?.input_tokens === 0) reason = '无输入 token';
   const stats = sample
-    ? '近 1 小时：'+tokenFormatter.format(sample.requests)+' 次请求 · 输入 '+tokenFormatter.format(sample.input_tokens)+
+    ? '北京时间今日 00:00 起 · '+tokenFormatter.format(sample.requests)+' 次请求 · 输入 '+tokenFormatter.format(sample.input_tokens)+
       ' token · 缓存读取 '+tokenFormatter.format(sample.cache_read_tokens)+' token'
     : Number.isFinite(rate) ? '样本量待同步' : reason;
   const sampledAt = Date.parse(cacheSampled);
-  const timestamp = Number.isFinite(sampledAt) ? ' · 截至 '+sampleFormatter.format(sampledAt) : '';
+  const timestamp = Number.isFinite(sampledAt) ? ' · 截至 '+dailyFormatter.format(sampledAt) : '';
   const tone = rate >= 80 ? 'good' : rate >= 50 ? 'warn' : 'poor';
   const label = Number.isFinite(rate) ? coloredRate(rate, tone) : '<span class="muted">'+reason+'</span>';
   return '<span title="'+esc(stats+timestamp)+'">'+label+'<span class="rate-sr-only"> '+esc(stats)+'</span></span>';
@@ -525,14 +531,15 @@ function cacheRateCell(account) {
 
 function overloadRateCell(account) {
   if (!overloadEnabled) return '<span class="muted">未启用</span>';
-  const rate = account.overload_503_rate_24h;
-  const sample = account.overload_503_sample_24h;
+  if (Date.now() >= dailyExpiresAt) return '<span class="muted">待更新</span>';
+  const rate = account.overload_503_rate_today;
+  const sample = account.overload_503_sample_today;
   if (!sample) return '<span class="muted">'+(overloadPending ? '采集中…' : '统计未取得')+'</span>';
   const end = Date.parse(overloadSampled);
-  const timestamp = Number.isFinite(end) ? ' · 截至 '+sampleFormatter.format(end) : '';
-  if (sample.requests === 0) return '<span class="muted" title="'+esc('近 24 小时，该账号没有已记录的上游尝试'+timestamp)+'">无尝试</span>';
+  const timestamp = Number.isFinite(end) ? ' · 截至 '+dailyFormatter.format(end) : '';
+  if (sample.requests === 0) return '<span class="muted" title="'+esc('北京时间今日 00:00 起，该账号没有已记录的上游尝试'+timestamp)+'">无尝试</span>';
   if (!Number.isFinite(rate)) return '<span class="muted">统计未取得</span>';
-  const counts = '近 24 小时 · 过载 503 '+tokenFormatter.format(sample.overloaded)+' 次 ÷ 上游尝试 '+tokenFormatter.format(sample.requests)+' 次（含重试）'+timestamp;
+  const counts = '北京时间今日 00:00 起 · 过载 503 '+tokenFormatter.format(sample.overloaded)+' 次 ÷ 上游尝试 '+tokenFormatter.format(sample.requests)+' 次（含重试）'+timestamp;
   const tone = rate < 1 ? 'good' : rate < 5 ? 'warn' : 'poor';
   return '<span title="'+esc(counts)+'">'+coloredRate(rate, tone)+'<span class="rate-sr-only"> '+esc(counts)+'</span></span>';
 }
@@ -859,8 +866,8 @@ function renderDetail(row) {
       field('分组', groupNames)+field('代理', proxyLabel(row))+
       (row.proxy_name ? field('代理剩余', remaining(row)) : '')+'</dl>'+
     '<div class="detail-quota"><strong>7 日额度已用</strong>'+quotaCell(row)+'</div>'+
-    '<dl><dt>缓存命中 · 1h</dt><dd>'+cacheRateCell(row)+'</dd>'+
-      '<dt>503 过载 · 24h</dt><dd>'+overloadRateCell(row)+'</dd>'+
+    '<dl><dt>缓存命中 · 今日</dt><dd>'+cacheRateCell(row)+'</dd>'+
+      '<dt>503 过载 · 今日</dt><dd>'+overloadRateCell(row)+'</dd>'+
       field('并发', row.concurrency)+field('优先级', row.priority)+
       field('账号到期', expiry(row)+(sectionFor(row)==='expired' ? ' · 已过期' : ''))+'</dl>';
 }
@@ -1091,6 +1098,7 @@ const pollInterval = 10000;
 const retryInterval = 60000;
 const maxSnapshotAge = 24 * monitorRefreshInterval;
 let expiresAt = 0;
+let dailyExpiresAt = Infinity;
 let expiryTimer;
 let timer;
 let nextRefresh = 0;
@@ -1220,6 +1228,11 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   overloadEnabled = snapshot.overload_503_enabled === true;
   overloadSampled = snapshot.overload_503_sampled_at || '';
   nextRefresh = now + (snapshot.stale || age >= monitorRefreshInterval ? retryInterval : monitorRefreshInterval - age);
+  // Align Beijing midnight to the server clock, regardless of the browser's time zone.
+  const day = 86400000;
+  const untilMidnight = day - (sampled + 8 * 3600000) % day;
+  dailyExpiresAt = now + untilMidnight - age;
+  nextRefresh = dailyExpiresAt > now ? Math.min(nextRefresh, dailyExpiresAt) : now + retryInterval;
   pollDelay = pollInterval;
   render();
   updateVisibleCardCounts();

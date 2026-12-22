@@ -488,9 +488,37 @@ test('section cards clear a filtered list and open the selected section without 
   assert.equal(ui.requests.length, 1);
 });
 
+test('daily rates use Beijing even in a different browser zone and expire on resume before refresh', async () => {
+  const template = readFileSync(join(__dirname, 'accounts.html'), 'utf8');
+  assert.match(template, /缓存命中率 · 今日.*503 过载率 · 今日/);
+  const stamp = '2026-12-31T15:59:57Z';
+  let now = Date.parse(stamp) + 60000;
+  const clock = {hidden:false, Date:class extends Date { static now() { return now; } }};
+  const row = {...status(true), name:'A', cache_hit_rate_today:80,
+    cache_sample_today:{requests:3, input_tokens:100, cache_read_tokens:80},
+    overload_503_rate_today:25, overload_503_sample_today:{requests:4, overloaded:1}};
+  const ui = await page(() => Response.json({accounts:[row], updated_at:stamp,
+    cache_sampled_at:stamp, overload_503_enabled:true, overload_503_sampled_at:stamp},
+    {headers:{Date:new Date(stamp).toUTCString()}}), new Map(), clock);
+  await ui.fold('normal');
+  await ui.viewAccount(row.id);
+  assert.equal(ui.nextDelay(), 3000);
+  const detail = ui.element('detail-content');
+  for (const html of [ui.html(), detail.innerHTML]) {
+    assert.match(html, /北京时间今日 00:00 起.*23:59:57.*80\.0%.*过载 503 1 次.*23:59:57.*25\.0%/);
+  }
+  ui.setHidden(true);
+  now += 3000;
+  ui.setHidden(false);
+  for (const html of [ui.html(), detail.innerHTML]) {
+    assert.doesNotMatch(html, /80\.0%|25\.0%|23:59:57/);
+    assert.match(html, /待更新.*待更新/);
+  }
+});
+
 test('desktop detail uses escaped snapshot fields, updates in place and clears on fold or filter', async () => {
   const row = {...status(true), name:'<img src=x>', email:'<svg>', proxy_name:'<i>', groups:['<b>'],
-    priority:0, concurrency:4, used_7d_percent:22, cache_hit_rate_1h:81, reset_card_shadow:'private-receipt'};
+    priority:0, concurrency:4, used_7d_percent:22, cache_hit_rate_today:81, reset_card_shadow:'private-receipt'};
   const storage = new Map();
   const ui = await page(() => Response.json({accounts:[row],updated_at:new Date().toISOString()}), storage);
   await ui.fold('normal');

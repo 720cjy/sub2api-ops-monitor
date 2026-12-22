@@ -28,6 +28,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPSHandler, HTTPRedirectHandler
 
 SNAPSHOT_TTL_SECONDS = 60 * 60
+BEIJING = timezone(timedelta(hours=8))
 STALE_TTL_SECONDS = 24 * 60 * 60
 REFRESH_COOLDOWN = 60
 DIRECTORY_TIMEOUT = 35
@@ -914,11 +915,18 @@ class _DailyOverloadReader:
                 retries += 1
 
 
-def _overload_successes(opener, base, key, end, account_ids, *, read=None, hours=24):
-    """Count usage log rows in the same rolling window as failed upstream attempts."""
+def _window_start(end, hours=None):
+    # Only the tuning policy requests a rolling window.
+    if hours is not None:
+        return end - timedelta(hours=hours)
+    return end.astimezone(BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _overload_successes(opener, base, key, end, account_ids, *, read=None, hours=None):
+    """Count usage log rows in the same window as failed upstream attempts."""
     if read is None:
         read = _DailyOverloadReader(opener, base, key).get
-    params = {'start_time': (end - timedelta(hours=hours)).isoformat(), 'end_time': end.isoformat(),
+    params = {'start_time': _window_start(end, hours).isoformat(), 'end_time': end.isoformat(),
               'kind': 'success', 'page_size': 1, 'page': 1}
 
     def count(account_id):
@@ -936,10 +944,11 @@ def _overload_successes(opener, base, key, end, account_ids, *, read=None, hours
 
 
 def _cache_stats(opener, base, key, end):
-    start = end - timedelta(hours=1)
+    start = _window_start(end)
+    today = start.date().isoformat()
     params = {
-        'start_date': start.date().isoformat(), 'end_date': end.date().isoformat(),
-        'timezone': 'UTC', 'sort_by': 'created_at', 'sort_order': 'desc', 'page_size': 1000, 'exact_total': 'false',
+        'start_date': today, 'end_date': today, 'timezone': 'Asia/Shanghai',
+        'sort_by': 'created_at', 'sort_order': 'desc', 'page_size': 1000, 'exact_total': 'false',
     }
     deadline = time.monotonic() + CACHE_STATS_TIMEOUT
     totals = defaultdict(lambda: {'requests': 0, 'input_tokens': 0, 'cache_read_tokens': 0})
@@ -1015,7 +1024,10 @@ def _failed_attempts(detail, start, end, *, for_breaker=False):
         events = [{'account_id': detail.get('account_id'),
                    'upstream_status_code': detail['upstream_status_code'],
                    'message': detail.get('upstream_error_message'), 'detail': detail.get('upstream_error_detail')}]
-    observed = datetime.fromisoformat(detail['created_at'].replace('Z', '+00:00')).timestamp()
+    created = datetime.fromisoformat(detail['created_at'].replace('Z', '+00:00'))
+    if created.tzinfo is None:
+        raise ValueError('上游尝试日志缺少时区')
+    observed = created.timestamp()
     request = detail.get('request_id') or detail.get('client_request_id')
     attempts = []
     for position, event in enumerate(events):
@@ -1049,7 +1061,7 @@ def _failed_attempts(detail, start, end, *, for_breaker=False):
             if for_breaker:
                 overload = any(_breaker_message(value) for value in fields)
             else:
-                # Keep the existing, broader 24h reference metric separate from account writes.
+                # Keep the broader daily reference metric separate from account writes.
                 overload = any(marker in value.lower() for value in fields if isinstance(value, str)
                                for marker in OVERLOAD_MARKERS)
         attempts.append((event_key, overload))
@@ -1098,11 +1110,11 @@ class _AttemptDetailCache:
 _attempt_detail_cache = _AttemptDetailCache()
 
 
-def _overload_failures(opener, base, key, end, *, read=None, hours=24):
+def _overload_failures(opener, base, key, end, *, read=None, hours=None):
     if read is None:
         read = _DailyOverloadReader(opener, base, key).get
     path = '/api/v1/admin/ops/upstream-errors'
-    start = end - timedelta(hours=hours)
+    start = _window_start(end, hours)
     params = {'start_time': start.isoformat(), 'end_time': end.isoformat(), 'view': 'all', 'page_size': 500}
     start_ts, end_ts = start.timestamp(), end.timestamp()
     site = hashlib.sha256((base + '\0' + key).encode()).digest()
@@ -1207,7 +1219,7 @@ def _start_daily_overload(opener, base, key, end, rows):
     # Called under the snapshot lock. Refreshes can reuse an in-flight scan.
     global _daily_future, _daily_scope, _daily_started
     ids = frozenset(row['id'] for row in rows)
-    scope = (base, hashlib.sha256(key.encode()).digest(), ids)
+    scope = (base, hashlib.sha256(key.encode()).digest(), ids, _window_start(end))
     if _daily_future is not None:
         if scope == _daily_scope and (not _daily_future.done() or time.monotonic() - _daily_started < SNAPSHOT_TTL_SECONDS):
             return
@@ -1223,7 +1235,7 @@ def _finish_daily_overload(snapshot):
     # Replace the snapshot so an in-progress HTTP response keeps its original rows.
     result = {**snapshot, 'overload_503_pending': False}
     warnings = [snapshot['warning']] if snapshot.get('warning') else []
-    sample = _sample_result(_daily_future.result, '24 小时 503 过载率', '上游尝试统计', warnings)
+    sample = _sample_result(_daily_future.result, '今日 503 过载率', '上游尝试统计', warnings)
     if sample is None:
         result['warning'] = '；'.join(warnings)
         return result
@@ -1232,7 +1244,7 @@ def _finish_daily_overload(snapshot):
     for row in snapshot['accounts']:
         value = counts[row['id']]
         rate = round(100 * value['overloaded'] / value['requests'], 1) if value['requests'] else None
-        rows.append({**row, 'overload_503_sample_24h': value, 'overload_503_rate_24h': rate})
+        rows.append({**row, 'overload_503_sample_today': value, 'overload_503_rate_today': rate})
     result['accounts'] = rows
     return result
 
@@ -1329,10 +1341,10 @@ def _collect():
         result['cache_sampled_at'] = sampled.isoformat()
     for row in rows:
         sample = None if samples is None else samples[str(row['id'])]
-        row['cache_sample_1h'] = sample
-        row['cache_hit_rate_1h'] = (round(100 * sample['cache_read_tokens'] / sample['input_tokens'], 1)
+        row['cache_sample_today'] = sample
+        row['cache_hit_rate_today'] = (round(100 * sample['cache_read_tokens'] / sample['input_tokens'], 1)
                                    if sample and sample['input_tokens'] else None)
-        row['overload_503_sample_24h'] = row['overload_503_rate_24h'] = None
+        row['overload_503_sample_today'] = row['overload_503_rate_today'] = None
     if overload_enabled:
         _start_daily_overload(opener, base, key, sampled, rows)
     return result
@@ -1349,12 +1361,27 @@ def _safe_failure(exc):
     return '账号采集失败，请检查上游连接和管理员读取权限'
 
 
+def _snapshot_age(snapshot):
+    now = time.time()
+    sampled = datetime.fromisoformat(snapshot['updated_at'])
+    today = datetime.fromtimestamp(now, BEIJING).date()
+    return now - sampled.timestamp(), sampled.astimezone(BEIJING).date() != today
+
+
 def _last_result():
     if _snapshot is None:
         raise SnapshotUnavailable(_last_error or '账号数据采集中，请稍后重试')
-    age = time.time() - datetime.fromisoformat(_snapshot['updated_at']).timestamp()
+    age, crossed_midnight = _snapshot_age(_snapshot)
     if age >= STALE_TTL_SECONDS or age < 0:
         raise SnapshotUnavailable((_last_error or '正在同步账号') + '，上次快照已过期')
+    if crossed_midnight:
+        # Keep the directory usable during retries without relabelling yesterday's samples.
+        rows = [dict(row, cache_sample_today=None, cache_hit_rate_today=None,
+                     overload_503_sample_today=None, overload_503_rate_today=None)
+                for row in _snapshot['accounts']]
+        return dict(_snapshot, accounts=rows, stale=True, overload_503_pending=False,
+                    cache_sampled_at=None, overload_503_sampled_at=None,
+                    warning=(_last_error or '正在同步账号') + '，显示上次账号目录，北京时间今日统计待更新')
     if _last_error or age >= SNAPSHOT_TTL_SECONDS:
         message = (_last_error or '正在同步账号') + '，显示上次成功数据'
         return {**_snapshot, 'stale': True,
@@ -1370,12 +1397,13 @@ def snapshot(force=False):
             if _snapshot is None:
                 _condition.wait_for(lambda: not _refreshing, timeout=DIRECTORY_TIMEOUT + CACHE_STATS_TIMEOUT + 5)
             return _last_result()
+        crossed_midnight = False
         if _snapshot is not None:
             _snapshot = _finish_daily_overload(_snapshot)
-            age = time.time() - datetime.fromisoformat(_snapshot['updated_at']).timestamp()
-            if not force and 0 <= age < SNAPSHOT_TTL_SECONDS and not _last_error:
+            age, crossed_midnight = _snapshot_age(_snapshot)
+            if not force and not crossed_midnight and 0 <= age < SNAPSHOT_TTL_SECONDS and not _last_error:
                 return _snapshot
-        if time.monotonic() < _retry_after:
+        if time.monotonic() < _retry_after and (not crossed_midnight or _last_error):
             return _last_result()
         _refreshing = True
         _changes_during_refresh.clear()
@@ -1396,7 +1424,7 @@ def snapshot(force=False):
                 collected = _merge_changes(collected, _changes_during_refresh)
             _snapshot = _finish_daily_overload(collected)
             _last_error = ''
-            return _snapshot
+            return _last_result()
         finally:
             _refreshing = False
             _retry_after = time.monotonic() + REFRESH_COOLDOWN
