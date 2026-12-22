@@ -83,7 +83,7 @@ test('resuming a held account needs no dialog and ignores pending or already res
   let pending = true, hold = true;
   const ui = await page((url, options) => {
     if (url === '/api/accounts') return Response.json({accounts:[{...status(true), name:'Fixture', groups:[],
-      tuning:{hold, pending}}],updated_at:new Date().toISOString(),scheduling_enabled:true});
+      tuning:{can_resume:true, hold, pending}}],updated_at:new Date().toISOString(),scheduling_enabled:true});
     assert.equal(url, '/api/accounts/21/tuning/resume');
     assert.equal(options.headers['X-Ops-Token'], 'page-token');
     hold = false;

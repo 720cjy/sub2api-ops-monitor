@@ -261,22 +261,18 @@
       if (current !== generation) return;
       if (response.status === 401 || response.type === 'opaqueredirect' || response.redirected ||
           (response.status >= 300 && response.status < 400)) {
-        clear('访问已失效，请重新登录后核对调度');
+        expireAccess();
         return;
       }
       const result = await response.json().catch(() => {
-        if (response.status === 403 && current === generation) clear('访问已失效，请重新登录后核对调度');
+        if (response.status === 403 && current === generation) expireAccess();
         throw Error('无法确认调度结果');
       });
       if (current !== generation) return;
       const hold = result.tuning_hold === true ? ' · 自动调参已暂挂，可在账号页核对' : '';
-      if (response.status === 403 && !result.outcome) {
-        clear('调度授权或登录状态已变化，请刷新后核对');
-        return;
-      }
       if (response.status === 403 && result.outcome !== 'rejected') {
-        data.scheduling_enabled = false;
-        data.scheduling_readonly_reason = '操作权限已变化，请刷新核对';
+        expireAccess();
+        return;
       }
       if (scheduleClient.verified(id, response, result)) {
         row.schedulable = result.schedulable;
@@ -400,7 +396,17 @@
     for(const [filter,label] of [[model,'全部模型'],[group,'全部分组']])options(filter,label,new Map());
     el('message').textContent=message;
   }
-  document.addEventListener('ops-access-expired',()=>clear('访问已失效，请重新登录后刷新'));
+  function forgetAccess() {
+    uncertain.clear();
+    scheduleClient.save(uncertain);
+    clear('访问或调度权限已变化，请重新登录或刷新后核对调度');
+  }
+  function expireAccess() {
+    // The dashboard clears its other protected panels and emits ops-access-expired.
+    if (typeof clearDashboardAccess === 'function') clearDashboardAccess();
+    else forgetAccess();
+  }
+  document.addEventListener('ops-access-expired',forgetAccess);
   async function load() {
     if(panel.classList.contains('hidden') || pending || changing !== null)return;
     const current=++generation;
@@ -410,7 +416,7 @@
       const response=await fetch('/api/quality?view=recent-tps',{cache:'no-store',redirect:'manual',signal:controller.signal});
       if(current!==generation)return;
       if([401,403].includes(response.status)||response.type==='opaqueredirect'){
-        clear('访问已失效，请重新登录后刷新');return;
+        expireAccess();return;
       }
       if (response.status===503) {
         const failure=await response.json();
@@ -421,6 +427,16 @@
       const result=await response.json();
       if(current!==generation)return;
       if (!Array.isArray(result.rows)) throw Error('invalid sample');
+      // Match the account page on access loss. A temporary ledger outage is
+      // not a revocation, so retain the nonce for read-only reconciliation.
+      if (uncertain.size) {
+        const visible = new Set(result.rows.map(r=>r.id));
+        for (const id of uncertain.keys()) {
+          if (!visible.has(String(id)) || (result.scheduling_enabled !== true && !result.scheduling_unavailable))
+            uncertain.delete(id);
+        }
+        scheduleClient.save(uncertain);
+      }
       data=result;
       feedback=null;
       const grouping=new Map(),models=new Map();
@@ -430,7 +446,8 @@
       }
       options(group,'全部分组',grouping);
       options(model,'全部模型',models);
-      el('message').textContent='每个账号取最近 10 条成功请求，逐条用输出 token 数除以总耗时（秒），再对有效值取算术平均。';
+      el('message').textContent='最近 10 条成功请求含短回复，逐条计算输出 token 数 ÷ 总耗时（秒），取有效值的算术平均。20 tok/s 仅供看板参考。'+
+        'TPS 自动调档只看近 1 小时内输出至少 128 个 token 的新样本，每批 10 条中至少 3 条低于 15 tok/s 才触发降档或静置判断。';
       el('coverage').textContent='账号目录 '+time(data.directory_updated_at)+' · 用量 '+time(data.updated_at)+' · 最多回看 '+fmt(data.retention_hours)+' 小时 · 均值不随筛选或顶部时间轴变化。';
       el('note').textContent=data.complete?'':'用量历史尚未完整同步，仅统计已同步的请求。';
       render();

@@ -170,6 +170,9 @@ test('the home page opens today’s request logs and still switches tabs and dat
   vm.runInContext('renderTuningStatus({...policy,can_control:false,member_count:1})',context);
   assert.equal(get('tuning-state').textContent,'已暂停');
   assert.equal(toggle.disabled,true);
+  vm.runInContext('renderTuningStatus({enabled:true,can_control:false,running:false,master_paused:true,member_count:0})',context);
+  assert.equal(get('tuning-state').textContent,'已暂停');
+  assert.equal(toggle.disabled,true);
   vm.runInContext('renderTuningStatus({...policy,running:true,active:false,master_on:true,member_count:1,members:[21]})',context);
   assert.equal(get('tuning-state').textContent,'未生效');
   assert.equal(toggle.disabled,false);
@@ -348,6 +351,20 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('logs-body').innerHTML, '');
   assert.equal(chart.innerHTML, '');
   assert.deepEqual(events, ['ops-access-expired']);
+
+  // A control denial invalidates a status poll already in flight.
+  let finishStatus;
+  context.fetch = async url => url.startsWith('/api/status')
+    ? {ok:true,json:()=>new Promise(resolve=>{finishStatus=resolve;})} : {ok:true,json:()=>logs('test')};
+  const oldStatus = vm.runInContext('loadData()',context);
+  await new Promise(setImmediate);
+  vm.runInContext('state.tuning=policy; opsPost=async()=>({status:403})',context);
+  await vm.runInContext('postTuning("preview",scopeFields(policy),policy)',context);
+  finishStatus({tuning:policy});
+  await oldStatus;
+  assert.equal(get('tuning-toggle').disabled,true);
+  assert.equal(vm.runInContext('state.tuning',context), undefined);
+  assert.deepEqual(events,['ops-access-expired','ops-access-expired']);
 
 });
 

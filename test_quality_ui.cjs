@@ -40,6 +40,7 @@ test('quality pages contain 20 filtered rows, keep position on refresh and clear
   const info = () => get('#quality-info').textContent;
   await load();
   assert.equal(count(),20);
+  assert.match(get('#quality-message').textContent,/20 tok\/s 仅供看板参考.*128 个 token.*3 条低于 15 tok\/s/);
   assert.match(get('#quality-rows').innerHTML,/&lt;b&gt;test/);
   get('#quality-rows').click({target:{dataset:{account:'0'}}});
   assert.match(get('#quality-rows').innerHTML,/最新在前/);
@@ -278,11 +279,38 @@ test('TPS schedule fails closed when operator authorization changes', async () =
     Response.json({error:'登录失效'},{status:403}),
     new Response('<html>login</html>',{status:403}),
   ]) {
-    const ui=scheduleView({action:()=>response});
+    const storage = new Map();
+    const ui=scheduleView({storage,action:()=>response});
     await ui.load();
     await ui.click();
     await ui.click();
     assert.equal(ui.calls.length,1);
+    assert.equal(storage.get('ops-schedule-pending-v1'), '[]');
     if (ui.html()) assert.match(ui.html(), /disabled/);
+  }
+});
+
+test('TPS drops private request IDs on sign-out or loss of visibility but keeps them on outages', async () => {
+  const key = 'ops-schedule-pending-v1';
+  for (const change of ['expired','readonly','removed']) {
+    const storage = new Map();
+    const options = {storage, action:()=>{throw Error('offline');}};
+    const ui = scheduleView(options);
+    await ui.load();
+    await ui.click();
+    const nonce = JSON.parse(ui.calls[0][1].body).operation_id;
+    options.poll=()=>Response.json({error:'同步失败'},{status:503});
+    await ui.load();
+    assert.deepEqual(JSON.parse(storage.get(key)), [[21,nonce]]);
+    options.poll=()=>Response.json({...ui.view,scheduling_enabled:false,scheduling_unavailable:true});
+    await ui.load();
+    assert.deepEqual(JSON.parse(storage.get(key)), [[21,nonce]]);
+    if (change==='expired') ui.expire();
+    else {
+      options.poll=()=>Response.json(change==='readonly' ? {...ui.view,scheduling_enabled:false} : {...ui.view,rows:[]});
+      await ui.load();
+    }
+    assert.equal(storage.get(key),'[]');
+    assert.doesNotMatch(ui.html(),/核对调度/);
   }
 });

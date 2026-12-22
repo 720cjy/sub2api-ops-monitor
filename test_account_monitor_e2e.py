@@ -101,6 +101,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.calls[path] += 1
             code, value = self.result(path, q)
+        if tuning_read and path.startswith("accounts/"):
+            # A scoped tuning identity can see group IDs but not model mappings.
+            value.pop("credentials", None)
         self.respond(value, code)
 
     def result(self, path, q):
@@ -237,7 +240,7 @@ def running_upstream(key=TEST_KEY):
 def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduling_operators=None,
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
                     proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None, reset_key=None,
-                    enable_tuning=False, control_url=None):
+                    enable_tuning=False, control_url=None, expected_health=200):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -283,7 +286,8 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
                     if proc.poll() is not None:
                         raise RuntimeError(proc.stderr.read().decode())
                     try:
-                        if fetch(endpoint + "/health")[0] == 200:
+                        code, _, health = fetch(endpoint + "/health")
+                        if code == expected_health and (code == 200 or json.loads(health).get("last_success_at")):
                             break
                     except URLError:
                         pass
@@ -353,6 +357,32 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertTrue(view()[1]["21"]["schedulable"])
             self.assertEqual(upstream.write_log, [("/api/v1/admin/accounts/21/schedulable", {"schedulable": x})
                                                   for x in (False, True)])
+
+    def test_tuned_schedule_pause_checks_models_with_membership_reader(self):
+        with running_upstream() as upstream:
+            upstream.allow_tuning_reads = True
+            original = upstream.accounts
+            models = {21: "m", 22: "other"}
+            upstream.accounts = lambda: [dict(row, group_ids=[19], priority=1, concurrency=6, expires_at=None,
+                credentials={"model_mapping":{models[row["id"]]:"m"}}) for row in original()]
+            with running_monitor(upstream=upstream, overload=False, scheduling=True, tuning_accounts="21",
+                                 scheduling_operators=IDENTITY["X-Ops-Operator"],
+                                 schedule_key="adm_sc_schedule_only") as (base, _):
+                headers = account_write_headers(base)
+                url = base + "/api/accounts/21/schedulable"
+                pause = dict(expected=True, schedulable=False, operation_id="a"*32)
+                upstream.schedulable[22] = True
+                self.assertEqual(fetch(url, headers=headers, data=pause)[0], 409)
+                models[22] = "m"
+                upstream.schedulable[22] = False
+                self.assertEqual(fetch(url, headers=headers, data=pause)[0], 409)
+                self.assertFalse(upstream.write_log)
+                upstream.schedulable[22] = True
+                code, _, raw = fetch(url, headers=headers, data=pause)
+                self.assertEqual(code, 200, raw)
+                self.assertTrue(json.loads(raw)["tuning_hold"])
+                self.assertNotIn("credentials", raw)
+                self.assertEqual(upstream.write_log, [("/api/v1/admin/accounts/21/schedulable", {"schedulable":False})])
 
     def test_control_link_is_navigation_only_on_read_only_replica(self):
         with running_monitor(overload=False, control_url="https://ops.example.org/",
@@ -568,6 +598,20 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             prepared = fetch(base + "/api/accounts/21/reset-cards?prepare=1", headers=auth)
             self.assertEqual(prepared[0], 200, prepared[2])
             self.assertIn("use_token", json.loads(prepared[2]))
+            self.assertFalse(upstream.write_log)
+
+    def test_loopback_schedule_permission_cannot_stand_in_for_a_named_tuning_operator(self):
+        with running_monitor(overload=False, scheduling=True, proxy_secret="", tuning_accounts="21",
+                             scheduling_operators="@local,fixture-operator", expected_health=503) as (base, upstream):
+            headers = account_write_headers(base)
+            self.assertIn("授权操作员", json.loads(fetch(base+"/health")[2])["error"])
+            tuning = json.loads(fetch(base+"/api/status", headers=headers)[2])["tuning"]
+            self.assertFalse(tuning["can_control"])
+            self.assertNotIn("key_ref", tuning)
+            self.assertTrue(json.loads(fetch(base+"/api/accounts", headers=headers)[2])["scheduling_enabled"])
+            for path in ("tuning/control", "tuning/all/preview", "tuning/all/start", "tuning/rules",
+                         "tuning/close-review", "accounts/21/tuning/resume", "tuning/return"):
+                self.assertEqual(fetch(base+"/api/"+path, headers=headers, data={})[0], 403, path)
             self.assertFalse(upstream.write_log)
 
     def test_global_scheduler_legacy_form_preserves_pause_and_audit_without_account_writes(self):

@@ -43,6 +43,27 @@ class RecentTPS(unittest.TestCase):
         self.assertIn("调度记录", view["scheduling_readonly_reason"])
         self.assertEqual(view["rows"][0]["priority"], 1)
 
+    def test_receipt_check_prioritizes_pending_and_rechecks_directory_visibility(self):
+        store = app.Store()
+        for key in ("usage", "accounts"):
+            store.value["sources"][key] = dict(state="ok", updated_at=app.now())
+        store.quality_sampler.accounts = directory()
+        changes = {7: {"schedulable": True}, 8: {"schedule_operation_id": "a"*32}}
+
+        def check(ids):
+            self.assertEqual(list(ids), [8, 7])
+            self.assertFalse(store.lock.locked() or store.quality_lock.locked())
+            store.value["sources"]["accounts"] = {"state": "error"}
+            return {8:"visible", 7:"visible"}, {7:{"schedulable":True}}
+
+        with patch.object(app, "schedule_readonly_reason", return_value=""), \
+                patch.object(app.schedule_journal, "changes", return_value=changes), \
+                patch.object(account_monitor, "receipt_access", side_effect=check) as access:
+            result = store.recent_tps_snapshot("operator")
+        access.assert_called_once()
+        self.assertIn("error", result)
+        self.assertNotIn("rows", result)
+
     def test_last_ten_before_validation_and_dedup(self):
         logs = [example(i) for i in range(1, 11)]
         logs += [example(11, duration_ms=0), example(20, request_id="req-10", output_tokens=20)]

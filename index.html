@@ -394,7 +394,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
     Number.isSafeInteger(tuning.version) && typeof tuning.running === 'boolean';
   const bound = Boolean(tuning.verified_at || tuning.confirmed_at);
   const on = masterOn(tuning);
-  const paused = tuning.running === false && (bound || tuning.member_count || tuning.auto_enroll);
+  const paused = tuning.master_paused ?? (tuning.running === false && (bound || tuning.member_count || tuning.auto_enroll));
   const members = tuning.members || [];
   const rules = {tps:false,...(tuning.rules || {ttft:true,breaker:true})};
   const canPreview = Boolean(ready && tuning.group_id && tuning.key_ref && !tuning.pending && !tuning.checking &&
@@ -560,7 +560,7 @@ async function postTuning(action, body, tuning) {
       preview:'/api/tuning/all/preview',start:'/api/tuning/all/start'}[action];
     const response = await opsPost(url, {redirect:'manual', cache:'no-store',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-    if (response.type === 'opaqueredirect' || response.status === 401) {
+    if (response.type === 'opaqueredirect' || [401,403].includes(response.status)) {
       clearDashboardAccess();
       return;
     }
@@ -579,7 +579,7 @@ async function postTuning(action, body, tuning) {
   } finally {
     controlBusy = false;
     renderTuningStatus(state.tuning, state.rotation);
-    await loadData();
+    if (state.tuning?.can_control) await loadData();
   }
 }
 
@@ -624,7 +624,6 @@ $('rest-list').onclick = async event => {
     const response = await opsPost('/api/tuning/return', {redirect:'manual',cache:'no-store',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({account_id:id,return_ref:ref})});
     if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
-      ++statusGeneration;
       clearDashboardAccess();
       return;
     }
@@ -702,11 +701,7 @@ async function loadJournal(page = journalPage) {
     const response = await fetch('/api/tuning/logs?page='+page+(kind==='all'?'':'&kind='+kind), {cache:'no-store', redirect:'manual'});
     if (generation !== journalGeneration) return;
     if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
-      ++statusGeneration;
       clearDashboardAccess();
-      $('errors').textContent = '访问已失效，请重新登录后刷新';
-      document.querySelector('.actions > .button')?.classList.remove('loading');
-      document.querySelector('.wrap')?.classList.remove('loading');
       return;
     }
     if (!response.ok) throw Error('暂时无法读取调参日志，请刷新重试');
@@ -798,9 +793,13 @@ async function readLogPage(target, renew = false) {
   }
 }
 function clearDashboardAccess() {
+  ++statusGeneration;
   state = {};
   needsFullLoad = true;
   render();
+  $('errors').innerHTML = '<div class="error">访问或操作权限已变化，请重新登录或刷新后核对</div>';
+  document.querySelector('.actions > .button')?.classList.remove('loading');
+  document.querySelector('.wrap')?.classList.remove('loading');
   // Invalidate an outstanding log page before clearing its protected rows.
   ++logGeneration;
   logPage = logPages = 1;

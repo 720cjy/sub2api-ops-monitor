@@ -719,7 +719,7 @@ function tuningSummary(account) {
 
 function tuningResume(account) {
   const tuning = account.tuning;
-  return schedulingEnabled && tuning?.hold && !tuning.pending && account.schedulable === true
+  return schedulingEnabled && tuning?.can_resume && tuning.hold && !tuning.pending && account.schedulable === true
     ? '<button type="button" class="tuning-resume" data-tuning-resume="'+account.id+'">恢复自动调参</button>' : '';
 }
 
