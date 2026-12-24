@@ -189,8 +189,10 @@ class UsageTests(unittest.TestCase):
                 def read(path, query):
                     number = int(query["page"])
                     calls.append(number)
+                    # The fixture honors the requested direction within each bad page.
+                    ids = sorted(batches[number - 1], reverse=query["sort_order"] == "asc")
                     return dict(page=number, pages=2, page_size=2, total=3,
-                                items=[row(aid) for aid in batches[number - 1]])
+                                items=[row(aid) for aid in ids])
 
                 with (patch.object(app, "BASE_URL", "https://example.invalid"),
                       patch.object(app.Client, "get", side_effect=read)):
@@ -215,7 +217,7 @@ class UsageTests(unittest.TestCase):
         end = datetime.now(timezone.utc)
         self.store.usage_history_done = True
         self.store.usage_history_before = end - timedelta(hours=25)
-        batches = [[8, 9], [9], [1, 2], [3]]
+        batches = [[8, 9], [9], [3, 2], [1]]
         calls = []
 
         def read(path, query):
@@ -227,9 +229,103 @@ class UsageTests(unittest.TestCase):
         with (patch.object(app, "BASE_URL", "https://example.invalid"),
               patch.object(app.Client, "get", side_effect=read)):
             self.store._sync_usage()
-        self.assertEqual(calls[:2], calls[2:])
+        self.assertEqual([q["sort_order"] for q in calls], ["desc", "desc", "asc", "asc"])
+        fixed_queries = [{k: v for k, v in query.items() if k != "sort_order"} for query in calls]
+        self.assertEqual(fixed_queries[:2], fixed_queries[2:])
         self.assertEqual(self.store.value["sources"]["usage"]["state"], "ok")
         self.assertEqual([record["id"] for record in self.store.value["usage_logs"]], [1, 2, 3])
+
+    def test_usage_recovers_when_new_records_shift_descending_offsets_on_every_request(self):
+        end = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
+        self.store.usage_history_done = True
+        self.store.usage_history_before = end - timedelta(hours=25)
+        # One row outside each edge, two rows at the inclusive lower edge.
+        times = (-601, -600, -600, -300, -50, -1, 0)
+        rows = [dict(id=i, created_at=(end + timedelta(seconds=seconds)).isoformat())
+                for i, seconds in enumerate(times, 1)]
+        calls = []
+
+        def read(path, query):
+            self.assertEqual(path, "/api/v1/admin/usage")
+            self.assertEqual((query["start_date"], query["end_date"]), ("2026-12-24", "2026-12-24"))
+            number, order = int(query["page"]), query["sort_order"]
+            calls.append((order, number))
+            rows.append(dict(id=100 + len(calls), created_at=(end + timedelta(seconds=len(calls))).isoformat()))
+            current = sorted(rows, key=lambda row: (row["created_at"], row["id"]), reverse=order == "desc")
+            offset = (number - 1) * 2
+            return dict(page=number, page_size=2, pages=number+1 if offset+2<len(current) else number,
+                        items=current[offset:offset+2])
+
+        with (patch.object(app, "datetime", wraps=datetime) as clock,
+              patch.object(app, "BASE_URL", "https://example.invalid"),
+              patch.object(app.Client, "get", side_effect=read)):
+            clock.now.return_value = end
+            self.store._sync_usage()
+        self.assertEqual(self.store.value["sources"]["usage"]["state"], "ok")
+        self.assertEqual({row["id"] for row in self.store.value["usage_logs"]}, {2, 3, 4, 5, 6})
+        self.assertEqual(len(self.store.value["usage_logs"]), 5)
+        self.assertEqual(self.store.source_cursors["usage"], end.timestamp())
+        self.assertEqual(calls, [("desc", 1), ("desc", 2)] + [("asc", i) for i in range(1, 5)])
+
+    def test_ascending_usage_fallback_rejects_a_second_offset_shift_and_keeps_progress(self):
+        end = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
+        old_cursor = (end - timedelta(seconds=30)).timestamp()
+        self.store.source_cursors["usage"] = old_cursor
+        self.store.usage_history_done = True
+        saved = [app.normalize_usage(dict(id=9, created_at=(end-timedelta(minutes=1)).isoformat()))]
+        self.store.value["usage_logs"] = saved
+        # The repeated ID spans a page boundary in both directions. An insertion
+        # into the older prefix can move the ascending offset too.
+        batches = [[1, 2], [2, 3], [6, 5], [5, 4]]
+        orders = []
+
+        def read(_path, query):
+            orders.append(query["sort_order"])
+            return dict(page=int(query["page"]), pages=3, page_size=2,
+                        items=[dict(id=aid, created_at=(end-timedelta(seconds=aid)).isoformat())
+                               for aid in batches.pop(0)])
+
+        with (patch.object(app, "datetime", wraps=datetime) as clock,
+              patch.object(app, "BASE_URL", "https://example.invalid"),
+              patch.object(app.Client, "get", side_effect=read)):
+            clock.now.return_value = end
+            self.store._sync_usage()
+        self.assertEqual(orders, ["desc", "desc", "asc", "asc"])
+        self.assertEqual(self.store.value["sources"]["usage"]["state"], "error")
+        self.assertIs(self.store.value["usage_logs"], saved)
+        self.assertEqual(self.store.source_cursors["usage"], old_cursor)
+
+    def test_history_becomes_ready_while_upstream_keeps_writing(self):
+        end = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
+        self.store.usage_history_before = end - timedelta(minutes=10)
+        points = (-21601, -21600, -12000, -7200, -601, -600, -50)
+        records = [dict(id=i, created_at=(end + timedelta(seconds=offset)).isoformat())
+                   for i, offset in enumerate(points, 1)]
+        orders = []
+
+        def read(_path, query):
+            number, order = int(query["page"]), query["sort_order"]
+            orders.append(order)
+            if len(orders) == 1:
+                return dict(page=1, page_size=2, pages=1, items=[records[-1]])
+            records.append(dict(id=len(records)+1, created_at=(end+timedelta(seconds=len(orders))).isoformat()))
+            ordered = sorted(records, key=lambda row: row["created_at"], reverse=order == "desc")
+            offset = (number - 1) * 2
+            return dict(page=number, page_size=2, pages=number+1 if offset+2<len(ordered) else number,
+                        items=ordered[offset:offset+2])
+
+        with (patch.object(app, "datetime", wraps=datetime) as clock,
+              patch.object(app, "DATA_RETENTION_HOURS", 6),
+              patch.object(app, "BASE_URL", "https://example.invalid"),
+              patch.object(app.Client, "get", side_effect=read)):
+            clock.now.return_value = end
+            self.store._sync_usage()
+        self.assertTrue(self.store.usage_history_done)
+        self.assertEqual(self.store.value["usage_history"]["state"], "ok")
+        self.assertEqual(self.store.value["sources"]["usage"]["state"], "ok")
+        self.assertEqual(self.store.usage_history_before, end - timedelta(hours=6))
+        self.assertEqual([row["id"] for row in self.store.value["usage_logs"]], [7, 5, 4, 3, 2])
+        self.assertIn("asc", orders)
 
     def test_incomplete_usage_backfill_keeps_its_boundary(self):
         before = datetime.now(timezone.utc) - timedelta(hours=2)
