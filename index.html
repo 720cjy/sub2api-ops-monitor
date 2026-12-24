@@ -68,7 +68,7 @@
 #scope-options small{display:block;margin-top:6px}
 #tuning #scope-start,#tuning #scope-cancel{margin:9px 8px 0 0;padding:7px 13px;border-radius:7px;background:var(--hub-accent-bg)}
 #tuning #scope-start{background:var(--hub-primary);color:var(--hub-primary-text)}
-#scope-start:disabled,#scope-preview:disabled{opacity:.6}
+#scope-start:disabled,#scope-preview:disabled,#recovery-only:disabled{opacity:.6}
 @container (max-width:920px){
   .rule-switches{gap:8px;padding-inline:12px}
   .rule-switches label{padding:10px 9px;gap:7px}
@@ -187,6 +187,7 @@
       <span id="tuning-zone">北京时间</span>
     </div>
     <a id="tuning-link" target="_blank" rel="noopener noreferrer" hidden>前往调参控制台</a>
+    <button type="button" id="recovery-only" title="关闭首字、TPS 和 503 规则，保留到期回组及回执核对" hidden disabled>仅保留恢复</button>
     <button type="button" id="scope-preview" hidden disabled>核对全部账号</button>
     <button type="button" id="scope-count" aria-controls="scope-saved" aria-expanded="false" hidden>名单与授权<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
   </div>
@@ -230,7 +231,7 @@
     <p id="return-note" role="status"></p>
   </div>
   <div class="head"><div><h2>已恢复记录</h2>
-    <p>北京时间 · 按实际恢复时间倒序。仅展示最近 5,000 条调参记录中已回读确认的恢复，缺失的时间显示为「—」。</p>
+    <p>北京时间 · 按回组确认时间倒序。仅展示最近 5,000 条调参记录中已回读确认的恢复，缺失的时间显示为「—」。</p>
   </div><button type="button" class="rest-link" id="rests-refresh">刷新日志</button></div>
   <div class="scroll"><table class="table">
     <thead><tr><th>账号 / 原分组</th><th>静置原因</th><th>开始静置</th><th>计划恢复</th><th>实际恢复</th><th>恢复方式</th></tr></thead>
@@ -434,6 +435,10 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
     tps:tuning.rules?.tps ?? (!bound && !members.length && !tuning.checking)}};
   const draft = ruleDraft?.rules || rules;
   const inactiveRules = !ruleNames.some(name => rules[name]);
+  const recoveryOnly = $('recovery-only');
+  recoveryOnly.hidden = !(ready && bound && on && tuning.active && tuning.group_id && tuning.key_ref &&
+    Array.isArray(tuning.members) && !inactiveRules);
+  recoveryOnly.disabled = recoveryOnly.hidden || Boolean(controlBusy) || Boolean(scopePreview) || tuning.checking === true;
   const roster = tuning.roster || {};
   const following = ready && tuning.auto_enroll === true;
   const count = tuning.member_count ?? members.length;
@@ -497,7 +502,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
     (!on && (bound ? tuning.unconfirmed === true : !canPreview));
   $('tuning-state').textContent = controlBusy ? (controlBusy==='preview' ? '核对中' : '保存中') : scopePreview ? '待确认' :
     tuning.enabled === undefined ? '读取中' : tuning.enabled === false ? '只读' :
-    on ? (tuning.active ? '已开启' : '未生效') : paused ? '已暂停' : ready ? '未开启' : '不可操作';
+    on ? (tuning.active ? (inactiveRules ? '仅恢复' : '已开启') : '未生效') : paused ? '已暂停' : ready ? '未开启' : '不可操作';
   $('tuning-state').setAttribute('data-mode',warning ? 'warning' : on && !controlBusy ? 'active' : 'idle');
   toggle.title = toggle.disabled ? $('rotation').textContent : on ? '暂停自动调参及到期回组' :
     bound ? '恢复自动调参和到期回组' : '先核对投产名单，再确认开启';
@@ -518,7 +523,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   $('scope-info').textContent = ready ? '当前名单 '+members.length+' 个账号 · 授权标识 '+(tuning.key_ref || '—') : '';
   $('scope-members').textContent = ready && members.length ? '#'+members.join('、#') : '';
   $('rule-notice').textContent = ready ? ruleNotice(draft) : '';
-  $('tuning-foot').hidden = !mode && $('tuning-zone').hidden && link.hidden && preview.hidden && details.hidden;
+  $('tuning-foot').hidden = !mode && $('tuning-zone').hidden && link.hidden && recoveryOnly.hidden && preview.hidden && details.hidden;
   $('scope-options').hidden = !scopePreview;
   const ids = scopePreview?.eligible || [], excluded = scopePreview?.excluded || [];
   $('scope-eligible').textContent = scopePreview ? '符合条件 '+ids.length+' 个'+(ids.length ? ' · #'+ids.join('、#') : '') : '';
@@ -547,6 +552,12 @@ for (const name of ruleNames) {
     }
   };
 }
+$('recovery-only').onclick = () => {
+  const t = state.tuning;
+  if (controlBusy || !t?.can_control || $('recovery-only').disabled) return;
+  return postTuning('rules', {...scopeFields(t), members:t.members,
+    rules:{ttft:false,tps:false,breaker:false}}, t);
+};
 function previewTuningScope() {
   const t = state.tuning;
   if (controlBusy || !t?.can_control || $('scope-preview').disabled) return;
@@ -637,7 +648,8 @@ function recoveryRow(row) {
   const identity = text(row.account_name)+'<small>#'+esc(row.account_id)+
     (row.original_group ? ' · 原分组 '+esc(row.original_group) : '')+'</small>';
   const stamp = value => beijingTime(value).replace(' ','<br>');
-  const mode = row.manual ? '手动恢复'+(row.actor ? '<small>'+esc(row.actor)+'</small>' : '') : '自动恢复';
+  const mode = (row.external ? '主站已回组 · 回读确认' : row.manual ? '手动恢复' : '自动恢复')+
+    (row.actor && (row.manual || row.external) ? '<small>'+esc(row.actor)+'</small>' : '');
   return '<tr><td>'+identity+'</td><td><span class="rest-kind'+(tps?' tps':'')+'">'+(tps?'TPS 低速':'503 过载')+
     '</span></td><td>'+stamp(row.rest_started_at)+'</td><td>'+stamp(row.scheduled_return)+
     '</td><td class="rest-done">'+stamp(row.verified_at)+'</td><td>'+mode+'</td></tr>';
@@ -661,7 +673,9 @@ function showRests(result) {
   const rows = result.rests || [];
   const paused = result.paused || state.tuning?.running === false;
   const count = rows.filter(row => row.until).length;
-  $('rest-summary').textContent = (rows.length ? '已静置 '+count+' 个 · 待移组 '+(rows.length-count)+' 个 · 北京时间。' :
+  const overdue = rows.filter(row => Number.isFinite(row.until) && row.until <= result.now).length;
+  $('rest-summary').textContent = (rows.length ? '已静置 '+count+' 个'+(overdue ? '（到期未确认 '+overdue+' 个）' : '')+
+    ' · 待移组 '+(rows.length-count)+' 个 · 北京时间。' :
     '当前没有可见的静置记录。')+(paused ? ' 全局暂停中，自动移组和到期回组均暂停。' :
     ' 确认移组后开始计时，TPS 低速静置 10 分钟，503 过载静置 72 小时，到期核对并恢复原组。');
   $('rest-list').innerHTML = rows.map(row=>restRow(row,result.now,paused)).join('');

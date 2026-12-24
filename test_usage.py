@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import unittest
 from unittest.mock import Mock, patch
@@ -163,6 +163,128 @@ class UsageTests(unittest.TestCase):
                      {"items": [{"created_at": "bad"}]}, {"items": [], "page": 2}):
             with self.subTest(page=page), patch.object(client, "get", return_value=page), self.assertRaises(app.APIError):
                 client.usage_window(now - timedelta(hours=1), now, self.fail)
+
+    def test_incomplete_usage_pages_keep_the_last_sync_and_recover(self):
+        end = datetime.now(timezone.utc)
+        for invalid, pages in (([[1], [2, 3]], [1, 1]), ([[], [2, 3]], [1, 1]),
+                               ([[1, 2], [2]], [1, 2, 1, 2]), ([[1, 2], []], [1, 2, 1, 2])):
+            with self.subTest(invalid=invalid):
+                store = app.Store()
+                store.usage_history_done = True
+                store.usage_history_before = end - timedelta(hours=25)
+                store.value["usage_history"]["state"] = "ok"
+                cursor = (end - timedelta(seconds=60)).timestamp()
+                store.source_cursors["usage"] = cursor
+                store.value["sources"]["usage"] = {"state": "ok", "updated_at": end.isoformat()}
+
+                def row(aid):
+                    return dict(id=aid, created_at=(end - timedelta(seconds=aid)).isoformat(),
+                                model="fixture", total_cost=1, actual_cost=1, **dict.fromkeys(usage.TOKENS, 0))
+
+                previous = [app.normalize_usage(row(1))]
+                store.value["usage_logs"] = previous
+                calls = []
+                batches = invalid
+
+                def read(path, query):
+                    number = int(query["page"])
+                    calls.append(number)
+                    return dict(page=number, pages=2, page_size=2, total=3,
+                                items=[row(aid) for aid in batches[number - 1]])
+
+                with (patch.object(app, "BASE_URL", "https://example.invalid"),
+                      patch.object(app.Client, "get", side_effect=read)):
+                    store._sync_usage()
+                    self.assertEqual(calls, pages)
+                    self.assertIs(store.value["usage_logs"], previous)
+                    self.assertEqual(store.source_cursors["usage"], cursor)
+                    self.assertEqual(store.value["sources"]["usage"]["updated_at"], end.isoformat())
+                    self.assertEqual(store.value["sources"]["usage"]["state"], "error")
+                    with self.assertRaises(usage.Unavailable):
+                        usage.report({"range": ["24h"]}, store, self.fail)
+                    with patch.object(app, "store", store), patch.object(app.account_policy, "assess") as assess:
+                        self.assertEqual(app.policy_scores({"1": {"since": cursor - 3600}}, 4, end.timestamp()), {})
+                        assess.assert_not_called()
+                    batches = [[1, 2], [3]]
+                    store._sync_usage()
+                self.assertGreater(store.source_cursors["usage"], cursor)
+                summary = usage.report({"range": ["24h"]}, store, self.fail)["summary"]
+                self.assertEqual((summary["requests"], summary["actual_cost"]), (3, 3))
+
+    def test_usage_retry_restarts_the_window_without_leaking_staged_rows(self):
+        end = datetime.now(timezone.utc)
+        self.store.usage_history_done = True
+        self.store.usage_history_before = end - timedelta(hours=25)
+        batches = [[8, 9], [9], [1, 2], [3]]
+        calls = []
+
+        def read(path, query):
+            calls.append(query)
+            return dict(page=int(query["page"]), pages=2, page_size=2,
+                        items=[dict(id=aid, created_at=(end - timedelta(seconds=aid)).isoformat())
+                               for aid in batches.pop(0)])
+
+        with (patch.object(app, "BASE_URL", "https://example.invalid"),
+              patch.object(app.Client, "get", side_effect=read)):
+            self.store._sync_usage()
+        self.assertEqual(calls[:2], calls[2:])
+        self.assertEqual(self.store.value["sources"]["usage"]["state"], "ok")
+        self.assertEqual([record["id"] for record in self.store.value["usage_logs"]], [1, 2, 3])
+
+    def test_incomplete_usage_backfill_keeps_its_boundary(self):
+        before = datetime.now(timezone.utc) - timedelta(hours=2)
+        self.store.usage_history_before = before
+        good = dict(page=1, pages=1, page_size=2, items=[])
+        bad = dict(page=1, pages=2, page_size=2, items=[])
+        with (patch.object(app, "BASE_URL", "https://example.invalid"),
+              patch.object(app.Client, "get", side_effect=[good, bad, bad])):
+            self.store._sync_usage()
+        self.assertEqual(self.store.usage_history_before, before)
+        self.assertEqual(self.store.value["usage_history"]["state"], "error")
+        self.assertEqual(self.store.value["sources"]["usage"]["state"], "ok")
+        self.assertEqual(self.store.value["usage_logs"], [])
+        with self.assertRaises(usage.Unavailable):
+            usage.report({"range": ["24h"]}, self.store, self.fail)
+        with (patch.object(app, "BASE_URL", "https://example.invalid"),
+              patch.object(app.Client, "get", side_effect=[good, good])):
+            self.store._sync_usage()
+        self.assertEqual(self.store.usage_history_before, before - timedelta(hours=6))
+
+    def test_approximate_usage_pages_include_all_ties_at_the_lower_bound(self):
+        start = datetime(2026, 12, 24, 12, tzinfo=timezone.utc)
+        end = start + timedelta(hours=1)
+        rows = [{"id": aid, "created_at": (start + timedelta(seconds=seconds)).isoformat()}
+                for aid, seconds in enumerate((3600, 1800, 0, 0, -1, -2), 1)]
+        pages = [dict(page=number, pages=number + 1, page_size=2, total=total, items=batch)
+                 for number, total, batch in ((1, 3, rows[:2]), (2, 5, rows[2:4]), (3, 9, rows[4:]))]
+        client = app.Client("https://example.invalid", "")
+        found = []
+        with patch.object(client, "get", side_effect=pages) as read:
+            client.usage_window(start, end, found.extend)
+        self.assertEqual([row["id"] for row in found], [2, 3, 4])
+        self.assertEqual(read.call_count, 3)
+        # The estimate may differ from the number of returned rows even on the terminal page.
+        for items in ([], [rows[1]]):
+            final = dict(page=1, pages=1, page_size=2, total=2, items=items)
+            found.clear()
+            with patch.object(client, "get", return_value=final) as read:
+                client.usage_window(start, end, found.extend)
+            self.assertEqual(found, items)
+            self.assertEqual(read.call_count, 1)
+
+    def test_usage_pagination_rejects_order_changes_and_respects_the_page_limit(self):
+        end = datetime.now(timezone.utc)
+        rows = [dict(id=aid, created_at=(end - timedelta(seconds=aid)).isoformat()) for aid in (1, 2)]
+        client = app.Client("https://example.invalid", "")
+        start = end - timedelta(hours=1)
+        with patch.object(client, "get", return_value={"items": rows[::-1]}):
+            with self.assertRaises(app.UsagePaginationError):
+                client.usage_window(start, end, self.fail)
+        with (patch.object(app, "MAX_API_PAGES", 1),
+              patch.object(client, "get", return_value={"items": rows, "page_size": 2, "pages": 2}) as read):
+            with self.assertRaises(app.HistoryPageLimit):
+                client.usage_window(start, end, lambda page: None)
+            self.assertEqual(read.call_count, 1)
 
     def test_unavailable_and_duplicate_trends_keep_cards_without_false_zeros(self):
         point = dict(date="2028-03-01", total_tokens=20, cost=5.5, requests=2, actual_cost=6,

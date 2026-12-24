@@ -852,9 +852,10 @@ def _label(value):
 class _DailyOverloadReader:
     """Pace the success and failure collectors against the same upstream quota."""
 
-    def __init__(self, opener, base, key, *, cancel=None):
+    def __init__(self, opener, base, key, *, cancel=None, checkpoint=None):
         self.opener, self.base, self.key = opener, base, key
         self.cancel = cancel
+        self.checkpoint = checkpoint
         self.deadline = time.monotonic() + OVERLOAD_STATS_TIMEOUT
         self.next_request = 0.0
         self.lock = threading.Lock()
@@ -863,6 +864,7 @@ class _DailyOverloadReader:
         while True:
             if self.cancel is not None and self.cancel.is_set():
                 raise InterruptedError('调参开关已变化，停止采样')
+            until_checkpoint = self.checkpoint() if self.checkpoint is not None else float('inf')
             with self.lock:
                 now = time.monotonic()
                 if max(now, self.next_request) >= self.deadline:
@@ -872,10 +874,12 @@ class _DailyOverloadReader:
                     resume = _admin_read_meter.reserve_background()
                     if resume is None:
                         self.next_request = now + 0.6
+                        # The socket timeout bounds a blocked I/O, not the whole HTTP exchange.
                         return min(25, self.deadline - now)
                     if resume >= self.deadline:
                         raise TimeoutError('管理接口共享读取预算已用完')
                     delay = resume - now
+            delay = min(delay, until_checkpoint)
             if self.cancel is None:
                 time.sleep(delay)
             else:
@@ -914,7 +918,8 @@ class _DailyOverloadReader:
                         raise
                 if retries == 2:
                     raise
-                time.sleep(min(2 ** retries, max(0, self.deadline - time.monotonic())))
+                with self.lock:
+                    self.next_request = max(self.next_request, time.monotonic() + 2 ** retries)
                 retries += 1
 
 
@@ -1012,6 +1017,10 @@ def _breaker_message(value):
     return isinstance(message, str) and message.strip() == BREAKER_MESSAGE
 
 
+class TruncatedAttempts(ValueError):
+    """An earlier attempt may have belonged to any account in the sampled scope."""
+
+
 def _failed_attempts(detail, start, end, *, for_breaker=False):
     """Extract only attributable attempts; gateway status is not the upstream status."""
     events = detail.get('upstream_errors')
@@ -1046,7 +1055,7 @@ def _failed_attempts(detail, start, end, *, for_breaker=False):
         event_ms = int(event.get('at_unix_ms') or 0)
         stamp = event_ms / 1000 if event_ms else observed
         if event.get('dropped_earlier_attempts') and stamp >= start:
-            raise ValueError('上游尝试详情已截断')
+            raise TruncatedAttempts('上游尝试详情已截断')
         account = int(event.get('account_id') or 0)
         status = int(event.get('upstream_status_code') or 0)
         if account <= 0 or not start <= stamp < end:
