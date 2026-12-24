@@ -104,12 +104,12 @@ function changeRange(next, label) {
   load();
 }
 
-function members(mode, ids) {
+function members(mode, ids, directory = catalog) {
   const selected = new Set(ids);
   if (mode === 'all') return [];
-  if (mode === 'accounts') return catalog.accounts.filter(a => selected.has(a.id));
-  const unique = new Set(catalog.groups.filter(g => selected.has(g.id)).flatMap(g => g.members));
-  return catalog.accounts.filter(a => unique.has(a.id));
+  if (mode === 'accounts') return directory.accounts.filter(a => selected.has(a.id));
+  const unique = new Set(directory.groups.filter(g => selected.has(g.id)).flatMap(g => g.members));
+  return directory.accounts.filter(a => unique.has(a.id));
 }
 
 async function renderChoices() {
@@ -208,6 +208,7 @@ async function load() {
   renderMetrics(null);
   try {
     let result;
+    const {mode, ids} = scope;
     if (scope.mode !== 'all') {
       const updated = await get('/api/usage/catalog', request.signal);
       if (request.signal.aborted) return;
@@ -233,6 +234,17 @@ async function load() {
         query.set('account_id', account.id);
         const data = await get('/api/usage?' + query, request.signal);
         reports.push({...data, account});
+      }
+      if (mode === 'groups' || accounts.length > 1) {
+        const updated = await get('/api/usage/catalog', request.signal);
+        if (request.signal.aborted) return;
+        const available = new Set(updated[mode].map(row => row.id));
+        const used = new Set(accounts.map(account => account.id));
+        const latest = members(mode, ids, updated);
+        if (ids.some(id => !available.has(id)) || latest.length !== used.size || latest.some(account => !used.has(account.id))) {
+          throw new Error('查询期间账号或分组成员已变化，请刷新后重新查询');
+        }
+        catalog = updated;
       }
       result = combine(reports);
     }

@@ -282,6 +282,36 @@ def checkpoint(tuner, state, aid, node, reason="", event=None):
     tuner.save(state, event=event)
 
 
+def resumed_sampling(node, now):
+    saved = fresh(now)
+    # Returning an old rest is not consent to start a new scheduling policy.
+    if node.get("policy") != POLICY:
+        saved["policy"] = "legacy"
+    return saved
+
+
+def record_external_return(tuner, state, backend, aid, node, groups, actor):
+    rest = node["rest"]
+    if rest.get("kind") not in RETURNABLE_RESTS or not rest.get("groups") or not set(rest["groups"]) <= groups:
+        return False
+    observed = backend.inspect(aid, groups)
+    if not observed or observed["groups"] != rest["groups"]:
+        return False
+    now = backend.now()
+    params = {key: observed[key] for key in ("priority", "concurrency")}
+    record = dict(kind="policy", action="return", external=True, at=now, verified_at=now,
+                  account_id=str(aid), original_group=rest["groups"][0], rest_kind=rest["kind"],
+                  scheduled_return=rest["until"], reason="主站已回原分组，Monitor 回读确认",
+                  previous=params, target=params)
+    if actor:
+        record["actor"] = actor
+    if rest.get("started_at"):
+        record["rest_started_at"] = rest["started_at"]
+    state["accounts"].setdefault(str(aid), {}).update(current=params, verified_at=now)
+    checkpoint(tuner, state, aid, resumed_sampling(node, now), record["reason"], (secrets.token_hex(16), record))
+    return True
+
+
 def settle(tuner, state, aid, node, now):
     intent = node["intent"]
     record = intent["event"]
@@ -297,10 +327,7 @@ def settle(tuner, state, aid, node, now):
         # Keep both confirmed timestamps even when the removal rolls out of the journal.
         if node["rest"].get("started_at"):
             record["rest_started_at"] = node["rest"]["started_at"]
-        saved = fresh(now)
-        # Returning an old rest is not consent to start a new scheduling policy.
-        if node.get("policy") != POLICY:
-            saved["policy"] = "legacy"
+        saved = resumed_sampling(node, now)
         if node["rest"]["kind"] == "verify":
             pilot = state["pilot"]
             pilot["checking"] = False
@@ -371,6 +398,8 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
     else:
         before = backend.inspect(aid, groups, resting)
     if before is None:
+        if resting and record_external_return(tuner, state, backend, aid, node, groups, restore_actor):
+            return ""
         return "授权、分组或调度状态变化"
     priority = before["priority"]
     action = "adjust"

@@ -61,6 +61,29 @@ test('an older response cannot replace a newly chosen range', async () => {
   assert.equal(run('shown'), 'recent');
 });
 
+test('calendar report does not publish an account total from an obsolete group roster', async () => {
+  const nodes = {};
+  context.document = {getElementById: id => nodes[id] ??= {setAttribute() {}, value:'hour'}};
+  const accounts = [{id:'1',name:'A'}, {id:'2',name:'B'}];
+  const requests = [];
+  let catalogReads = 0;
+  context.fetch = async url => {
+    requests.push(url);
+    const result = url === '/api/usage/catalog' ? {accounts, groups:[{
+      id:'3', members: ++catalogReads === 1 ? ['1','2'] : ['2'],
+    }]} : {start:'2026-12-24',end:'2026-12-24',trend:[],
+      summary:{requests:1,cost:1,actual_cost:1,account_cost:1,average_duration_ms:500}};
+    return {ok:true, json:async () => result};
+  };
+  run("scope={mode:'groups',ids:['3']}; range={range:'today'}; shown=null");
+  await run('load()');
+  assert.equal(requests.filter(path => path === '/api/usage/catalog').length, 2);
+  assert.equal(run('current'), null);
+  assert.equal(run('shown'), null);
+  assert.match(nodes.notice.textContent, /查询期间账号或分组成员已变化/);
+  run("scope={mode:'all',ids:[],title:'全部账号'}");
+});
+
 test('spreadsheet contains numeric cells and treats untrusted names as literal text', async () => {
   const bytes = Buffer.from(await run("workbook([['汇总',[['=1+1 & <test>', 100]]]])").arrayBuffer());
   assert.equal(bytes.readUInt32LE(0), 0x04034b50);

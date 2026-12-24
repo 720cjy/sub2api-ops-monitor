@@ -325,6 +325,10 @@ test('the home page opens today’s request logs and still switches tabs and dat
     /TPS 低速.*移组静置.*低速 3\/10.*采样截至 2026-12-09 00:17:32/);
   const restored = {...context.activeRest, manual:true, actor:'<operator>',rest_started_at:now/1000,
     scheduled_return:now/1000+600, verified_at:now/1000+36,original_group:19};
+  context.externalRest = {...restored, manual:false, external:true};
+  assert.match(vm.runInContext('recoveryRow(externalRest)', context), /主站已回组 · 回读确认.*&lt;operator&gt;/);
+  vm.runInContext('showRests({now:activeRest.until+1, rests:[activeRest], paused:true})',context);
+  assert.match(get('rest-summary').textContent, /到期未确认 1 个.*全局暂停/);
   const previousFetch = context.fetch;
   context.fetch = async url => {
     assert.equal(url, '/api/tuning/logs?page=1&kind=rest');

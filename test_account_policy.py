@@ -837,6 +837,32 @@ class Integration(unittest.TestCase):
         self.cycle(wait=1)
         self.assertEqual(self.writes[-1],{"group_ids":[19]})
 
+    def test_external_return_to_original_group_is_verified_without_another_write(self):
+        self.cycle(ev(self.tm+1))
+        rest = self.node()["rest"].copy()
+        self.rows[1]["group_ids"] = [19]
+        self.cycle(wait=72*H-1)
+        self.assertEqual(self.node()["rest"], rest)
+        self.assertEqual(self.cycle(wait=1), "")
+        self.assertNotIn("rest", self.node())
+        self.cycle()
+        self.assertEqual(self.writes, [{"group_ids":[]}])
+        _, result = self.tuner.rest_history(1, policy.RETURNABLE_RESTS)
+        row, = result["rows"]
+        self.assertIs(row["external"], True)
+        self.assertEqual((row["original_group"], row["scheduled_return"], row["rest_started_at"], row["verified_at"]),
+                         (19, rest["until"], rest["started_at"], rest["until"]))
+
+    def test_external_return_does_not_clear_rest_on_another_group_or_failed_readback(self):
+        self.cycle(ev(self.tm+1))
+        rest = self.node()["rest"].copy()
+        for fields in (dict(group_ids=[19,20]), dict(group_ids=[19], schedulable=False),
+                       dict(group_ids=[20], schedulable=True)):
+            self.rows[1].update(fields)
+            self.assertTrue(self.cycle(wait=72*H))
+            self.assertEqual(self.node()["rest"], rest)
+        self.assertEqual(self.writes, [{"group_ids":[]}])
+
     def test_unknown_removal_defers_and_rechecks(self):
         state=self.tuner.read()
         state["event_policy"]["2"]=dict(policy.fresh(self.tm),intent={"action":"remove"})
