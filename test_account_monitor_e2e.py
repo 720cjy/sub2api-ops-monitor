@@ -572,7 +572,22 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 with running_monitor(**config) as (base, _):
                     headers = account_write_headers(base)
                     url = base+"/api/accounts/21/manual-rest"
-                    snapshot = json.loads(fetch(url, headers=headers, data={"action":"inspect"})[2])
+                    # Service readiness and the manual-rest worker start independently.
+                    # Allow one polling interval plus startup jitter for the persisted rest to settle.
+                    deadline = time.monotonic() + 8
+                    while True:
+                        status, _, body = fetch(url, headers=headers, data={"action":"inspect"})
+                        if status == 409 and json.loads(body).get("error") == "账号操作正在核验，请稍后重新读取主站":
+                            # The recovery worker can hold the same operation lock.
+                            self.assertLess(time.monotonic(), deadline, body)
+                        else:
+                            self.assertEqual(status, 200, body)
+                            snapshot = json.loads(body)
+                            rest = snapshot["rest"]
+                            if (rest is None or rest["phase"] == "review"
+                                    or time.monotonic() >= deadline):
+                                break
+                        time.sleep(.1)
                     if externally_changed:
                         self.assertFalse(upstream.schedulable[21])
                         self.assertEqual(snapshot["rest"]["phase"], "review")
