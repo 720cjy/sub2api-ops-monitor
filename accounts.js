@@ -4,7 +4,15 @@ let accounts=[], updated="", warning="", cacheSampled="";
 let scheduleReadonlyReason = "";
 let cardReadonlyReason = "";
 let schedulingEnabled = false, canReviewCards = false;
+let sitePriorityEnabled = false, sitePriorityView = null;
+let timedRestEnabled = false, timedRestView = null;
 let tuningReviews = [], tuningReviewConflict = null, tuningReviewPending = false;
+const requestedGroups = new URL(location.href).searchParams.getAll('tuning_group');
+const requestedGroup = requestedGroups[0];
+let tuningGroupId = null, multipleGroups = false;
+function accountTuningURL(path) {
+  return requestedGroups.length ? path+'?tuning_group='+encodeURIComponent(requestedGroup) : path;
+}
 const schedulePending = new Set();
 const scheduleUncertain = scheduleClient.load();
 const scheduleRevisions = new Map();
@@ -28,6 +36,7 @@ const cardObserver = typeof IntersectionObserver === 'function' ? new Intersecti
   updateVisibleCardCounts();
 }) : null;
 let privateAccessPartial = false;
+let scheduleReviewAccounts = null;
 let verifiedPrivateAccounts = new Set();
 let verifiedScheduleAccounts = new Set();
 let overloadSampled = '', overloadPending = false, overloadEnabled = false;
@@ -516,6 +525,24 @@ const statusFilter = el('status-filter');
 const statuses = new Map(Array.from(statusFilter.options, option => [option.value, option.text]));
 const statusLinks = document.querySelectorAll('[data-status-jump]');
 const quickFilters = document.querySelectorAll('[data-quick-filter]');
+el('dashboard-nav').href = accountTuningURL('/');
+el('tuning-home').href = accountTuningURL('/')+'#tuning';
+el('account-tuning-group').onchange = () => {
+  const url = new URL(location.href);
+  url.searchParams.set('tuning_group', el('account-tuning-group').value);
+  location.assign(url.href);
+};
+
+function renderTuningGroup(snapshot) {
+  const groups = Array.isArray(snapshot.tuning_group_options) ? snapshot.tuning_group_options : [];
+  const select = el('account-tuning-group');
+  tuningGroupId = snapshot.tuning_group_id ?? null;
+  multipleGroups = groups.length > 1 || Boolean(requestedGroup);
+  el('account-tuning-choice').hidden = groups.length < 2;
+  select.innerHTML = groups.map(group => '<option value="'+esc(group.id)+'">'+esc(group.label)+' · #'+
+    esc(group.id)+'</option>').join('');
+  select.value = String(tuningGroupId ?? '');
+}
 
 // Take one time snapshot per render, independent of the hourly directory refresh.
 const expiryStates = new Map();
@@ -630,10 +657,15 @@ function markScheduleUnknown(account) {
   account.healthy = false;
 }
 
+function scheduleAccessDeferred(id) {
+  return !verifiedScheduleAccounts.has(id) &&
+    (scheduleReviewAccounts ? scheduleReviewAccounts.has(id) : privateAccessPartial);
+}
+
 function scheduleControl(account) {
   const uncertain = scheduleUncertain.get(account.id);
   if (!Number.isSafeInteger(account.id)) return '<small>调度状态未知</small>';
-  const needsAccess = schedulingEnabled && privateAccessPartial && !verifiedScheduleAccounts.has(account.id);
+  const needsAccess = schedulingEnabled && scheduleAccessDeferred(account.id);
   if (needsAccess || uncertain || typeof account.schedulable !== 'boolean') {
     if (!schedulingEnabled) return '<small>调度待核对</small>';
     const disabled = schedulePending.has(account.id) ? ' disabled aria-busy="true"' : '';
@@ -675,7 +707,7 @@ el('rows').addEventListener('click', async event => {
       (current.observed ? '开启' : '暂停')+'。确认已核对并解锁？')) return;
     body = {acknowledge_operation_id:current.serverId};
   } else if (!check) {
-    if (current || (privateAccessPartial && !verifiedScheduleAccounts.has(id)) || typeof previous !== 'boolean') return;
+    if (current || scheduleAccessDeferred(id) || typeof previous !== 'boolean') return;
     body = scheduleClient.change(id, previous);
     if (!body) return;
     request = body.operation_id;
@@ -700,8 +732,9 @@ el('rows').addEventListener('click', async event => {
       if (revision < seen) return;
       scheduleServerRevisions.set(id, revision);
     } else if (seen > startingRevision) return;
-    const holdNote = scheduleClient.tuningNote(result);
-    if (row.tuning && typeof result.tuning_hold === 'boolean') row.tuning.hold = result.tuning_hold;
+    // Scheduling is site-wide. Its receipt cannot tell which group still has a manual hold.
+    const holdNote = multipleGroups ? '' : scheduleClient.tuningNote(result);
+    if (!multipleGroups && row.tuning && typeof result.tuning_hold === 'boolean') row.tuning.hold = result.tuning_hold;
     if (result.outcome === 'pending' && result.id === id && /^[0-9a-f]{32}$/.test(result.operation_id)) {
       scheduleUncertain.set(id, {request:request || result.operation_id, serverId:result.operation_id,
         observed:result.observed_schedulable, canAcknowledge:check === 'read' && typeof result.observed_schedulable === 'boolean'});
@@ -718,6 +751,7 @@ el('rows').addEventListener('click', async event => {
         updateVisibleCardCounts();
       }
       scheduleNotice(id, (result.error || ('已确认账号「'+row.name+'」的调度'+(row.schedulable?'开启':'暂停')+'。'))+holdNote, !response.ok);
+      if (multipleGroups) await refreshAfterChange();
     } else if (!check && result.outcome === 'not_sent') {
       scheduleUncertain.delete(id);
       if (row.schedulable === null) Object.assign(row, initialState);
@@ -809,7 +843,7 @@ el('rows').addEventListener('click', async event => {
       row.schedulable !== true || schedulePending.has(id) || scheduleUncertain.has(id)) return;
   button.disabled = true;
   try {
-    const response = await fetch('/api/accounts/'+id+'/tuning/resume', {
+    const response = await fetch(accountTuningURL('/api/accounts/'+id+'/tuning/resume'), {
       method:'POST', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(30000),
       headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken}, body:'{}'
     });
@@ -819,8 +853,8 @@ el('rows').addEventListener('click', async event => {
     }
     const result = await response.json();
     if (!response.ok) throw Error(result.error || '未能恢复自动调参');
-    await refreshAccounts();
-    scheduleNotice(id, '已解除自动调参暂挂');
+    await refreshAfterChange();
+    if (schedulingEnabled) scheduleNotice(id, '已解除自动调参暂挂');
   } catch (error) {
     scheduleNotice(id, error.message || '暂时无法核对状态', true);
   } finally {
@@ -875,7 +909,7 @@ async function closeTuningReview(acceptConflict = false) {
       '和优先级 '+before.priority+' → '+after.priority+'。确认写入已结束？实际符合目标则接手记录，保持原值则暂挂，状态不符会阻止结案。' :
       '已在主站核对账号 '+ticket.account_id+' 的调参记录（并发/优先级 '+before.concurrency+'/'+before.priority+
       ' → '+after.concurrency+'/'+after.priority+'），并确认该写入已经结束？结案后此账号保持暂挂，其他账号继续评估。';
-  if (!confirm(message)) return;
+  if (!confirm((multipleGroups ? '分组 #'+tuningGroupId+' · ' : '')+message)) return;
   const payload = {account_id:ticket.account_id, operation_id:ticket.operation_id};
   if (acceptConflict) Object.assign(payload, {accept_parameter_conflict:true, observed_parameters:conflict.actual});
   tuningReviewPending = true;
@@ -883,7 +917,7 @@ async function closeTuningReview(acceptConflict = false) {
   renderTuningReview();
   const operator = currentOperator;
   try {
-    const response = await fetch('/api/tuning/close-review', {method:'POST', redirect:'manual', cache:'no-store',
+    const response = await fetch(accountTuningURL('/api/tuning/close-review'), {method:'POST', redirect:'manual', cache:'no-store',
       signal:AbortSignal.timeout(30000), headers:{'Content-Type':'application/json','X-Ops-Token':writeToken},
       body:JSON.stringify(payload)});
     if (loginExpired(response)) return discardSnapshot('访问已失效，请重新登录', true);
@@ -894,7 +928,7 @@ async function closeTuningReview(acceptConflict = false) {
       tuningReviewConflict = {ref:ticket.operation_id, group:observed.return_group, actual:observed.actual};
     }
     if (!response.ok) throw Error(result.error || '结案失败，请刷新核对');
-    await refreshAccounts();
+    await refreshAfterChange();
   } catch (error) {
     el('tuning-health').textContent = error.message || '暂时无法读取结案回执';
   } finally {
@@ -992,6 +1026,7 @@ function renderDetail(row) {
   const groupNames = (row.groups || []).join('、') || groupFallback(row);
   el('detail-content').innerHTML =
     '<div class="detail-name"><strong>'+esc(row.name)+'</strong>'+accountEmail(row)+'</div>'+
+    '<p><a href="/?account_id='+encodeURIComponent(row.id)+'">查看该账号的请求日志</a></p>'+
     '<dl class="detail-status">'+field('当前状态', accountStatus(row).label)+field('调度', schedule)+
       field('分组', groupNames)+field('代理', proxyLabel(row))+
       (row.proxy_name ? field('代理剩余', remaining(row)) : '')+'</dl>'+
@@ -1000,8 +1035,161 @@ function renderDetail(row) {
       '<dt>503 过载 · 今日</dt><dd>'+overloadRateCell(row)+'</dd>'+
       field('并发', current.concurrency)+field('优先级', current.priority)+
       field('账号到期', expiry(row)+(sectionFor(row)==='expired' ? ' · 已过期' : ''))+'</dl>'+
-    tuningSummary(row);
+    tuningSummary(row)+sitePriorityPanel(row.id)+timedRestPanel(row.id);
 }
+
+function sitePriorityPanel(id) {
+  if (!sitePriorityEnabled) return '';
+  const view = sitePriorityView?.id === id ? sitePriorityView : {};
+  const snapshot = view.snapshot;
+  const disabled = view.busy ? ' disabled' : '';
+  const button = (action, text) => '<button type="button" data-site-priority="'+action+'"'+disabled+'>'+text+'</button>';
+  return '<section aria-label="人工优先级"><strong>人工优先级</strong> '+
+    button('inspect', '读取主站')+
+    (!snapshot ? '' : '<p>当前 '+esc(snapshot.priority)+' · 分组 '+esc(snapshot.groups.join('、') || '无分组')+'</p>'+
+      (snapshot.operation_id ?
+        '<p>待核对目标 '+esc(snapshot.target_priority)+'</p>'+button('verify', '核对回执')+
+          ' '+button('acknowledge', '确认写入已结束') :
+        '<label>目标优先级 <input id="site-priority-value" type="number" min="0" max="2147483647" step="1" value="'+
+          esc(view.target ?? snapshot.priority)+'"'+disabled+'></label> '+button('change', '保存优先级')))+
+    '<p role="status">'+esc(view.message || '')+'</p></section>';
+}
+
+el('detail-content').addEventListener('input', event => {
+  if (event.target.id === 'site-priority-value' && sitePriorityView) sitePriorityView.target = event.target.value;
+});
+
+el('detail-content').addEventListener('click', async event => {
+  const action = event.target.closest('button[data-site-priority]')?.dataset.sitePriority;
+  if (!action || !sitePriorityEnabled || selectedAccount === null || sitePriorityView?.busy) return;
+  const id = selectedAccount;
+  const view = sitePriorityView?.id === id ? sitePriorityView : {id};
+  const snapshot = view.snapshot;
+  const payload = {action};
+  if (action === 'change') {
+    const input = el('site-priority-value');
+    payload.priority = input.valueAsNumber;
+    if (!snapshot || !input.checkValidity() || !Number.isInteger(payload.priority)) return input.reportValidity();
+    payload.ref = snapshot.ref;
+    if (!confirm('将账号 #'+id+' 的优先级从 '+snapshot.priority+' 改为 '+payload.priority+'？')) return;
+  } else if (action !== 'inspect') {
+    if (!snapshot?.operation_id) return;
+    payload.operation_id = snapshot.operation_id;
+    if (action === 'acknowledge') {
+      if (!confirm('是否已在主站确认写入已经结束？将以当前实际优先级结案，请勿重复提交原操作。')) return;
+      payload.ref = snapshot.ref;
+    }
+  }
+  const redraw = () => {
+    const row = accounts.find(account => account.id === id);
+    if (sitePriorityView === view && selectedAccount === id && row) renderDetail(row);
+  };
+  sitePriorityView = view;
+  view.busy = true;
+  view.message = '正在核对主站…';
+  redraw();
+  try {
+    const response = await fetch('/api/accounts/'+id+'/site-priority', {method:'POST', cache:'no-store',
+      redirect:'manual', signal:AbortSignal.timeout(45000),
+      headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken}, body:JSON.stringify(payload)});
+    if (loginExpired(response)) return discardSnapshot('访问已失效，请重新登录后刷新', true);
+    const reply = await response.json();
+    view.snapshot = response.ok && action === 'inspect' && reply.ref && Array.isArray(reply.groups) ? reply : null;
+    view.target = undefined;
+    view.message = reply.error || (action === 'inspect' ? '已读回主站状态' :
+      '主站已核对'+(Number.isInteger(reply.priority) ? '，当前优先级 '+reply.priority : '')+'，请重新读取后再操作');
+    if (response.ok && action !== 'inspect') await refreshAfterChange();
+  } catch {
+    view.snapshot = null;
+    view.message = '请求结果未确认，请重新读取主站及待核对回执';
+  } finally {
+    view.busy = false;
+    redraw();
+  }
+});
+
+function timedRestPanel(id) {
+  if (!timedRestEnabled) return '';
+  const view = timedRestView?.id === id ? timedRestView : {};
+  const snapshot = view.snapshot;
+  const disabled = view.busy ? ' disabled' : '';
+  const button = (action, text) => '<button type="button" data-timed-rest="'+action+'"'+disabled+'>'+text+'</button>';
+  let controls = '';
+  if (snapshot?.rest) {
+    const rest = snapshot.rest;
+    const label = {resting:'等待恢复', pausing:'暂停待核对', resuming:'恢复待核对', review:'账号状态已变化'}[rest.phase];
+    controls = '<p>'+esc(label)+(rest.group_id ? ' · 分组 #'+esc(rest.group_id) : '')+
+      ' · '+esc(new Date(rest.until * 1000).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai'}))+
+      ' 北京时间 · '+esc(rest.reason)+'</p>'+
+      (rest.phase === 'resting' ? button('restore', '提前恢复接单')+' ' : '')+button('close', '核对并结案');
+  } else if (snapshot?.schedulable) {
+    controls = '<label>分钟 <input id="timed-rest-minutes" type="number" min="1" max="1440" required value="'+
+      esc(view.minutes ?? 30)+'"'+disabled+'></label> '+
+      '<label>原因 <input id="timed-rest-reason" type="text" maxlength="120" required value="'+esc(view.reason ?? '')+
+      '"'+disabled+'></label> '+button('start', '开始停调');
+  }
+  return '<section aria-label="定时停调"><strong>定时停调</strong> '+button('inspect', '读取主站')+
+    (snapshot ? '<p>影响该账号所有接单'+
+      (snapshot.groups.length ? ' · 分组 '+esc(snapshot.groups.join('、')) : ' · 无分组')+
+      '</p>'+controls : '')+'<p role="status">'+esc(view.message || '')+'</p></section>';
+}
+
+el('detail-content').addEventListener('input', event => {
+  if (!timedRestView) return;
+  if (event.target.id === 'timed-rest-minutes') timedRestView.minutes = event.target.value;
+  if (event.target.id === 'timed-rest-reason') timedRestView.reason = event.target.value;
+});
+
+el('detail-content').addEventListener('click', async event => {
+  const action = event.target.closest('button[data-timed-rest]')?.dataset.timedRest;
+  if (!action || !timedRestEnabled || selectedAccount === null || timedRestView?.busy) return;
+  const id = selectedAccount;
+  const view = timedRestView?.id === id ? timedRestView : {id};
+  const snapshot = view.snapshot;
+  const payload = {action};
+  if (action !== 'inspect') {
+    if (!snapshot?.ref) return;
+    payload.ref = snapshot.ref;
+    if (action === 'start') {
+      const minutes = el('timed-rest-minutes'), reason = el('timed-rest-reason');
+      if (!minutes.reportValidity() || !reason.reportValidity()) return;
+      payload.minutes = minutes.valueAsNumber;
+      payload.reason = reason.value.trim();
+      if (!payload.reason) return;
+      if (!confirm('暂停账号 #'+id+' 在全部分组接单 '+payload.minutes+' 分钟？')) return;
+    } else if (action === 'restore' && !confirm('现在恢复账号 #'+id+' 接单？')) return;
+    else if (action === 'close' && !confirm('确认已在主站核对本次写入结束？结案会取消自动恢复，保留主站当前状态。')) return;
+  }
+  const redraw = () => {
+    const row = accounts.find(account => account.id === id);
+    if (timedRestView === view && selectedAccount === id && row) renderDetail(row);
+  };
+  timedRestView = view;
+  view.busy = true;
+  view.message = '正在核对主站…';
+  redraw();
+  try {
+    const response = await fetch('/api/accounts/'+id+'/manual-rest', {method:'POST', cache:'no-store',
+      redirect:'manual', signal:AbortSignal.timeout(45000),
+      headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken}, body:JSON.stringify(payload)});
+    if (loginExpired(response)) return discardSnapshot('访问已失效，请重新登录后刷新', true);
+    const reply = await response.json();
+    view.snapshot = response.ok && action === 'inspect' && reply.ref && Array.isArray(reply.groups) ? reply : null;
+    view.message = reply.error || ({resting:'已暂停接单，等待到期恢复', restored:'已恢复接单',
+      closed:'已核对结案'}[reply.outcome] ?? '已读回主站状态');
+    if (response.ok && action !== 'inspect') {
+      // The account may move to a collapsed section once its scheduling flag changes.
+      if (timedRestView === view) scheduleNotice(id, '账号 #'+id+' · '+view.message);
+      await refreshAfterChange();
+    }
+  } catch {
+    view.snapshot = null;
+    view.message = '结果未确认，请重新读取主站和我的停调记录';
+  } finally {
+    view.busy = false;
+    redraw();
+  }
+});
 
 function detailTrigger() {
   return el('rows').querySelector('[data-view-account="'+selectedAccount+'"]');
@@ -1011,6 +1199,8 @@ function closeDetail(restoreFocus = false) {
   if (selectedAccount === null) return;
   const trigger = detailTrigger();
   selectedAccount = null;
+  sitePriorityView = null;
+  timedRestView = null;
   trigger?.setAttribute('aria-expanded','false');
   if (detail.open) detail.close();
   el('detail-content').replaceChildren();
@@ -1196,6 +1386,11 @@ function readStatus() {
 }
 
 for (const link of statusLinks) {
+  if (requestedGroup) {
+    const target = new URL(link.href);
+    target.searchParams.set('tuning_group', requestedGroup);
+    link.href = target.href;
+  }
   link.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -1245,7 +1440,18 @@ function refreshAccounts(force = false, polling = false) {
   return inFlightRead;
 }
 
+async function refreshAfterChange() {
+  // A read started before the write can still return the old ticket or hold.
+  if (inFlightRead) await inFlightRead;
+  if (!loginRequired) await refreshAccounts();
+}
+
 function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, forceCardRead = false) {
+  if (requestedGroup && String(snapshot.tuning_group_id) !== requestedGroup) {
+    discardSnapshot('调参分组与所选分组不匹配，请返回账号首页重新选择');
+    nextRefresh = Date.now() + retryInterval;
+    return;
+  }
   const sampled = Date.parse(snapshot.updated_at);
   if (!Array.isArray(snapshot.accounts) || !Number.isFinite(sampled)) throw Error('账号快照格式异常');
   const now = Date.now();
@@ -1264,7 +1470,12 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   }
   currentOperator = snapshot.current_operator;
   schedulingEnabled = snapshot.scheduling_enabled === true;
+  sitePriorityEnabled = snapshot.manual_priority_enabled === true;
+  if (!sitePriorityEnabled) sitePriorityView = null;
+  timedRestEnabled = snapshot.manual_rest_enabled === true;
+  if (!timedRestEnabled) timedRestView = null;
   scheduleReadonlyReason = snapshot.scheduling_readonly_reason || snapshot.schedule_store_error || '';
+  renderTuningGroup(snapshot);
   showTuningControls(snapshot.tuning_health, snapshot.tuning_review, snapshot.tuning_reviews);
   const previouslyAuthorized = canReviewCards;
   canReviewCards = (snapshot.reset_card_receipts_enabled ?? snapshot.reset_cards_enabled) === true;
@@ -1278,6 +1489,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   access.hidden = false;
   if (previouslyAuthorized && !canReviewCards) cardLookups.clear();
   privateAccessPartial = snapshot.private_access_partial === true;
+  scheduleReviewAccounts = Array.isArray(snapshot.schedule_review_accounts) ? new Set(snapshot.schedule_review_accounts) : null;
   verifiedPrivateAccounts = new Set(snapshot.verified_private_accounts || []);
   // A later detail read verifies scheduling; it does not deliver a card receipt.
   verifiedScheduleAccounts = new Set(verifiedPrivateAccounts);
@@ -1286,7 +1498,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   const visible = new Set(accounts.map(row => row.id));
   const notice = el('schedule-notice');
   const noticeAccount = Number(notice.dataset.account);
-  if (!schedulingEnabled || !visible.has(noticeAccount) || (privateAccessPartial && !verifiedScheduleAccounts.has(noticeAccount))) {
+  if (!schedulingEnabled || !visible.has(noticeAccount) || scheduleAccessDeferred(noticeAccount)) {
     notice.hidden = true;
     notice.textContent = '';
   }
@@ -1294,7 +1506,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
     if (!schedulingEnabled || !visible.has(id)) {
       scheduleUncertain.delete(id);
       scheduleRevisions.delete(id);
-    } else if (privateAccessPartial && !verifiedScheduleAccounts.has(id)) {
+    } else if (scheduleAccessDeferred(id)) {
       scheduleUncertain.set(id, {request:state.request});
     }
   }
@@ -1306,7 +1518,7 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
     const seen = scheduleServerRevisions.get(row.id) || 0;
     const revision = row.schedule_revision || 0;
     const stale = (revision && revision < seen) || (revision <= seen && scheduleRevisions.get(row.id) > readRevision);
-    if (previous && schedulingEnabled && (!privateAccessPartial || verifiedScheduleAccounts.has(row.id)) && stale) {
+    if (previous && schedulingEnabled && !scheduleAccessDeferred(row.id) && stale) {
       for (const key of ['schedulable','status','status_category','healthy']) row[key] = previous[key];
     } else {
       if (revision > seen) scheduleServerRevisions.set(row.id, revision);
@@ -1380,6 +1592,7 @@ function discardSnapshot(message, forgetAccess = false) {
   closeDetail();
   overviewKey = null;
   el('account-overview').replaceChildren();
+  renderTuningGroup({});
   showTuningControls(null, null);
   if (forgetAccess) {
     loginRequired = true;
@@ -1401,6 +1614,10 @@ function discardSnapshot(message, forgetAccess = false) {
   overloadPending = false;
   overloadEnabled = false;
   schedulingEnabled = false;
+  sitePriorityEnabled = false;
+  sitePriorityView = null;
+  timedRestEnabled = false;
+  timedRestView = null;
   canReviewCards = false;
   cardReadonlyReason = '';
   el('action-access').textContent = '';
@@ -1441,7 +1658,10 @@ async function readAccounts(force, polling) {
   const refresh = el('refresh');
   refresh.disabled = true;
   try {
-    const url = force ? '/api/accounts/refresh' : '/api/accounts';
+    if (requestedGroups.length && (requestedGroups.length !== 1 || !/^[1-9][0-9]{0,17}$/.test(requestedGroup))) {
+      throw Error('调参分组无效，请返回账号首页重新选择');
+    }
+    const url = accountTuningURL(force ? '/api/accounts/refresh' : '/api/accounts');
     const options = {cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(90000)};
     if (force) {
       options.method = 'POST';

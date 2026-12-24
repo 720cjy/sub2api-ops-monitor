@@ -13,6 +13,7 @@ const delay = () => { let resolve; const promise = new Promise(r => { resolve = 
 
 async function page(onRequest, storage = new Map(), clock = {}) {
   const elements = new Map(), listeners = [], requests = [], prompts = [];
+  const detailListeners = [];
   const row = () => ({...status(true), name:'测试账号', groups:[]});
   const snapshot = () => ({accounts:[row()], updated_at:new Date().toISOString(), scheduling_enabled:true});
   function element(id) {
@@ -22,16 +23,18 @@ async function page(onRequest, storage = new Map(), clock = {}) {
       close() { this.open = false; },
       addEventListener(type, fn) {
         if (id === 'rows' && type === 'click') listeners.push(fn);
+        if (id === 'detail-content' && type === 'click') detailListeners.push(fn);
         if (id === 'account-overview' && type === 'click') this.click = fn;
       }});
     return elements.get(id);
   }
   const context = vm.createContext({
-    document:{getElementById:element, querySelectorAll:() => [], querySelector:() => ({content:'page-token'}),
+    document:{getElementById:element, querySelectorAll:key => key === '[data-status-jump]' ? clock.statusLinks || [] : [],
+      querySelector:() => ({content:'page-token'}),
       addEventListener(type, fn) { if (type === 'visibilitychange') clock.onVisibility = fn; },
       hidden:clock.hidden ?? true}, window:{addEventListener() {},
       matchMedia:() => ({matches:clock.compact || false, addEventListener() {}})},
-    history:{replaceState() {}}, location:{href:'https://test.invalid/accounts'},
+    history:{replaceState() {}}, location:{href:clock.href || 'https://test.invalid/accounts', assign:clock.assign},
     crypto:webcrypto, sessionStorage:{getItem:k => storage.get(k), setItem:(k,v) => storage.set(k,v)},
     Option:class {}, URL, AbortSignal, Date:clock.Date || Date,
     setTimeout:clock.setTimeout || (() => {}), clearTimeout:clock.clearTimeout || (() => {}),
@@ -73,11 +76,154 @@ async function page(onRequest, storage = new Map(), clock = {}) {
     for (const listener of listeners) await listener(event);
   }
   return {click, fold, viewAccount, cardQuery, resume, html, requests, prompts, element,
+    async detailAction(attribute, action) {
+      const target = {closest:s => s === 'button[data-'+attribute+']' ?
+        {dataset:{[attribute === 'timed-rest' ? 'timedRest' : 'sitePriority']:action}} : null};
+      for (const listener of detailListeners) await listener({target});
+    },
     setHidden(hidden) { context.document.hidden = hidden; clock.onVisibility(); },
     meta:() => element('meta').textContent,
     nextDelay:() => vm.runInContext('nextRefresh - Date.now()', context),
     refresh:() => vm.runInContext('refreshAccounts()', context)};
 }
+
+test('extra-group review, resume and refresh stay scoped while the account switch stays site-wide', async () => {
+  const scope = '?tuning_group=20';
+  const link = {href:'https://test.invalid/accounts?status=error#account-list', dataset:{statusJump:'error'},
+    addEventListener(){}, removeAttribute(){}, setAttribute(){}};
+  let assigned, hold = true, scheduled = false;
+  const review = {account_id:21, operation_id:'c'.repeat(32), phase:'policy', action:'adjust',
+    before:{priority:1, concurrency:4}, after:{priority:2, concurrency:4}};
+  let reviews = [review];
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts'+scope || url === '/api/accounts/refresh'+scope) {
+      return Response.json({accounts:[{...status(scheduled), name:'Fixture', groups:[],
+          tuning:{can_resume:true,hold}}], updated_at:new Date().toISOString(),
+        scheduling_enabled:true,tuning_reviews:reviews,tuning_group_id:20,
+        tuning_group_options:[{id:19,label:'A'},{id:20,label:'<B>'}]});
+    }
+    if (url === path) {
+      scheduled = true;
+      return Response.json({...status(true),outcome:'confirmed',tuning_hold:false,tuning_resumed:true});
+    }
+    if (url === '/api/tuning/close-review'+scope) {
+      reviews = [];
+      return Response.json({closed:true});
+    }
+    if (url === '/api/accounts/21/tuning/resume'+scope) {
+      hold = false;
+      return Response.json({resumed:true});
+    }
+    throw Error('unexpected path '+url);
+  }, new Map(), {href:'https://test.invalid/accounts?status=error&tuning_group=20',
+    statusLinks:[link], assign:href => { assigned = new URL(href); }});
+  assert.equal(ui.requests[0].url, '/api/accounts'+scope);
+  assert.equal(new URL(link.href).searchParams.get('tuning_group'), '20');
+  const select = ui.element('account-tuning-group');
+  assert.equal(select.value,'20');
+  assert.match(select.innerHTML,/&lt;B&gt;/);
+  assert.equal(ui.element('tuning-home').href,'/?tuning_group=20#tuning');
+  await ui.element('refresh').onclick();
+  assert.equal(ui.requests.at(-1).url,'/api/accounts/refresh'+scope);
+  await ui.element('tuning-review').onclick();
+  assert.equal(ui.element('tuning-review').hidden,true);
+  assert.match(ui.prompts[0], /分组 #20/);
+  await ui.click();
+  assert.equal(ui.requests.at(-1).url,'/api/accounts'+scope);
+  assert.doesNotMatch(ui.element('schedule-notice').textContent, /已解除自动调参暂挂/);
+  assert.match(ui.html(), /data-tuning-resume="21"/);
+  await ui.resume();
+  assert.doesNotMatch(ui.html(), /data-tuning-resume="21"/);
+  assert.deepEqual(ui.requests.filter(r=>r.method==='POST').map(r=>r.url),[
+    '/api/accounts/refresh'+scope, '/api/tuning/close-review'+scope, path, '/api/accounts/21/tuning/resume'+scope]);
+  select.value='19';
+  select.onchange();
+  assert.equal(assigned.searchParams.get('tuning_group'),'19');
+  assert.equal(assigned.searchParams.get('status'),'error');
+});
+
+test('a response for a different tuning group clears the previous review and held account', async () => {
+  let group = 20;
+  const ui = await page(() => Response.json({accounts:[{...status(true), name:'Fixture', groups:[],
+    tuning:{can_resume:true,hold:true}}],updated_at:new Date().toISOString(),scheduling_enabled:true,
+    tuning_group_id:group,tuning_reviews:[{account_id:21,operation_id:'a'.repeat(32)}]}),
+    new Map(), {href:'https://test.invalid/accounts?tuning_group=20'});
+  assert.equal(ui.element('tuning-review').hidden,false);
+  group=19;
+  await ui.refresh();
+  assert.equal(ui.element('tuning-review').hidden,true);
+  assert.doesNotMatch(ui.html(), /data-tuning-resume/);
+  assert.match(ui.meta(), /分组/);
+  assert.ok(ui.nextDelay()>10000);
+});
+
+test('an invalid group URL cannot default to another profile or poll continuously', async () => {
+  for(const search of ['?tuning_group=', '?tuning_group=19&tuning_group=20', '?tuning_group=-1']) {
+    const ui = await page(() => null, new Map(), {href:'https://test.invalid/accounts'+search});
+    assert.equal(ui.requests.length,0);
+    assert.match(ui.meta(), /分组/);
+    assert.ok(ui.nextDelay()>10000);
+  }
+});
+
+test('an older account poll cannot reinstate the reviewed ticket for an extra group', async () => {
+  const scope='?tuning_group=20';
+  const review = {account_id:21, operation_id:'c'.repeat(32), phase:'policy', action:'adjust',
+    before:{priority:1, concurrency:4}, after:{priority:2, concurrency:4}};
+  const response = reviews => Response.json({accounts:[],updated_at:new Date().toISOString(),
+    scheduling_enabled:true,tuning_group_id:20,tuning_reviews:reviews});
+  const old = delay();
+  let reads=0;
+  const ui = await page(url => {
+    if (url === '/api/accounts'+scope) return ++reads === 2 ? old.promise : response(reads===1 ? [review] : []);
+    return Response.json({closed:true});
+  }, new Map(), {href:'https://test.invalid/accounts'+scope});
+  const earlier = ui.refresh();
+  const closing = ui.element('tuning-review').onclick();
+  await new Promise(setImmediate);
+  old.resolve(response([review]));
+  await Promise.all([earlier, closing]);
+  assert.equal(reads,3);
+  assert.equal(ui.element('tuning-review').hidden,true);
+});
+
+test('whole-site manual changes recheck the selected tuning profile and account switch', async () => {
+  const scope = '?tuning_group=20';
+  let hold = false, scheduled = true;
+  const ui = await page((url, options) => {
+    if(url === '/api/accounts'+scope) return Response.json({
+      accounts:[{...status(scheduled), name:'Fixture', groups:[], tuning:{can_resume:true, hold}}],
+      updated_at:new Date().toISOString(), tuning_group_id:20,
+      current_operator:'alice', scheduling_enabled:true, manual_priority_enabled:true, manual_rest_enabled:true});
+    const payload = JSON.parse(options.body);
+    if (url === '/api/accounts/21/site-priority') {
+      if (payload.action === 'inspect') return Response.json({priority:1, groups:[20], ref:'a'.repeat(32)});
+      hold=true;
+      return Response.json({outcome:'confirmed',priority:2});
+    }
+    if (url === '/api/accounts/21/manual-rest') {
+      if(payload.action === 'inspect') return Response.json({schedulable:true, groups:[20], rest:null, ref:'b'.repeat(32)});
+      scheduled=false;
+      return Response.json({outcome:'resting'});
+    }
+    throw Error('unexpected path '+url);
+  }, new Map(), {href:'https://test.invalid/accounts'+scope});
+  await ui.fold('normal');
+  await ui.viewAccount(21);
+  await ui.detailAction('site-priority', 'inspect');
+  Object.assign(ui.element('site-priority-value'), {valueAsNumber:2, checkValidity:()=>true});
+  await ui.detailAction('site-priority', 'change');
+  assert.match(ui.html(), /data-tuning-resume="21"/);
+  await ui.detailAction('timed-rest', 'inspect');
+  Object.assign(ui.element('timed-rest-minutes'), {valueAsNumber:30, reportValidity:()=>true});
+  Object.assign(ui.element('timed-rest-reason'), {value:'计划维护', reportValidity:()=>true});
+  await ui.detailAction('timed-rest', 'start');
+  assert.match(ui.html(), /aria-checked="false"/);
+  assert.doesNotMatch(ui.html(), /data-tuning-resume="21"/);
+  assert.deepEqual(ui.requests.filter(r=>r.method==='POST').map(r=>r.url),[
+    '/api/accounts/21/site-priority','/api/accounts/21/site-priority',
+    '/api/accounts/21/manual-rest','/api/accounts/21/manual-rest']);
+});
 
 test('resuming a held account needs no dialog and ignores pending or already resumed rows', async () => {
   let pending = true, hold = true;
@@ -269,6 +415,26 @@ test('a partial list only offers a read; one authoritative detail unlocks an ord
   assert.equal(ui.requests.length, 1);
   await ui.click('read');
   assert.match(ui.html(), /aria-checked="true"/);
+});
+
+test('localized receipt checks leave other accounts operable', async () => {
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({
+      accounts:[{...status(true),name:'普通账号',groups:[]},
+        {...status(true),id:22,name:'回执待核对',groups:[]}],
+      updated_at:new Date().toISOString(), scheduling_enabled:true,
+      private_access_partial:true, verified_private_accounts:[], schedule_review_accounts:[22],
+    });
+    assert.equal(url, path);
+    assert.equal(options.method, 'POST');
+    const request = JSON.parse(options.body);
+    assert.equal(request.schedulable,false);
+    return Response.json({...status(false),outcome:'confirmed',operation_id:request.operation_id});
+  });
+  assert.match(ui.html(), /role="switch" class="schedule-control" data-schedule="21"/);
+  assert.match(ui.html(), /data-schedule="22" data-check="read"/);
+  await ui.click();
+  assert.match(ui.html(), /data-schedule="21" aria-checked="false"/);
 });
 
 for (const first of ['list', 'reply']) {
@@ -713,4 +879,47 @@ test('mobile detail clears on operator change, missing account and expired login
   }
   assert.equal(ui.element('account-overview').innerHTML, '');
   assert.match(ui.meta(), /重新登录/);
+});
+
+test('whole-site controls read current values and require confirmation for writes', async () => {
+  let allowed = true;
+  const priorityRef = 'a'.repeat(32), restRef = 'b'.repeat(32);
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({
+      accounts:[{...status(true), name:'Fixture', groups:[]}], updated_at:new Date().toISOString(),
+      current_operator:'alice', manual_priority_enabled:allowed, manual_rest_enabled:allowed});
+    assert.equal(options.redirect, 'manual');
+    assert.equal(options.headers['X-Ops-Token'], 'page-token');
+    const payload = JSON.parse(options.body);
+    if (url.endsWith('/site-priority')) {
+      if (payload.action === 'inspect') return Response.json({priority:1, groups:[], ref:priorityRef});
+      assert.deepEqual(payload, {action:'change', priority:0, ref:priorityRef});
+      return Response.json({outcome:'confirmed'});
+    }
+    assert.equal(url, '/api/accounts/21/manual-rest');
+    if (payload.action === 'inspect') return Response.json({schedulable:true, groups:[19], rest:null, ref:restRef});
+    assert.deepEqual(payload, {action:'start', minutes:30, reason:'计划维护', ref:restRef});
+    return Response.json({outcome:'resting'});
+  });
+  await ui.fold('normal');
+  await ui.viewAccount(21);
+  const panel = ui.element('detail-content');
+  assert.match(panel.innerHTML, /人工优先级.*定时停调/);
+  await ui.detailAction('site-priority', 'inspect');
+  assert.match(panel.innerHTML, /当前 1.*无分组/);
+  Object.assign(ui.element('site-priority-value'), {valueAsNumber:0, checkValidity:() => true});
+  await ui.detailAction('site-priority', 'change');
+  await ui.detailAction('timed-rest', 'inspect');
+  assert.match(panel.innerHTML, /影响该账号所有接单.*分组 19/);
+  Object.assign(ui.element('timed-rest-minutes'), {valueAsNumber:30, reportValidity:() => true});
+  Object.assign(ui.element('timed-rest-reason'), {value:'计划维护', reportValidity:() => true});
+  await ui.detailAction('timed-rest', 'start');
+  assert.equal(ui.prompts.length, 2);
+  assert.match(panel.innerHTML, /已暂停接单，等待到期恢复/);
+  allowed = false;
+  await ui.refresh();
+  assert.doesNotMatch(panel.innerHTML, /data-site-priority|data-timed-rest/);
+  const count = ui.requests.length;
+  await ui.detailAction('timed-rest', 'start');
+  assert.equal(ui.requests.length, count);
 });

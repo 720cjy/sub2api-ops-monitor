@@ -3,6 +3,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import time
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -82,7 +83,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
 
     def respond(self, data, code=200):
-        raw = json.dumps({"code": 0 if code == 200 else code, "data": data}).encode()
+        reason = {"reason": data["reason"]} if code == 404 and "reason" in data else {}
+        raw = json.dumps({"code": 0 if code == 200 else code, "data": data, **reason}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -96,7 +98,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         tuning_read = (getattr(self.server, "allow_tuning_reads", False)
                        and path.startswith("accounts")
                        and self.headers.get("x-api-key") == "adm_sc_"+"a"*24+"_"+"c"*64)
-        if self.headers.get("x-api-key") != self.server.key and not tuning_read:
+        priority_read = (hasattr(self.server, "site_priority_values") and path.startswith("accounts")
+                         and self.headers.get("x-api-key") == getattr(self.server, "schedule_key", None))
+        if self.headers.get("x-api-key") != self.server.key and not (tuning_read or priority_read):
             return self.respond({}, 401)
         with self.server.lock:
             self.server.calls[path] += 1
@@ -104,6 +108,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if tuning_read and path.startswith("accounts/"):
             # A scoped tuning identity can see group IDs but not model mappings.
             value.pop("credentials", None)
+        if priority_read and hasattr(self.server, "group_links") and not self.server.writer_full_access:
+            value.pop("account_groups", None)
         self.respond(value, code)
 
     def result(self, path, q):
@@ -120,7 +126,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return (503, {}) if server.accounts_down else (200, page(server.accounts()))
         if path in {"accounts/21", "accounts/22"}:
             if path in server.detail_status:
-                return server.detail_status[path], {}
+                failure = server.detail_status[path]
+                return failure if isinstance(failure, tuple) else (failure, {})
             if server.fail_next_detail:
                 server.fail_next_detail = False
                 return 503, {}
@@ -160,6 +167,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return 200, page([{**sample, "id": 200, "created_at": midnight.isoformat()},
                               {**sample, "id": 199, "created_at": (midnight - timedelta(seconds=1)).isoformat(),
                                "input_tokens": 100, "cache_read_tokens": 0}])
+        if path == "ops/requests" and q.get("page_size") == ["20"] and "account_id" in q:
+            server.log_filters = {key:q[key] for key in ("account_id", "kind") if key in q}
+            return 200, page([{"account_id":21,"status":"success","model":"fixture"}])
         if path == "ops/requests" and "account_id" in q:
             start, end = [datetime.fromisoformat(q[k][0]) for k in ("start_time", "end_time")]
             server.daily_windows.append((start, end))
@@ -185,6 +195,32 @@ class FixtureHandler(BaseHTTPRequestHandler):
         return 404, {}
 
     def do_PUT(self):
+        if hasattr(self.server, "group_links"):
+            aid = int(self.path.rsplit("/", 1)[1])
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.headers.get("x-api-key") != self.server.schedule_key or set(body) != {"group_ids"}:
+                return self.respond({}, 403)
+            with self.server.lock:
+                self.server.write_log.append((self.path, body))
+                if not self.server.drop_write:
+                    prior = self.server.group_links[aid]
+                    self.server.group_links[aid] = {group: prior.get(group, {
+                        "group_id":group, "priority":index+1, "created_at":datetime.now(timezone.utc).isoformat()})
+                        for index, group in enumerate(body["group_ids"])}
+                return self.respond({}, self.server.schedule_response_status)
+        if hasattr(self.server, "site_priority_values"):
+            aid = int(self.path.rsplit("/", 1)[1])
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.headers.get("x-api-key") != self.server.schedule_key or set(body) != {"priority"}:
+                return self.respond({}, 403)
+            if self.server.schedule_denied:
+                return self.respond({"detail": PRIVATE_FIELD}, 403)
+            with self.server.lock:
+                self.server.write_log.append((self.path, body))
+                if not self.server.drop_write:
+                    self.server.site_priority_values[aid] = body["priority"]
+                self.server.fail_next_detail = self.server.fail_readback
+            return self.respond({}, self.server.schedule_response_status)
         if (not hasattr(self.server, "rest_groups") or self.path != "/api/v1/admin/accounts/21"
                 or self.headers.get("x-api-key") != "adm_sc_"+"a"*24+"_"+"c"*64):
             return self.respond({}, 403)
@@ -219,6 +255,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 return self.respond({"detail": PRIVATE_FIELD}, 403)
             if not self.server.drop_write:
                 self.server.schedulable[21] = body["schedulable"]
+                if hasattr(self.server, "schedule_updated"):
+                    self.server.schedule_updated = datetime.now(timezone.utc).isoformat()
             self.server.fail_next_detail = self.server.fail_readback
             value = self.server.accounts()[0]
         self.respond(value, self.server.schedule_response_status)
@@ -240,7 +278,8 @@ def running_upstream(key=TEST_KEY):
 def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduling_operators=None,
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
                     proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None, reset_key=None,
-                    enable_tuning=False, control_url=None, expected_health=200):
+                    enable_tuning=False, control_url=None, expected_health=200, retention=168, manual_priority=False,
+                    manual_rest_enabled=False, manual_group_rest=False, extra_tuning_groups=None):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -253,13 +292,23 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
             "SUB2API_BASE_URL": f"http://127.0.0.1:{upstream.server_port}", "SUB2API_ADMIN_API_KEY": upstream.key,
             "OPS_AUDIT_PROXY_SECRET": proxy_secret, "OPS_ACCOUNT_MONITOR_ENABLED": str(feature),
             "AUTO_ROTATION_STATE_FILE": str(Path(temp) / "rotation.json"), "AUTO_ROTATION_ENABLED": "false",
-            "POLL_INTERVAL_SECONDS": "5",
+            "POLL_INTERVAL_SECONDS": "5", "OPS_DATA_RETENTION_HOURS": str(retention),
         }
         if overload is not None:
             config["OPS_ACCOUNT_OVERLOAD_ENABLED"] = str(overload)
         if schedule_key:
             upstream.schedule_key = schedule_key
             config["OPS_ACCOUNT_SCHEDULING_API_KEY"] = schedule_key
+        if manual_priority:
+            config["OPS_ACCOUNT_MANUAL_PRIORITY_ENABLED"] = "true"
+        if manual_rest_enabled:
+            config["OPS_ACCOUNT_MANUAL_REST_ENABLED"] = "true"
+        if manual_group_rest:
+            config["OPS_ACCOUNT_MANUAL_GROUP_REST_ENABLED"] = "true"
+        if extra_tuning_groups is not None:
+            config["OPS_ACCOUNT_TUNING_EXTRA_GROUP_IDS"] = extra_tuning_groups
+            config["OPS_ACCOUNT_TUNING_GROUP_WRITE_KEYS"] = json.dumps({
+                "19": "adm_sc_"+"d"*24+"_"+"e"*64, "20": "adm_sc_"+"f"*24+"_"+"e"*64})
         if reset_key:
             upstream.reset_key = reset_key
             config["OPS_ACCOUNT_RESET_CARDS_API_KEY"] = reset_key
@@ -305,6 +354,288 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
 
 
 class IntegratedAccountMonitorTests(unittest.TestCase):
+    def test_scoped_account_refresh_review_and_resume_stay_in_the_same_group(self):
+        import hashlib
+        from account_monitor import ResetCardActions
+        from account_tuning import Tuning
+        from account_policy import fresh
+
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            upstream.allow_tuning_reads = True
+            original = upstream.accounts
+            upstream.accounts = lambda: [dict(row, group_ids=[20], priority=2, concurrency=5,
+                schedulable=True, credentials={"model_mapping":{"m":"m"}}) for row in original()]
+            ledger = ResetCardActions(Path(directory)/"rotation.json.reset-cards.sqlite3",
+                                      f"http://127.0.0.1:{upstream.server_port}")
+            extra = Tuning(ledger, 20)
+            stamp = time.time()
+            event = dict(kind="policy", action="adjust", at=stamp, account_id="21", reason="test",
+                         previous=dict(priority=2, concurrency=5), target=dict(priority=3, concurrency=5))
+            ref = "b"*32
+            intent = dict(id=ref, action="adjust", event=event, before=dict(event["previous"], groups=[20]),
+                          expected=dict(event["target"], groups=[20]), next=fresh(stamp))
+            state = extra.read()
+            state.update(pilot=dict(id=21, members=[21], group=20, auto_enroll=True,
+                                    writer=hashlib.sha256(("a"*24).encode()).hexdigest()[:12],
+                                    approved_by=IDENTITY["X-Ops-Operator"], confirmed_at=stamp),
+                         event_policy={"21":dict(fresh(stamp), intent=intent)})
+            extra.save(state, event=(ref, event))
+            with running_monitor(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                                 tuning_accounts="all", extra_tuning_groups="20",
+                                 scheduling_operators=IDENTITY["X-Ops-Operator"]) as (base, _):
+                actor = account_write_headers(base)
+                visitor = {**actor, "X-Ops-Operator":"viewer"}
+                path = base+"/api/accounts"
+                primary = json.loads(fetch(path, headers=actor)[2])
+                self.assertEqual(primary["tuning_group_id"], 19)
+                self.assertIsNone(primary["tuning_review"])
+                suffix = "?tuning_group=20"
+                for url, data in ((path, None), (path+"/refresh", {})):
+                    self.assertEqual(fetch(url+suffix, headers=visitor, data=data)[0], 403)
+                    status, _, raw = fetch(url+suffix, headers=actor, data=data)
+                    self.assertEqual(status, 200, raw[:100])
+                    page = json.loads(raw)
+                    self.assertEqual(page["tuning_group_id"], 20)
+                    self.assertEqual([g["id"] for g in page["tuning_group_options"]], [19,20])
+                    self.assertEqual(page["tuning_review"]["operation_id"], ref)
+                close = base+"/api/tuning/close-review"
+                op = dict(account_id=21, operation_id=ref)
+                self.assertEqual(fetch(close, headers=actor, data=op)[0], 409)
+                self.assertEqual(fetch(close+suffix, headers=actor, data=op)[0], 200)
+                self.assertEqual(extra.read()["holds"], [21])
+                resume = path+"/21/tuning/resume"
+                self.assertEqual(fetch(resume, headers=actor, data={})[0], 403)
+                self.assertEqual(fetch(resume+suffix, headers=actor, data={})[0], 200)
+                self.assertEqual(extra.read()["holds"], [])
+                self.assertEqual(Tuning(ledger).read()["holds"], [])
+                self.assertEqual(upstream.write_log, [])
+
+    def test_lost_schedule_receipt_with_deleted_account_survives_restart_and_closes_once(self):
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            config = dict(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                          schedule_key="adm_sc_fixture_writer", scheduling_operators=IDENTITY["X-Ops-Operator"])
+            with running_monitor(**config) as (base, _):
+                upstream.fail_readback = True
+                headers = account_write_headers(base)
+                action = base+"/api/accounts/21/schedulable"
+                change = dict(expected=True, schedulable=False, operation_id="c"*32)
+                self.assertEqual(fetch(action, headers=headers, data=change)[0], 502)
+            upstream.detail_status["accounts/21"] = (404, {"reason":"ACCOUNT_NOT_FOUND"})
+            original = upstream.accounts
+            upstream.accounts = lambda: original()[1:]
+            with running_monitor(**config) as (base, _):
+                headers = account_write_headers(base)
+                listing = base+"/api/management/pending-operations"
+                row, = json.loads(fetch(listing, headers=headers)[2])["operations"]
+                self.assertEqual((row["account_id"], row["kind"]), ("21", "schedule"))
+                close = base+"/api/management/close-missing-account"
+                body = dict(account_id=21, operation_id=row["operation_id"])
+                self.assertEqual(fetch(close, headers=headers, data=body)[0], 200)
+                self.assertEqual(fetch(close, headers=headers, data=body)[0], 409)
+                self.assertEqual(json.loads(fetch(listing, headers=headers)[2])["operations"], [])
+                self.assertEqual(len(upstream.write_log), 1)
+
+    def test_shared_group_rest_rejects_before_writing_even_with_legacy_flag(self):
+        with running_upstream() as upstream:
+            upstream.site_priority_values = {}
+            upstream.schedule_updated = datetime.now(timezone.utc).isoformat()
+            original = upstream.accounts
+            upstream.accounts = lambda: [
+                dict(row, concurrency=5, updated_at=upstream.schedule_updated, group_ids=[19, 20])
+                for row in original()]
+            with running_monitor(upstream=upstream, overload=False, scheduling=True,
+                                 scheduling_operators=IDENTITY["X-Ops-Operator"], schedule_key="adm_sc_group_editor",
+                                 manual_rest_enabled=True, manual_group_rest=True) as (base, _):
+                headers = account_write_headers(base)
+                path = base+"/api/accounts/21/manual-rest"
+                inspect = json.loads(fetch(path, headers=headers, data={"action":"inspect"})[2])
+                change = {"action":"start", "ref":inspect["ref"], "minutes":1, "reason":"planned", "group_id":19}
+                self.assertFalse(inspect["group_rest_enabled"])
+                self.assertEqual(fetch(path, headers=headers, data=change)[0], 409)
+                self.assertFalse(upstream.write_log)
+                self.assertEqual(upstream.accounts()[0]["group_ids"], [19, 20])
+
+    def test_close_deleted_account_requires_authoritative_reason_and_settles_operation(self):
+        for unconfirmed in (False, True):
+            with self.subTest(unconfirmed=unconfirmed):
+                self.check_close_deleted_account(unconfirmed)
+
+    def check_close_deleted_account(self, unconfirmed):
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            upstream.site_priority_values = {}
+            upstream.schedule_updated = datetime.now(timezone.utc).isoformat()
+            original = upstream.accounts
+            upstream.accounts = lambda: [
+                dict(row, concurrency=6, group_ids=[], updated_at=upstream.schedule_updated)
+                for row in original()]
+            with running_monitor(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                                 scheduling_operators=IDENTITY["X-Ops-Operator"], schedule_key="adm_sc_fixture_writer",
+                                 manual_rest_enabled=True) as (base, _):
+                headers = account_write_headers(base)
+                rest = base+"/api/accounts/21/manual-rest"
+                snapshot = json.loads(fetch(rest, headers=headers, data={"action":"inspect"})[2])
+                upstream.fail_readback = unconfirmed
+                status, _, body = fetch(rest, headers=headers, data=dict(
+                    action="start", ref=snapshot["ref"], minutes=1, reason="synthetic maintenance"))
+                self.assertEqual(status, 502 if unconfirmed else 200, body)
+                listing = base+"/api/management/pending-operations"
+                close = base+"/api/management/close-missing-account"
+                pending = json.loads(fetch(listing, headers=headers)[2])
+                self.assertEqual(len(pending["operations"]), 1, pending)
+                operation = pending["operations"][0]
+                change = dict(account_id=21, operation_id=operation["operation_id"])
+                self.assertEqual(fetch(close, headers={**headers, "X-Ops-Operator":"viewer"}, data=change)[0], 403)
+                self.assertEqual(fetch(close, headers=headers, data=change)[0], 409)
+                for failure in (404, (404, {"reason":"SCOPED_ACCOUNT_NOT_FOUND"}), 503):
+                    upstream.detail_status["accounts/21"] = failure
+                    self.assertEqual(fetch(close, headers=headers, data=change)[0], 503)
+                    self.assertEqual(json.loads(fetch(listing, headers=headers)[2]), pending)
+                upstream.detail_status["accounts/21"] = (404, {"reason":"ACCOUNT_NOT_FOUND"})
+                status, _, body = fetch(close, headers=headers, data=change)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(fetch(listing, headers=headers)[2])["operations"], [])
+                self.assertEqual(fetch(close, headers=headers, data=change)[0], 409)
+                self.assertEqual(len(upstream.write_log), 1)
+                if not unconfirmed:
+                    self.check_close_deleted_tuning_record(base, upstream, headers, directory)
+            with closing(sqlite3.connect(Path(directory)/"rotation.json.reset-cards.sqlite3")) as db:
+                receipt, outstanding = db.execute("SELECT state,pending FROM schedule_operations").fetchone()
+                self.assertEqual(outstanding, 0)
+                if unconfirmed:
+                    self.assertEqual(json.loads(receipt), {"account_deleted": True})
+                event, = db.execute("SELECT record FROM tuning_reviews ORDER BY reviewed_at DESC LIMIT 1").fetchone()
+                self.assertEqual(json.loads(event)["kind"], "missing_account")
+                # v0.2.4 reads every tuning_journal row without recognizing either audit shape.
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='tuning_journal'").fetchone()
+                if exists:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM tuning_journal").fetchone(), (0,))
+
+    def check_close_deleted_tuning_record(self, base, upstream, headers, directory):
+        with closing(sqlite3.connect(Path(directory)/"rotation.json.reset-cards.sqlite3")) as db, db:
+            raw, = db.execute("SELECT state FROM account_tuning_state").fetchone()
+            root = json.loads(raw)
+            root.update(paused=True, pilot=dict(id=22, group=19, verified_at=time.time(), writer="a"*12),
+                        event_policy={"22":dict(rest=dict(kind="503_exact_overload", groups=[19],
+                                                         until=time.time()+1800))})
+            db.execute("UPDATE account_tuning_state SET state=?", (json.dumps(root),))
+        listing = base+"/api/management/pending-operations"
+        row, = json.loads(fetch(listing, headers=headers)[2])["operations"]
+        self.assertEqual(row["kind"], "tuning")
+        self.assertEqual(row["group_id"], 19)
+        close = base+"/api/management/close-missing-account"
+        change = dict(account_id=22, operation_id=row["operation_id"], tuning_group=row["tuning_group"])
+        self.assertEqual(fetch(close, headers=headers, data=change)[0], 409)
+        upstream.detail_status["accounts/22"] = (404, {"reason":"ACCOUNT_NOT_FOUND"})
+        self.assertEqual(fetch(close, headers=headers, data=change)[0], 200)
+        self.assertEqual(json.loads(fetch(listing, headers=headers)[2])["operations"], [])
+        self.assertEqual(len(upstream.write_log), 1)
+
+    def test_timed_rest_recovers_after_restart_only_if_primary_state_matches(self):
+        for externally_changed in (False, True):
+            with self.subTest(externally_changed=externally_changed), running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+                upstream.site_priority_values = {}
+                upstream.schedule_updated = datetime.now(timezone.utc).isoformat()
+                groups = [4, 19]
+                original = upstream.accounts
+                upstream.accounts = lambda: [
+                    dict(row, concurrency=6, group_ids=groups, updated_at=upstream.schedule_updated) for row in original()]
+                config = dict(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                              scheduling_operators=IDENTITY["X-Ops-Operator"],
+                              schedule_key="adm_sc_fixture_site_writer", manual_rest_enabled=True)
+                with running_monitor(**config) as (base, _):
+                    headers = account_write_headers(base)
+                    url = base+"/api/accounts/21/manual-rest"
+                    viewer = {**headers, "X-Ops-Operator": "viewer"}
+                    self.assertEqual(fetch(url, headers=viewer, data={"action":"inspect"})[0], 403)
+                    snapshot = json.loads(fetch(url, headers=headers, data={"action":"inspect"})[2])
+                    change = {"action":"start", "ref":snapshot["ref"], "minutes":1, "reason":"synthetic maintenance"}
+                    self.assertEqual(snapshot["groups"], groups)
+                    self.assertEqual(fetch(url, headers=headers, data=change)[0], 409)
+                    self.assertFalse(upstream.write_log)
+                    groups = []
+                    snapshot = json.loads(fetch(url, headers=headers, data={"action":"inspect"})[2])
+                    change["ref"] = snapshot["ref"]
+                    status, _, body = fetch(url, headers=headers, data=change)
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(json.loads(body)["outcome"], "resting")
+                    self.assertFalse(upstream.schedulable[21])
+                    self.assertEqual(fetch(base+"/api/accounts/21/schedulable", headers=headers, data={
+                        "expected":False, "schedulable":True, "operation_id":"a"*32})[0], 409)
+                database = Path(directory)/"rotation.json.reset-cards.sqlite3"
+                with closing(sqlite3.connect(database)) as db, db:
+                    state, = db.execute("SELECT state FROM account_tuning_state").fetchone()
+                    state = json.loads(state)
+                    state["manual_rests"]["21"]["until"] = time.time()-1
+                    db.execute("UPDATE account_tuning_state SET state=?", (json.dumps(state),))
+                if externally_changed:
+                    upstream.schedule_updated = datetime.now(timezone.utc).isoformat()
+                with running_monitor(**config) as (base, _):
+                    headers = account_write_headers(base)
+                    url = base+"/api/accounts/21/manual-rest"
+                    snapshot = json.loads(fetch(url, headers=headers, data={"action":"inspect"})[2])
+                    if externally_changed:
+                        self.assertFalse(upstream.schedulable[21])
+                        self.assertEqual(snapshot["rest"]["phase"], "review")
+                        self.assertEqual(fetch(url, headers=headers, data={"action":"close", "ref":snapshot["ref"]})[0], 200)
+                    else:
+                        self.assertTrue(upstream.schedulable[21])
+                        self.assertIsNone(snapshot["rest"])
+                self.assertEqual([body for _, body in upstream.write_log],
+                                 [{"schedulable":False}] if externally_changed else
+                                 [{"schedulable":False}, {"schedulable":True}])
+
+    def test_site_priority_outside_tuning_and_receipt_after_restart(self):
+        with running_upstream() as upstream, tempfile.TemporaryDirectory() as directory:
+            upstream.site_priority_values = {21: 0, 22: 1}
+            original = upstream.accounts
+            upstream.accounts = lambda: [
+                dict(row, priority=upstream.site_priority_values[row["id"]], concurrency=6,
+                     group_ids=[] if row["id"] == 22 else [4, 19]) for row in original()]
+            config = dict(upstream=upstream, state_dir=directory, overload=False, scheduling=True,
+                          scheduling_operators=IDENTITY["X-Ops-Operator"],
+                          schedule_key="adm_sc_fixture_site_writer", manual_priority=True)
+            with running_monitor(**config) as (base, _):
+                headers = account_write_headers(base)
+                viewer = {**headers, "X-Ops-Operator": "viewer"}
+                self.assertFalse(json.loads(fetch(base+"/api/accounts", headers=viewer)[2])["manual_priority_enabled"])
+                self.assertTrue(json.loads(fetch(base+"/api/accounts", headers=headers)[2])["manual_priority_enabled"])
+                url = base+"/api/accounts/22/site-priority"
+                self.assertEqual(fetch(url, headers=viewer, data={"action":"inspect"})[0], 403)
+                snapshot = json.loads(fetch(url, headers=headers, data={"action":"inspect"})[2])
+                self.assertEqual(snapshot["groups"], [])
+                change = {"action":"change", "ref":snapshot["ref"], "priority":0}
+                upstream.site_priority_values[22] = 2
+                self.assertEqual(fetch(url, headers=headers, data=change)[0], 409)
+                self.assertFalse(upstream.write_log)
+                snapshot = json.loads(fetch(url, headers=headers, data={"action":"inspect"})[2])
+                change["ref"] = snapshot["ref"]
+                upstream.schedule_denied = True
+                code, _, body = fetch(url, headers=headers, data=change)
+                self.assertEqual(code, 403)
+                self.assertIn("accounts.schedule", body)
+                self.assertNotIn(PRIVATE_FIELD, body)
+                upstream.schedule_denied = False
+                upstream.fail_readback = True
+                code, _, body = fetch(url, headers=headers, data=change)
+                self.assertEqual(code, 502)
+                signal = json.loads(body)["operation_id"]
+                self.assertEqual(upstream.site_priority_values[22], 0)
+                self.assertEqual(fetch(url, headers=headers, data=change)[0], 409)
+                multi = base+"/api/accounts/21/site-priority"
+                snapshot = json.loads(fetch(multi, headers=headers, data={"action":"inspect"})[2])
+                self.assertEqual(snapshot["groups"], [4, 19])
+                self.assertEqual(fetch(multi, headers=headers, data={
+                    "action":"change", "ref":snapshot["ref"], "priority":1})[0], 409)
+            with running_monitor(**config) as (base, _):
+                headers = account_write_headers(base)
+                url = base+"/api/accounts/22/site-priority"
+                pending = json.loads(fetch(url, headers=headers, data={"action":"inspect"})[2])
+                self.assertEqual(pending["operation_id"], signal)
+                status, _, body = fetch(url, headers=headers, data={"action":"verify", "operation_id":signal})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["outcome"], "confirmed")
+                self.assertEqual(upstream.write_log, [("/api/v1/admin/accounts/22", {"priority":0})])
+
     def test_tps_schedule_uses_account_permissions_and_live_verification(self):
         with running_monitor(overload=False, scheduling=True,
                              scheduling_operators=IDENTITY["X-Ops-Operator"]) as (base, upstream):
@@ -1144,6 +1475,36 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                                                data={"acknowledge_operation_id": operation["id"]})[0], 200)
                     self.assertEqual(len(upstream.write_log), idx)
 
+    def test_management_counts_unresolved_card_after_account_leaves_directory(self):
+        cards = "/api/accounts/21/reset-cards"
+        actor = IDENTITY["X-Ops-Operator"]
+        with running_upstream("adm_sc_synthetic") as upstream, tempfile.TemporaryDirectory() as state_dir:
+            config = dict(upstream=upstream, state_dir=state_dir, overload=False, reset_cards=True,
+                          reset_card_operators=actor, scheduling=True, scheduling_operators=actor+",other")
+            upstream.reset_card_count = 2
+            upstream.reset_result = 503, {"detail": PRIVATE_FIELD}
+            with running_monitor(**config) as (base, _):
+                first = account_write_headers(base)
+                ticket = json.loads(fetch(base+cards+"?prepare=1", headers=first)[2])
+                self.assertEqual(fetch(base+cards+"/use", headers=first,
+                                       data={"use_token":ticket["use_token"]})[0], 502)
+            original = upstream.accounts
+            upstream.accounts = lambda: [r for r in original() if r["id"] != 21]
+            upstream.detail_status["accounts/21"] = 404
+            with running_monitor(**config) as (base, _):
+                overview = base + "/api/management/overview"
+                status, _, raw = fetch(overview, headers=IDENTITY)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw)["accounts"], 1)
+                self.assertEqual(json.loads(raw)["pending_cards"], 1)
+                self.assertNotIn(ticket["operation_id"], raw)
+                other = {**IDENTITY, "X-Ops-Operator":"other"}
+                self.assertIsNone(json.loads(fetch(overview, headers=other)[2])["pending_cards"])
+                self.assertEqual(fetch(base+cards+"/use", headers=account_write_headers(base),
+                    data={"acknowledge_operation_id":ticket["operation_id"]})[0],404)
+                self.assertEqual(json.loads(fetch(overview, headers=IDENTITY)[2])["pending_cards"], 1)
+                self.assertEqual(len(upstream.write_log),1)
+
     def test_reset_receipt_survives_restart_and_operators_share_the_account_hold(self):
         cards = "/api/accounts/21/reset-cards"
         with running_upstream("adm_sc_synthetic") as upstream, tempfile.TemporaryDirectory() as state_dir:
@@ -1284,6 +1645,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             temporary = json.loads(fetch(listing, headers=headers)[2])
             row = next(row for row in temporary["accounts"] if row["id"] == 21)
             self.assertTrue(temporary["private_access_partial"])
+            self.assertEqual(temporary["schedule_review_accounts"], [21])
             self.assertEqual(temporary["reset_card_operations"], {})
             self.assertNotIn("schedule_operation_id", row)
             self.assertIs(row["schedulable"], True)  # Original directory, without a local intent overlay.
@@ -1403,6 +1765,46 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             self.assertNotIn(PRIVATE_FIELD, raw)
             self.assertEqual(fetch(url+"250001", headers=IDENTITY)[0], 400)
             self.assertEqual(fetch(url+"1")[0], 403)
+
+    def test_wide_log_selection_is_clipped_to_retention_and_reports_effective_bounds(self):
+        with running_monitor(overload=False, retention=24) as (base, upstream):
+            end = int(time.time() * 1000)
+            url = f"{base}/api/request-logs?start={end-7*86400000}&end={end}&page=1"
+            self.assertEqual(fetch(url, headers=IDENTITY)[0], 400)
+            code, _, raw = fetch(url+"&coverage=retained&account_id=21&kind=success", headers=IDENTITY)
+            self.assertEqual(code, 200, raw)
+            window = json.loads(raw)["window"]
+            self.assertTrue(window["limited"])
+            self.assertEqual(window["end"], end)
+            self.assertGreaterEqual(window["start"], end-86400000)
+            self.assertEqual(upstream.log_filters, {"account_id":["21"], "kind":["success"]})
+            self.assertEqual(fetch(url+"&coverage=retained&account_id=-1", headers=IDENTITY)[0], 400)
+            older = f"{base}/api/request-logs?start={end-3*86400000}&end={end-2*86400000}&page=1&coverage=retained"
+            code, _, raw = fetch(older, headers=IDENTITY)
+            self.assertEqual(code, 200, raw)
+            self.assertIsNone(json.loads(raw)["window"])
+
+    def test_management_console_uses_the_verified_main_origin_and_named_identity(self):
+        actor = IDENTITY["X-Ops-Operator"]
+        with running_monitor(overload=False, scheduling=True, scheduling_operators=actor) as (base, upstream):
+            status, _, raw = fetch(base+"/manage", headers=IDENTITY)
+            self.assertEqual(status, 200, raw)
+            self.assertIn(f'http://127.0.0.1:{upstream.server_port}/admin/accounts', raw)
+            self.assertIn('/admin/orders', raw)
+            self.assertIn('/admin/settings', raw)
+            self.assertNotIn(TEST_KEY, raw)
+            status, _, raw = fetch(base+"/api/management/overview", headers=IDENTITY)
+            self.assertEqual(status, 200, raw)
+            result = json.loads(raw)
+            self.assertEqual(result["accounts"], 2)
+            self.assertEqual(result["groups"], [{"id":"4","name":"Fixture group","total":2,
+                                                 "healthy":1,"disabled":1}])
+            self.assertEqual(result["pending_schedule"], 0)
+            self.assertIsNone(result["pending_cards"])
+            self.assertNotIn(PRIVATE_FIELD, raw)
+            for headers in ({}, {**IDENTITY,"X-Ops-Operator":"observer"}):
+                self.assertEqual(fetch(base+"/manage", headers=headers)[0], 403)
+                self.assertEqual(fetch(base+"/api/management/overview", headers=headers)[0], 403)
 
     def test_authorized_schedule_switch_round_trip_from_account_page(self):
         with running_monitor(overload=False, scheduling=True, schedule_key="adm_sc_synthetic_writer",

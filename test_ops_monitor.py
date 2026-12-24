@@ -859,6 +859,7 @@ class OpsRegressionTests(unittest.TestCase):
 
     def test_json_write_error_returns_bad_request(self):
         handler = object.__new__(app.Handler)
+        handler.path = "/api/refresh"
         handler.handle_post = lambda: handler.read_write_payload()
         handler.send_json = lambda code, body: (code, body)
         handler.headers = {"Content-Length": "8"}

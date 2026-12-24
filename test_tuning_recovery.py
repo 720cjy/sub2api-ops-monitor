@@ -20,7 +20,7 @@ class Recovery(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
         self.case.setUp()
         self.case.enroll_all(6)
-        self.enterContext(patch.multiple(app, tuning_recovery_failures=(None, None, {}),
+        self.enterContext(patch.multiple(app.primary_tuning_runtime, recovery_failures=(None, None, {}),
                                          breaker_retry=(None, None, {})))
         self.enterContext(patch.multiple(app.store, value={**app.store.value, "connected": True},
                                          last_poll_completed=app.time.monotonic()))
@@ -35,7 +35,7 @@ class Recovery(unittest.TestCase):
         return f.tuner.read()["event_policy"][str(members[0])]["rest"]["until"]
 
     def run_poll(self):
-        with patch.object(app.tuning_wakeup, "wait", side_effect=StopIteration):
+        with patch.object(app.primary_tuning_runtime.wakeup, "wait", side_effect=StopIteration):
             with self.assertRaises(StopIteration):
                 app.tuning_loop()
 
@@ -57,7 +57,7 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(f.rows[1]["group_ids"], [])
                 self.assertEqual(f.rows[2]["group_ids"], [19])
                 self.assertEqual(f.writes.count({"group_ids": [19]}), 1)
-                self.assertIn("账号读写未确认", app.tuning_status["waiting"])
+                self.assertIn("账号读写未确认", app.primary_tuning_runtime.status["waiting"])
                 f.tm += 10
         self.run_poll()
         self.run_poll()
@@ -153,7 +153,7 @@ class Recovery(unittest.TestCase):
 
         wake = app.threading.Event()
         with patch.object(policy, "collect", f.collect), patch.object(account_monitor, "_get", side_effect=read), \
-                patch.object(app, "tuning_wakeup", wake), patch.object(wake, "wait", side_effect=wait), \
+                patch.object(app.primary_tuning_runtime, "wakeup", wake), patch.object(wake, "wait", side_effect=wait), \
                 patch.object(app.time, "monotonic", side_effect=lambda: f.tm), \
                 patch.object(account_monitor, "_admin_read_meter", account_monitor._AdminReadMeter()), \
                 patch.object(app.EventBackend, "apply", apply):
@@ -168,7 +168,7 @@ class Recovery(unittest.TestCase):
 
     def test_reader_cancellation_leaves_cursor_at_last_complete_window(self):
         f = self.case
-        app.tuning_wakeup.clear()
+        app.primary_tuning_runtime.wakeup.clear()
         cursor = f.node()["cursor"]
         f.tm += 10
         row = dict(id=1, account_id=1, group_id=19, upstream_status_code=500,
@@ -176,7 +176,7 @@ class Recovery(unittest.TestCase):
 
         def read(_opener, _base, _key, path, params=None, **kwargs):
             self.assertEqual(path, policy.ERRORS)
-            app.tuning_wakeup.set()
+            app.primary_tuning_runtime.wakeup.set()
             return dict(items=[row], total=1, pages=1)
 
         with patch.object(policy, "collect", f.collect), \
