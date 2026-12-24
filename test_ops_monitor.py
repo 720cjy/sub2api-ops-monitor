@@ -614,7 +614,7 @@ class OpsRegressionTests(unittest.TestCase):
             first = {"id": 1, "created_at": "2026-11-30T11:59:59+00:00"}
             second = {"id": 2, "created_at": "2026-11-30T12:01:00+00:00"}
             third = {"id": 3, "created_at": "2026-11-30T12:10:00+00:00"}
-            return {"data": {"items": [first, second] if page == 1 else [third],
+            return {"data": {"items": [third, second] if page == 1 else [first],
                              "page": page, "page_size": 2, "pages": 2, "total": 3}}
         client.get = fake_get
         found = []

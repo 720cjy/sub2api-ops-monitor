@@ -84,6 +84,97 @@ test('calendar report does not publish an account total from an obsolete group r
   run("scope={mode:'all',ids:[],title:'全部账号'}");
 });
 
+function rollingPage(rosters, ids = ['3'], mode = 'groups') {
+  const nodes = {};
+  const requests = [];
+  const fixture = vm.createContext({
+    AbortController, URLSearchParams,
+    document:{getElementById:id => nodes[id] ??= {setAttribute() {}, value:'hour'}},
+    publish: report => {
+      fixture.shown = report;
+      nodes.export.disabled = false;
+    },
+    fetch: async url => {
+      requests.push(url);
+      const data = url === '/api/usage/catalog' ? await rosters.shift() :
+        {start:'2026-12-23T17:00:00+08:00', end:'2026-12-24T17:00:00+08:00'};
+      return {ok:true, json:async () => data};
+    },
+  });
+  const evaluate = source => vm.runInContext(source, fixture);
+  evaluate(script.replace(/init\(\);\s*$/, ''));
+  evaluate(`render=publish; range={range:'24h'}; scope=${JSON.stringify({mode, ids, title:'测试'})}; current={}`);
+  return {evaluate, nodes, requests, fixture};
+}
+
+const rollingAccounts = [{id:'1', name:'A'}, {id:'2', name:'B'}];
+const rollingDirectory = (groups, accounts = rollingAccounts) => ({accounts, groups});
+const rollingGroup = (members, id = '3') => ({id, members});
+
+test('rolling group reports invalidate old results and export for changes to the selected roster', async () => {
+  const first = rollingDirectory([rollingGroup(['1']), rollingGroup(['1'], '4')]);
+  for (const groups of [
+    [rollingGroup(['1','2']), rollingGroup(['1'], '4')],
+    [rollingGroup([]), rollingGroup([], '4')],
+    [rollingGroup(['1'])],
+    [rollingGroup(['2']), rollingGroup(['2'], '4')],
+  ]) {
+    const {evaluate, nodes, requests, fixture} = rollingPage([first, rollingDirectory(groups)], ['3','4']);
+    await evaluate('load()');
+    assert.deepEqual(requests.map(url => url.split('?')[0]), ['/api/usage/catalog','/api/usage','/api/usage/catalog']);
+    assert.match(requests[1], /account_id=1$/);
+    assert.equal(evaluate('current'), null);
+    assert.equal(fixture.shown, undefined);
+    assert.equal(nodes.content.hidden, true);
+    assert.equal(nodes.export.disabled, true);
+    assert.doesNotThrow(() => evaluate('exportReport()'));
+    assert.match(nodes.notice.textContent, /查询期间账号或分组成员已变化/);
+  }
+});
+
+test('rolling reports accept a reordered group roster and preserve individual and all scopes', async () => {
+  const first = rollingDirectory([rollingGroup(['1','2'])]);
+  const reordered = rollingDirectory([rollingGroup(['2','1'])], [...rollingAccounts].reverse());
+  for (const [mode, ids, directories, count, filter] of [
+    ['groups', ['3'], [first, reordered], 2, /account_id=1%2C2$/],
+    ['accounts', ['1'], [first], 1, /account_id=1$/],
+    ['all', [], [], 0, /granularity=hour$/],
+  ]) {
+    const {evaluate, nodes, requests, fixture} = rollingPage(directories, ids, mode);
+    await evaluate('load()');
+    assert.deepEqual(fixture.shown, evaluate('current'));
+    assert.ok(fixture.shown);
+    assert.equal(nodes.export.disabled, false);
+    assert.equal(requests.filter(url => url === '/api/usage/catalog').length, count);
+    assert.match(requests.find(url => url.startsWith('/api/usage?')), filter);
+  }
+});
+
+test('cancelling or superseding a rolling directory recheck cannot publish its late response', async () => {
+  const roster = rollingDirectory([rollingGroup(['1'])]);
+  for (const replaced of [false, true]) {
+    let release;
+    const held = new Promise(resolve => {release = resolve;});
+    const {evaluate, nodes, requests, fixture} = rollingPage([roster, held]);
+    const first = evaluate('load()');
+    await new Promise(setImmediate);
+    assert.equal(requests.at(-1), '/api/usage/catalog');
+    if (replaced) await evaluate("scope={mode:'all',ids:[]}; range={range:'today'}; load()");
+    else evaluate('pending.abort()');
+    release(rollingDirectory([rollingGroup(['2'])]));
+    await first;
+    if (replaced) {
+      assert.ok(fixture.shown);
+      assert.match(nodes.status.textContent, /已更新/);
+    } else {
+      assert.equal(fixture.shown, undefined);
+      assert.equal(nodes.export.disabled, true);
+      assert.equal(nodes.status.textContent, '已取消查询');
+    }
+    assert.equal(nodes.notice.textContent, '');
+  }
+});
+
 test('spreadsheet contains numeric cells and treats untrusted names as literal text', async () => {
   const bytes = Buffer.from(await run("workbook([['汇总',[['=1+1 & <test>', 100]]]])").arrayBuffer());
   assert.equal(bytes.readUInt32LE(0), 0x04034b50);

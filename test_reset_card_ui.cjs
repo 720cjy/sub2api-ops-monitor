@@ -197,7 +197,14 @@ test('a possibly pending POST or a failed latest-receipt check remains blocked',
 test('a late confirmed receipt is shown before a separate decision to spend', async () => {
   const receipt = {id: operationId, seq: 7, outcome: 'confirmed'};
   const observed = [], prompts = [];
-  const ui = await page({onPrepare: options => {
+  let elapsed = 0, cooldown;
+  function advance(ms) {
+    elapsed += ms;
+    if (cooldown && elapsed >= cooldown.expires) cooldown.unlock();
+  }
+  const ui = await page({onTimer: (unlock, delay) => {
+    if (delay === 1000) cooldown = {unlock, expires:elapsed + delay};
+  }, onPrepare: options => {
     const seen = options.headers['X-Ops-Seen-Card-Operation'];
     observed.push(seen);
     if (seen === 'none')
@@ -210,11 +217,92 @@ test('a late confirmed receipt is shown before a separate decision to spend', as
   assert.match(ui.html(), /已使用 1 张重置卡.*用卡记录已变化/s);
   assert.ok(ui.requests.every(([method]) => method === 'GET'));
   assert.equal(prompts.length, 0);
+  await ui.refresh();
+  advance(999);
+  assert.match(ui.html(), /data-card-action="use"[^>]+aria-disabled="true"/);
+  await ui.click('use');
+  assert.deepEqual(observed, ['none']);
+  assert.equal(ui.requests.filter(([method]) => method === 'POST').length, 0);
+  advance(1);
   await ui.click('use');
   assert.deepEqual(observed, ['none', operationId]);
   assert.equal(prompts.length, 0);
   assert.match(ui.html(), /重置卡：0 张/);
   assert.deepEqual(ui.requests.filter(([method]) => method === 'POST'), [['POST', cardPath + '/use']]);
+});
+
+test('query finds a newer unresolved spend after the old receipt settles', async () => {
+  const old = {id:operationId, seq:7, outcome:'confirmed'};
+  const current = {id:'b'.repeat(32), seq:8, outcome:'unknown', error:'下一笔待人工核对'};
+  for (const outcome of ['confirmed', 'unknown']) {
+    const ui = await page({visibleOperation:{...old, outcome}, receipt:{...old, outcome:'acknowledged'},
+      latestResponse:() => Response.json({operation:current}), countResponse:{source:'live', available_count:1}});
+    await ui.click('query');
+    assert.match(ui.html(), /下一笔待人工核对/);
+    const receipts = ui.requests.filter(([,url]) => url.includes('/operations/')).map(([,url]) => url);
+    assert.deepEqual(receipts, [
+      ...(outcome === 'unknown' ? [cardPath+'/operations/'+operationId] : []),
+      cardPath+'/operations/latest',
+    ]);
+    await ui.refresh();
+    assert.match(ui.html(), /下一笔待人工核对/);
+    assert.match(ui.html(), /data-card-action="use"[^>]+aria-disabled="true"/);
+    await ui.click('use');
+    assert.ok(!ui.requests.some(([method, url]) => method === 'POST' || url.includes('prepare=1')));
+  }
+});
+
+test('an unsuccessful latest lookup keeps even a live balance blocked until the next verified query', async () => {
+  const old = {id:operationId, seq:7, outcome:'confirmed'};
+  let lookupAvailable = false;
+  const ui = await page({visibleOperation:old, countResponse:{source:'live', available_count:1},
+    latestResponse:() => lookupAvailable ? Response.json({operation:old}) : Response.json({}, {status:503})});
+  await ui.click('query');
+  assert.match(ui.html(), /重置卡：1 张.*暂时无法核对用卡回执/s);
+  assert.match(ui.html(), /data-card-action="use"[^>]+aria-disabled="true"/);
+  await ui.click('use');
+  assert.ok(!ui.requests.some(([method, url]) => method === 'POST' || url.includes('prepare=1')));
+  lookupAvailable = true;
+  await ui.click('query');
+  assert.match(ui.html(), /data-card-action="use"[^>]+aria-disabled="false"/);
+});
+
+test('a newer settled operation does not displace the unresolved receipt for the submitted card', async () => {
+  let unlock, snapshot = {};
+  const receipt = {id:operationId, seq:7, outcome:'unknown', error:'本次用卡待核对'};
+  const newer = {id:'b'.repeat(32), seq:8, outcome:'confirmed', warning:'更晚的已知用卡'};
+  const ui = await page({receipt, onList:() => snapshot,
+    countResponse:{source:'live', available_count:1},
+    latestResponse:() => Response.json({operation:newer}),
+    onTimer:(fn, delay) => { if (delay === 1000) unlock = fn; }});
+  await ui.click('use');
+  unlock();
+  await ui.click('query');
+  assert.ok(!ui.requests.some(([,url]) => url.endsWith('/operations/latest')));
+  snapshot = {reset_card_operations:{21:newer}};
+  await ui.refresh();
+  assert.match(ui.html(), /本次用卡待核对/);
+  assert.doesNotMatch(ui.html(), /更晚的已知用卡/);
+  assert.match(ui.html(), /data-card-action="use"[^>]+aria-disabled="true"/);
+  await ui.click('use');
+  assert.equal(ui.requests.filter(([method]) => method === 'POST').length, 1);
+});
+
+test('a delayed latest receipt is hidden when the row loses verification during lookup', async () => {
+  const receipt = {id:operationId, seq:7, outcome:'confirmed', warning:'只能从当前授权看到'};
+  let release, snapshot = {};
+  const held = new Promise(resolve => {release = resolve;});
+  const ui = await page({onList:() => snapshot, latestResponse:() => held,
+    countResponse:{source:'live', available_count:1}});
+  const lookup = ui.click('query');
+  await new Promise(setImmediate);
+  assert.ok(ui.requests.some(([,url]) => url.endsWith('/operations/latest')));
+  snapshot = {private_access_partial:true, verified_private_accounts:[]};
+  await ui.refresh();
+  release(Response.json({operation:receipt}));
+  await lookup;
+  assert.doesNotMatch(ui.html(), /只能从当前授权看到/);
+  assert.match(ui.html(), /data-card-action="use"[^>]+aria-disabled="true"/);
 });
 
 test('confirmed receipt survives quota-read denial and is visible after reopening the page', async () => {

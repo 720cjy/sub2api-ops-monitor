@@ -3,7 +3,8 @@
 let accounts=[], updated="", warning="", cacheSampled="";
 let scheduleReadonlyReason = "";
 let cardReadonlyReason = "";
-let schedulingEnabled = false, canReviewCards = false, tuningReview = null;
+let schedulingEnabled = false, canReviewCards = false;
+let tuningReviews = [], tuningReviewConflict = null, tuningReviewPending = false;
 const schedulePending = new Set();
 const scheduleUncertain = scheduleClient.load();
 const scheduleRevisions = new Map();
@@ -13,6 +14,7 @@ function saveScheduleRequests() {
   scheduleClient.save(scheduleUncertain);
 }
 const cardLookups = new Map();
+const cardCooldowns = new Set();
 const visibleCards = new Set();
 const queuedCardReads = new Set();
 const cardCountTtl = 5 * 60 * 1000;
@@ -68,8 +70,12 @@ function quotaCell(account) {
     '<span class="quota-percent">'+used+'%</span>'+remaining+'</div>'+sampled;
 }
 
+function pendingCardOperation(operation) {
+  return ['pending', 'unknown'].includes(operation?.outcome);
+}
+
 function cardBlocked(state) {
-  return Boolean(state?.waitingFor || ['pending', 'unknown'].includes(state?.operation?.outcome));
+  return Boolean(state?.waitingFor || state?.receiptUnverified || pendingCardOperation(state?.operation));
 }
 
 function cardReceipt(operation) {
@@ -90,18 +96,18 @@ function cardOutput(state) {
   return [receipt, state?.quotaPending ? '扣卡已确认，额度待更新' : '', state?.message].filter(Boolean).join(' · ');
 }
 
-function cardUseHint(state) {
+function cardUseHint(id, state) {
   if (state?.pending) return '正在核对重置卡，请稍候';
   if (cardBlocked(state)) return '上次用卡待核对，请先查询回执';
-  if (state?.justSubmitted) return '已提交用卡，请勿连点';
+  if (cardCooldowns.has(id)) return '用卡记录刚更新，请勿连点';
   if (state?.countLoading) return '正在查询卡数';
   if (state?.countSource === 'cached') return '缓存卡数仅供查看，用卡需要实时余额';
   if (currentCardCount(state) === 0) return '没有可用的重置卡';
   return spendableCount(state) ? '核验通过后立即使用 1 张重置卡。影子账号请改选母账号' : '请先查询实时可用卡数';
 }
 
-function cardUseDisabled(state) {
-  return Boolean(state?.pending || state?.justSubmitted || state?.countLoading || cardBlocked(state) || !spendableCount(state));
+function cardUseDisabled(id, state) {
+  return Boolean(state?.pending || cardCooldowns.has(id) || state?.countLoading || cardBlocked(state) || !spendableCount(state));
 }
 
 function resetCardControl(account) {
@@ -113,8 +119,8 @@ function resetCardControl(account) {
   return '<div class="reset-cards" data-card-count="'+account.id+'"><span class="reset-card-count" role="status" title="'+esc(count.title)+'">'+
     esc(count.label)+'</span><button type="button" data-card-action="use" data-account="'+account.id+
     '" aria-label="为'+esc(account.name)+'使用重置卡，核验通过后立即扣 1 张"'+
-    (useUnavailable ? ' disabled' : '')+' title="'+esc(useUnavailable || cardUseHint(state))+'"'+
-    ' aria-disabled="'+Boolean(useUnavailable || cardUseDisabled(state))+'">使用重置卡</button>'+
+    (useUnavailable ? ' disabled' : '')+' title="'+esc(useUnavailable || cardUseHint(account.id, state))+'"'+
+    ' aria-disabled="'+Boolean(useUnavailable || cardUseDisabled(account.id, state))+'">使用重置卡</button>'+
     '<button type="button" data-card-action="query" data-account="'+account.id+'" aria-label="'+esc(account.name)+
     ' 的重置卡查询" aria-disabled="'+Boolean(state?.pending)+'">重置卡查询</button>'+
     '<button type="button" data-card-action="acknowledge" data-account="'+account.id+'"'+
@@ -127,8 +133,8 @@ function showCardState(id, state) {
   if (cardLookups.get(id) !== state) return;
   const button = el('rows').querySelector('[data-card-action="use"][data-account="'+id+'"]');
   if (!button) return;
-  button.setAttribute('aria-disabled', String(button.disabled || cardUseDisabled(state)));
-  if (!button.disabled) button.title = cardUseHint(state);
+  button.setAttribute('aria-disabled', String(button.disabled || cardUseDisabled(id, state)));
+  if (!button.disabled) button.title = cardUseHint(id, state);
   const group = button.closest('.reset-cards');
   group.querySelector('[data-card-action="query"]').setAttribute('aria-disabled', String(state.pending));
   const acknowledge = group.querySelector('[data-card-action="acknowledge"]');
@@ -253,15 +259,20 @@ async function cardRequest(id, suffix, options = {}, background = false) {
   return {response, result};
 }
 
+function validCardOperation(operation) {
+  return operation && /^[0-9a-f]{32}$/.test(operation.id) && Boolean(cardReceipt(operation));
+}
+
 function recordOperation(state, operation) {
-  if (!operation || !/^[0-9a-f]{32}$/.test(operation.id) || !cardReceipt(operation)) return;
-  if (state.waitingFor === operation.id) state.waitingFor = null;
+  if (!validCardOperation(operation)) return;
+  if (state.waitingFor === operation.id && !pendingCardOperation(operation)) state.waitingFor = null;
   // A slower list request can return after a POST. Ledger order is independent of the clock.
   const previous = state.operation;
+  if (state.waitingFor && previous?.id === state.waitingFor && operation.id !== state.waitingFor) return;
   if (previous && previous.seq > operation.seq) return;
   if (previous?.id === operation.id) {
     if (previous.outcome !== 'pending' && operation.outcome === 'pending') return;
-    if (previous.outcome === 'acknowledged' && operation.outcome === 'unknown') return;
+    if (!pendingCardOperation(previous) && pendingCardOperation(operation)) return;
   }
   if (operation.outcome === 'confirmed' && (previous?.id !== operation.id || previous?.outcome !== 'confirmed')) {
     state.quotaPending = true;
@@ -278,7 +289,7 @@ function mergeQuota(account, sample) {
 }
 
 async function refreshUsedQuota(id, state) {
-  if (!state.quotaPending || cardLookups.get(id) !== state) return;
+  if (!state.operation || !state.quotaPending || cardLookups.get(id) !== state) return;
   const op = state.operation;
   try {
     const {response, result} = await cardRequest(id, '?sample=1', {}, true);
@@ -296,39 +307,54 @@ async function refreshUsedQuota(id, state) {
 }
 
 async function refreshReceipt(id, state) {
-  const operationId = state.waitingFor || state.operation?.id;
-  const {response, result} = await cardRequest(id, '/operations/'+(operationId || 'latest'));
-  if (response.status === 409 && result.receipt_status === 'awaiting_submission') return result.error;
-  if (response.status === 404) {
-    if (result.receipt_status !== 'not_received' || !operationId || state.waitingFor !== operationId)
-      return '暂时无法核验账号或用卡回执，请稍后再次查询';
-    if (!canReviewCards || cardLookups.get(id) !== state) return;
-    // The server invalidated the original ticket. Read the latest ledger entry
-    // so a different operator's pending spend still blocks this account.
-    const latest = await cardRequest(id, '/operations/latest');
-    if (!canReviewCards || cardLookups.get(id) !== state || state.waitingFor !== operationId) return;
-    const operation = latest.result.operation;
-    if (!latest.response.ok || (operation !== null && (!operation ||
-        !/^[0-9a-f]{32}$/.test(operation.id) || !cardReceipt(operation))))
-      throw Error('暂时无法核对最新用卡记录');
-    recordOperation(state, operation);
-    state.waitingFor = null;
+  const operator = currentOperator;
+  const revision = state.receiptRevision;
+  const current = () => canReviewCards && operator === currentOperator && cardLookups.get(id) === state &&
+    revision === state.receiptRevision;
+  const operationId = state.waitingFor || (pendingCardOperation(state.operation) ? state.operation.id : null);
+  let notReceived = false;
+  state.receiptUnverified = true;
+  if (operationId) {
+    const {response, result} = await cardRequest(id, '/operations/'+operationId);
+    if (!current()) throw Error('用卡记录读取期间账号权限或操作员已变化');
+    if (response.status === 409 && result.receipt_status === 'awaiting_submission') return result.error;
+    notReceived = response.status === 404 && result.receipt_status === 'not_received' && state.waitingFor === operationId;
+    if (!notReceived) {
+      if (!response.ok || !validCardOperation(result.operation) || result.operation.id !== operationId)
+        throw Error('暂时无法核对用卡回执');
+      recordOperation(state, result.operation);
+      if (pendingCardOperation(result.operation)) {
+        state.receiptUnverified = false;
+        return;
+      }
+    }
+  }
+  // A settled or unreceived submission does not account for another operator's newer spend.
+  const {response, result} = await cardRequest(id, '/operations/latest');
+  if (!current()) throw Error('用卡记录读取期间账号权限或操作员已变化');
+  if (!response.ok || (result.operation !== null && !validCardOperation(result.operation)))
+    throw Error('暂时无法核对最新用卡记录');
+  if (notReceived) state.waitingFor = null;
+  recordOperation(state, result.operation);
+  state.receiptUnverified = false;
+  if (notReceived) {
     return '服务端确认未收到本次用卡提交。请核对最新记录和卡数后再操作。';
   }
-  if (!response.ok) throw Error(result.error || '暂时无法核对用卡记录');
-  recordOperation(state, result.operation);
 }
 
 async function queryCard(id, state) {
   const notes = [];
   const lookupAfterCount = canReviewCards && privateAccessPartial && !verifiedPrivateAccounts.has(id);
-  if (canReviewCards && cardBlocked(state) && !lookupAfterCount) {
+  async function lookup() {
     try {
       const note = await refreshReceipt(id, state);
       if (note) notes.push(note);
     } catch {
       notes.push('暂时无法核对用卡回执，请稍后再次查询');
     }
+  }
+  if (canReviewCards && !lookupAfterCount) {
+    await lookup();
     if (cardLookups.get(id) !== state) return;
     state.message = notes.join(' · ');
     showCardState(id, state);
@@ -350,12 +376,7 @@ async function queryCard(id, state) {
   if (lookupAfterCount && canReviewCards && cardLookups.get(id) === state) {
     // A denied quota read can refresh the list. Verify the receipt afterwards
     // so its own fresh detail authorization decides whether it can be shown.
-    try {
-      const note = await refreshReceipt(id, state);
-      if (note) notes.push(note);
-    } catch {
-      notes.push('暂时无法核对用卡回执，请稍后再次查询');
-    }
+    await lookup();
   }
   await refreshUsedQuota(id, state);
   if (cardLookups.get(id) === state) state.message = notes.join(' · ');
@@ -375,6 +396,16 @@ async function postCard(id, body, state) {
   return result;
 }
 
+function coolDownCardUse(id) {
+  cardCooldowns.add(id);
+  setTimeout(() => {
+    cardCooldowns.delete(id);
+    const state = cardLookups.get(id);
+    if (state) showCardState(id, state);
+    else render();
+  }, 1000);
+}
+
 el('rows').addEventListener('keydown', event => {
   if (event.repeat && event.key === 'Enter' && event.target.closest('button[data-card-action="use"]')) {
     event.preventDefault();
@@ -390,7 +421,7 @@ el('rows').addEventListener('click', async event => {
   const operator = currentOperator;
   const state = cardLookups.get(id) || {};
   if (!account?.reset_cards_supported || state.pending || (action !== 'query' && !canReviewCards)) return;
-  if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || state.justSubmitted || state.countLoading || cardBlocked(state))) return;
+  if (action === 'use' && (cardReadonlyReason || account.reset_card_shadow || cardCooldowns.has(id) || state.countLoading || cardBlocked(state))) return;
   if (action === 'use' && !spendableCount(state)) {
     showCardState(id, state);
     updateVisibleCardCounts();
@@ -426,7 +457,10 @@ el('rows').addEventListener('click', async event => {
     }});
     if (cardLookups.get(id) !== state) return;
     recordOperation(state, result.operation);
-    if (!response.ok) throw Error(result.error || '查询失败');
+    if (!response.ok) {
+      if (response.status === 409 && validCardOperation(result.operation)) coolDownCardUse(id);
+      throw Error(result.error || '查询失败');
+    }
     setCardCount(state, result);
     state.message = state.countSummary;
     const active = accounts.find(row => row.id === id);
@@ -441,11 +475,7 @@ el('rows').addEventListener('click', async event => {
       return;
     }
     // A fast response can re-enable the row between the clicks of a double-click.
-    state.justSubmitted = true;
-    setTimeout(() => {
-      state.justSubmitted = false;
-      showCardState(id, state);
-    }, 1000);
+    coolDownCardUse(id);
     state.waitingFor = result.operation_id;
     state.message = '正在提交用卡…';
     showCardState(id, state);
@@ -799,38 +829,82 @@ el('rows').addEventListener('click', async event => {
 });
 
 
-function showTuningControls(health, ticket) {
-  const status = el('tuning-health'), button = el('tuning-review');
-  status.textContent = health ? ['自动调参', health.error || health.waiting,
-    health.last_evaluated_at ? '最近完成评估 '+sampleFormatter.format(Date.parse(health.last_evaluated_at)) : '尚无已完成评估'].filter(Boolean).join(' · ') : '';
-  tuningReview = schedulingEnabled ? ticket : null;
-  button.hidden = !tuningReview;
-  button.textContent = tuningReview ? '核对并结案 · 账号 '+ticket.account_id : '';
+function selectedTuningReview() {
+  const ref = el('tuning-review-account').value;
+  return tuningReviews.find(ticket => ticket.operation_id === ref);
 }
 
-el('tuning-review').onclick = async () => {
-  const ticket = tuningReview;
-  if (!ticket || !schedulingEnabled) return;
+function renderTuningReview() {
+  const select = el('tuning-review-account'), button = el('tuning-review');
+  const conflictButton = el('tuning-review-conflict'), ticket = selectedTuningReview();
+  select.hidden = tuningReviews.length < 2;
+  select.disabled = button.disabled = conflictButton.disabled = tuningReviewPending;
+  button.hidden = !ticket;
+  button.textContent = ticket ? '核对并结案 · 账号 '+ticket.account_id : '';
+  conflictButton.hidden = !ticket || tuningReviewConflict?.ref !== ticket.operation_id;
+}
+
+function showTuningControls(health, ticket, tickets) {
+  const status = el('tuning-health'), select = el('tuning-review-account');
+  status.textContent = health ? ['自动调参', health.error || health.waiting,
+    health.last_evaluated_at ? '最近完成评估 '+sampleFormatter.format(Date.parse(health.last_evaluated_at)) : '尚无已完成评估'].filter(Boolean).join(' · ') : '';
+  tuningReviews = schedulingEnabled ? (tickets ?? (ticket ? [ticket] : [])) : [];
+  const previous = select.value;
+  select.innerHTML = tuningReviews.map(row => '<option value="'+esc(row.operation_id)+'">账号 '+esc(row.account_id)+'</option>').join('');
+  select.value = tuningReviews.some(row => row.operation_id === previous) ? previous : tuningReviews[0]?.operation_id || '';
+  if (tuningReviewConflict?.ref !== select.value) tuningReviewConflict = null;
+  renderTuningReview();
+}
+
+el('tuning-review-account').onchange = () => {
+  tuningReviewConflict = null;
+  renderTuningReview();
+};
+
+async function closeTuningReview(acceptConflict = false) {
+  const ticket = selectedTuningReview();
+  if (!ticket || !schedulingEnabled || tuningReviewPending) return;
   const before = ticket.before, after = ticket.after;
   const action = {remove:'移出原分组', return:'恢复原分组', adjust:'优先级调整'}[ticket.action];
-  if (!confirm(ticket.phase === 'policy' ? '请在主站核对账号 '+ticket.account_id+' 的'+action+
+  const conflict = tuningReviewConflict;
+  if (acceptConflict && conflict?.ref !== ticket.operation_id) return;
+  const message = acceptConflict ? '请在主站确认账号 '+ticket.account_id+' 的回组写入已经结束，当前仅在原分组 '+
+    conflict.group+'，实际并发/优先级为 '+conflict.actual.concurrency+'/'+conflict.actual.priority+
+    '，原操作目标为 '+after.concurrency+'/'+after.priority+'。确认后记录实际参数并暂挂该账号。' :
+    ticket.phase === 'policy' ? '请在主站核对账号 '+ticket.account_id+' 的'+action+
       '和优先级 '+before.priority+' → '+after.priority+'。确认写入已结束？实际符合目标则接手记录，保持原值则暂挂，状态不符会阻止结案。' :
       '已在主站核对账号 '+ticket.account_id+' 的调参记录（并发/优先级 '+before.concurrency+'/'+before.priority+
-      ' → '+after.concurrency+'/'+after.priority+'），并确认该写入已经结束？结案后此账号保持暂挂，其他账号继续评估。')) return;
-  const button = el('tuning-review');
-  button.disabled = true;
+      ' → '+after.concurrency+'/'+after.priority+'），并确认该写入已经结束？结案后此账号保持暂挂，其他账号继续评估。';
+  if (!confirm(message)) return;
+  const payload = {account_id:ticket.account_id, operation_id:ticket.operation_id};
+  if (acceptConflict) Object.assign(payload, {accept_parameter_conflict:true, observed_parameters:conflict.actual});
+  tuningReviewPending = true;
+  tuningReviewConflict = null;
+  renderTuningReview();
+  const operator = currentOperator;
   try {
     const response = await fetch('/api/tuning/close-review', {method:'POST', redirect:'manual', cache:'no-store',
       signal:AbortSignal.timeout(30000), headers:{'Content-Type':'application/json','X-Ops-Token':writeToken},
-      body:JSON.stringify({account_id:ticket.account_id, operation_id:ticket.operation_id})});
+      body:JSON.stringify(payload)});
     if (loginExpired(response)) return discardSnapshot('访问已失效，请重新登录', true);
     const result = await response.json();
+    const observed = result.parameter_conflict;
+    if (response.status === 409 && observed?.actual && observed.return_group === ticket.return_group &&
+        schedulingEnabled && currentOperator === operator && selectedTuningReview()?.operation_id === ticket.operation_id) {
+      tuningReviewConflict = {ref:ticket.operation_id, group:observed.return_group, actual:observed.actual};
+    }
     if (!response.ok) throw Error(result.error || '结案失败，请刷新核对');
     await refreshAccounts();
   } catch (error) {
     el('tuning-health').textContent = error.message || '暂时无法读取结案回执';
-  } finally { button.disabled = false; }
-};
+  } finally {
+    tuningReviewPending = false;
+    renderTuningReview();
+  }
+}
+
+el('tuning-review').onclick = () => closeTuningReview();
+el('tuning-review-conflict').onclick = () => closeTuningReview(true);
 
 const foldLabels = new Map([
   ['normal', '正常账号'], ['expired', '过期账号'], ['error', '异常'], ['stopped', '调度停止']
@@ -1184,11 +1258,14 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   expiresAt = now + maxSnapshotAge - age;
   clearTimeout(expiryTimer);
   expiryTimer = setTimeout(expireSnapshot, expiresAt - now);
-  if (currentOperator !== snapshot.current_operator) closeDetail();
+  if (currentOperator !== snapshot.current_operator) {
+    tuningReviewConflict = null;
+    closeDetail();
+  }
   currentOperator = snapshot.current_operator;
   schedulingEnabled = snapshot.scheduling_enabled === true;
   scheduleReadonlyReason = snapshot.scheduling_readonly_reason || snapshot.schedule_store_error || '';
-  showTuningControls(snapshot.tuning_health, snapshot.tuning_review);
+  showTuningControls(snapshot.tuning_health, snapshot.tuning_review, snapshot.tuning_reviews);
   const previouslyAuthorized = canReviewCards;
   canReviewCards = (snapshot.reset_card_receipts_enabled ?? snapshot.reset_cards_enabled) === true;
   cardReadonlyReason = snapshot.reset_cards_readonly_reason || snapshot.reset_card_store_error ||
@@ -1262,12 +1339,16 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
       // Remove old receipt text and invalidate late callbacks. Keep only a
       // sent operation's nonce so checking access again cannot spend twice.
       const state = cardLookups.get(id);
-      const waitingFor = state.waitingFor || (cardBlocked(state) && state.operation?.id);
+      const waitingFor = state.waitingFor || (pendingCardOperation(state.operation) && state.operation.id);
       if (state.querying) {
         state.operation = null;
         state.message = '';
         state.waitingFor = waitingFor;
-      } else if (waitingFor) cardLookups.set(id, {waitingFor});
+        state.receiptUnverified = canReviewCards;
+        state.receiptRevision = (state.receiptRevision || 0) + 1;
+      } else if (waitingFor || state.receiptUnverified) {
+        cardLookups.set(id, {waitingFor, receiptUnverified:state.receiptUnverified});
+      }
       else cardLookups.delete(id);
     }
   }

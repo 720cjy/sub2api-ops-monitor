@@ -361,7 +361,7 @@ body:has(#account-detail:modal) { overflow: hidden; }
       <div class="quick-filters" aria-label="快捷筛选">
         <button type="button" class="quick-filter" data-quick-filter="quota-high" aria-pressed="false" title="近 7 天额度已用至少 90%">额度即将用完</button>
         <button type="button" class="quick-filter" data-quick-filter="proxy-expiring" aria-pressed="false" title="代理将在 3 天内到期或已到期">代理即将到期</button>
-        <div class="tuning-info"><small id="tuning-health" role="status"></small> <button type="button" id="tuning-review" hidden></button> <a href="/#tuning">自动调参总开关</a></div>
+        <div class="tuning-info"><small id="tuning-health" role="status"></small> <select id="tuning-review-account" aria-label="待核对账号" hidden></select> <button type="button" id="tuning-review" hidden></button> <button type="button" id="tuning-review-conflict" hidden>按实际参数结案</button> <a href="/#tuning">自动调参总开关</a></div>
       </div>
       <div class="scroll" tabindex="0" role="region" aria-label="账号统计表，可横向滚动">
         <table id="account-table" aria-labelledby="account-list-title">

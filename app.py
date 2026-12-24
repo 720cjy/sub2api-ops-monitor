@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, deque
 from itertools import chain
 import fcntl
 import ipaddress
@@ -25,7 +25,7 @@ import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -68,6 +68,8 @@ TUNING_ACCOUNTS = (account_tuning.ids("OPS_ACCOUNT_TUNING_ACCOUNT_IDS")
 TUNING_GROUPS = account_tuning.ids("OPS_ACCOUNT_TUNING_GROUP_IDS", 8) if TUNING_ENABLED else frozenset()
 TUNING_API_KEY = os.getenv("OPS_ACCOUNT_TUNING_API_KEY", "").strip() if TUNING_ENABLED else ""
 tuning_status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样"}
+tuning_recovery_failures = (None, None, {})
+breaker_retry = (None, None, {})
 TUNING_MEMBERSHIP_KEY = os.getenv("OPS_ACCOUNT_TUNING_MEMBERSHIP_API_KEY", "").strip()
 
 AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
@@ -322,9 +324,17 @@ class APIError(RuntimeError):
 class ScopeReadError(RuntimeError):
     """Safe to show to a named operator. Never include the upstream error body."""
 
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 class HistoryPageLimit(APIError):
     """A populated time window exceeded the configured background sampling budget."""
+
+
+class UsagePaginationError(APIError):
+    """The usage pages could not be combined into a complete window."""
 
 
 class CapacityDeferred(RuntimeError):
@@ -460,6 +470,13 @@ class Client:
             body.extend(chunk)
         return bytes(body)
 
+    def http_error_detail(self, response, deadline=None):
+        with response:
+            try:
+                return self.read_body(response, 500, deadline).decode("utf-8", "replace")
+            except (OSError, HTTPException, EOFError):
+                return "错误响应体读取未完成"
+
     def get(self, path: str, extra_query: dict[str, str] | None = None, *, deadline: float | None = None) -> Any:
         query_values = {"page": "1", "page_size": str(PAGE_SIZE)}
         if extra_query:
@@ -469,8 +486,7 @@ class Client:
             with (self._urlopen(request) if deadline is None else self._urlopen(request, deadline=deadline)) as response:
                 body = self.read_body(response, 8 * 1024 * 1024, deadline)
         except urllib.error.HTTPError as exc:
-            with exc:
-                raw_error = self.read_body(exc, 500, deadline).decode("utf-8", "replace")
+            raw_error = self.http_error_detail(exc, deadline)
             if exc.code == 404 and path.startswith(f"{ROTATION_API}/operations/"):
                 try:
                     result = unwrap(json.loads(raw_error))
@@ -484,6 +500,8 @@ class Client:
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise APIError(f"连接失败 {path}: {reason}") from None
+        except (HTTPException, EOFError):
+            raise APIError(f"读取失败 {path}：响应未完成") from None
         try:
             return json.loads(body.decode("utf-8")) if body else None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -500,11 +518,13 @@ class Client:
             with self._urlopen(request) as response:
                 body = response.read(8 * 1024 * 1024)
         except urllib.error.HTTPError as exc:
-            detail = redact_text(exc.read(500).decode("utf-8", "replace"))
-            raise APIError(f"HTTP {exc.code} {path}: {detail}") from None
+            detail = redact_text(self.http_error_detail(exc))
+            raise APIError(f"HTTP {exc.code} {path}: {detail}", status=exc.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise APIError(f"写入失败 {path}: {reason}") from None
+        except (HTTPException, EOFError):
+            raise APIError(f"写入结果未确认 {path}：响应未完成") from None
         try:
             return json.loads(body.decode("utf-8")) if body else None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -726,14 +746,20 @@ class Client:
     def usage_window(self, start: datetime, end: datetime, on_page: Any) -> None:
         """Read paginated usage rows; the API filters by local dates, so trim times locally."""
         path = "/api/v1/admin/usage"
+        lower, upper = start.timestamp(), end.timestamp()
         local_start = start.astimezone(timezone.utc)
         local_end = (end - timedelta(microseconds=1)).astimezone(timezone.utc)
+        requested_size = 1000
         query = {
             "start_date": local_start.date().isoformat(),
             "end_date": local_end.date().isoformat(), "timezone": "UTC",
             "sort_by": "created_at", "sort_order": "desc", "exact_total": "false",
-            "page_size": "1000",
+            "page_size": str(requested_size),
         }
+        size = requested_size
+        seen = set()
+        last = None
+        expected_page = False
         for number in range(1, MAX_API_PAGES + 1):
             raw = self.get(path, dict(query, page=str(number)))
             data = unwrap(raw)
@@ -742,24 +768,41 @@ class Client:
                 batch = next((data[key] for key in ("items", "results", "records", "data")
                               if isinstance(data.get(key), list)), None)
             meta = page_meta(raw)
+            returned_size = meta.get("page_size", size)
             if ((isinstance(raw, dict) and raw.get("code") not in (None, 0, 200))
                     or not isinstance(batch, list) or meta.get("page", number) != number
-                    or meta.get("page_size", 1000) <= 0):
-                raise APIError("用量分页响应无效")
+                    or not 0 < returned_size <= requested_size or len(batch) > returned_size):
+                raise UsagePaginationError("用量分页响应无效")
+            if number > 1 and returned_size != size:
+                raise UsagePaginationError("用量分页页长变化，窗口未完整同步")
+            size = returned_size
+            # With exact_total=false the total is a hint that the server saw
+            # another page. It may legitimately change as the scan progresses.
+            pages = meta.get("pages")
+            more = pages > number if pages is not None else meta.get("total", 0) > number * size
+            if (more and len(batch) < size) or (expected_page and not batch):
+                raise UsagePaginationError("用量分页提前结束，窗口未完整同步")
             selected = []
             for item in batch:
                 ts = parse_time(item.get("created_at")) if isinstance(item, dict) else None
                 if ts is None:
-                    raise APIError("用量记录时间无效")
-                if start.timestamp() <= ts < end.timestamp():
+                    raise UsagePaginationError("用量记录时间无效")
+                key = record_key(item)
+                if key in seen or (last is not None and ts > last):
+                    raise UsagePaginationError("用量分页出现重复或乱序，窗口未完整同步")
+                seen.add(key)
+                last = ts
+                if lower <= ts < upper:
                     selected.append(item)
             if selected:
                 on_page(selected)
             # created_at desc, including all pages tied at the inclusive lower bound.
-            last = parse_time(batch[-1].get("created_at")) if batch else None
-            if not batch or len(batch) < (meta.get("page_size") or 1000) or (last is not None and last < start.timestamp()):
+            if not more and (len(batch) < size or pages == number):
                 return
-        raise APIError(f"{path} 历史分页未读取完整")
+            if last is not None and last < lower:
+                return
+            expected_page = more
+        raise HistoryPageLimit(f"{path} 达到后台历史采样页数上限")
 
 
 def pick(item: dict[str, Any], *keys: str) -> Any:
@@ -791,13 +834,13 @@ def error_dedup_id(error: dict[str, Any]) -> str:
 
 
 def candidate_available(account: dict[str, Any], model: str | None, current: float, *,
-                        breaker_removal: bool = False) -> bool:
+                        breaker_removal: bool = False, strict_limits: bool = False) -> bool:
     """Conservative subset of Sub2API's account scheduling checks."""
     if account.get("schedulable") is not True or str(account.get("status") or "").lower() != "active":
         return False
     for field in ("rate_limit_reset_at", "overload_until", "temp_unschedulable_until"):
         value = account.get(field)
-        if value:
+        if value or (strict_limits and value not in (None, "")):
             parsed = parse_time(value)
             if parsed is None or parsed > current:
                 return False
@@ -829,12 +872,15 @@ def candidate_available(account: dict[str, Any], model: str | None, current: flo
             continue
         if not isinstance(limits, dict):
             return False
-        for name in model_keys.intersection(limits):
+        names = limits if strict_limits else model_keys.intersection(limits)
+        for name in names:
             value = limits[name]
             until = parse_time(value.get("rate_limit_reset_at") if isinstance(value, dict) else value)
             # Only the confirmed 503 target can leave during a valid model cooldown.
             # Malformed data and all account-wide restrictions still block the write.
-            if until is None or (until > current and not breaker_removal):
+            if until is None or (strict_limits and (not isinstance(name, str) or not name.strip())):
+                return False
+            if name in model_keys and until > current and not breaker_removal:
                 return False
     return True
 
@@ -1644,6 +1690,23 @@ def eligible_model_backup(account, model, current):
     return model in explicit_models(account) and candidate_available(account, model, current)
 
 
+def automatic_action_models(full, scoped, current, breaker_removal):
+    models = explicit_models(full)
+    if not models:
+        return None
+    mapping = full["credentials"]["model_mapping"]
+    credentials = scoped.get("credentials")
+    if isinstance(credentials, dict) and "model_mapping" in credentials and credentials["model_mapping"] != mapping:
+        return None
+    # Restricted reads may omit mappings; use the verified full mapping to check aliases.
+    restricted = {field: full[field] for field in ("status", "expires_at", "auto_pause_on_expired") if field in full}
+    restricted.update(scoped, credentials={"model_mapping": mapping})
+    if all(candidate_available(row, model, current, breaker_removal=breaker_removal, strict_limits=True)
+           for row in (full, restricted) for model in models):
+        return mapping
+    return None
+
+
 def update_memberships(memberships: dict[str, list[str]], account_id: str, account: dict[str, Any]) -> None:
     for ids in memberships.values():
         if account_id in ids:
@@ -1913,6 +1976,7 @@ class Store:
                                        "remove_ready": False, "restore_ready": not rotation["restore_error"]}
 
     def health(self) -> dict[str, Any]:
+        tuning = tuning_health() if TUNING_ENABLED else None
         with self.lock:
             completed = self.last_poll_completed
             error = self.rotation.storage_error
@@ -1926,9 +1990,9 @@ class Store:
             readiness = self.rotation_readiness
             if not error and readiness["required"]:
                 error = readiness["error"]
-            if TUNING_ENABLED and tuning_status["error"] and not error:
-                error = tuning_status["error"]
-            return {"tuning": dict(tuning_status) if TUNING_ENABLED else None, "rotation": readiness, "ok": not error, "error": error, "last_success_at": self.value["last_success_at"],
+            if tuning and not error:
+                error = tuning["error"] or tuning["recovery_error"]
+            return {"tuning": tuning, "rotation": readiness, "ok": not error, "error": error, "last_success_at": self.value["last_success_at"],
                     "last_persisted_at": self.rotation.last_persisted_at}
 
     def _normalize(self, upstream_raw: list[dict[str, Any]], request_raw: list[dict[str, Any]], logs_raw: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2148,7 +2212,17 @@ class Store:
 
         def fetch_window(client: Client, lower: datetime, upper: datetime) -> None:
             batch = []
-            client.usage_window(lower, upper, lambda page: batch.extend(normalize_usage(row) for row in page))
+
+            def stage(page):
+                batch.extend(normalize_usage(row) for row in page)
+
+            try:
+                client.usage_window(lower, upper, stage)
+            except UsagePaginationError:
+                # Offset pagination can move while the source is being written.
+                # Retry once from page one, with the original time bounds.
+                batch.clear()
+                client.usage_window(lower, upper, stage)
             # This worker is the sole writer. Keep the large merge outside the monitor lock.
             with self.lock:
                 previous = self.value["usage_logs"]
@@ -2282,13 +2356,15 @@ class TuningBackend:
                 and explicit_models(current) == explicit_models(fresh)
                 and account_tuning.parameters(fresh) == original and self.full_groups_match(account_id, fresh))
 
-    def backups(self, account_id, target, *, minimum=None, detail_reader=None):
+    def backups(self, account_id, target, *, minimum=None, group_minima=None, detail_reader=None):
         required = explicit_models(target)
         memberships = set(group_ids_for(target))
         if not required or not memberships:
             return False
         excluded = schedule_journal.pending_pauses() | {str(account_id)} | self.excluded_backups
         checks = {(group, model): 0 for group in memberships for model in required}
+        group_minima = group_minima or {}
+        healthy = dict.fromkeys(group_minima, 0)
         resting = {(str(entry["account_id"]), entry["group_id"]) for entry in store.rotation.entries.values()
                    if entry["status"] != "ready"}
         path = "/api/v1/admin/accounts"
@@ -2303,7 +2379,7 @@ class TuningBackend:
             entries, meta = rows(response), page_meta(response)
             for entry in entries:
                 key = str(entry.get("id"))
-                if (not key.isascii() or not key.isdecimal() or key in seen or key in excluded
+                if (not key.isascii() or not key.isdecimal() or key.startswith("0") or key in seen or key in excluded
                         or not memberships.intersection(group_ids_for(entry)) or entry.get("platform") != target.get("platform")):
                     continue
                 if read_budget <= 0:
@@ -2313,19 +2389,27 @@ class TuningBackend:
                 backup = read_account(detail_reader or self.client, key, deadline=deadline)
                 if backup.get("platform") != target.get("platform") or not account_tuning.parameters(backup):
                     continue
+                stamp = time.time()
+                models = {model for model in explicit_models(backup) if candidate_available(backup, model, stamp)}
                 for group in memberships.intersection(group_ids_for(backup)):
                     if (key, group) in resting:
                         continue
                     recent = store.rotation.recent_failures
                     group_scope = json.dumps([target["platform"], str(group), ""])
-                    for model in required:
+                    if recent.get(group_scope, {}).get(key, 0) >= stamp - ERROR_LOOKBACK_SECONDS:
+                        continue
+                    countable = False
+                    for model in models if group in healthy else models & required:
                         scope = json.dumps([target["platform"], str(group), model])
-                        stamp = time.time()
-                        if (any(recent.get(item, {}).get(key, 0) >= stamp - ERROR_LOOKBACK_SECONDS for item in (scope, group_scope))
-                                or not eligible_model_backup(backup, model, stamp)):
+                        if recent.get(scope, {}).get(key, 0) >= stamp - ERROR_LOOKBACK_SECONDS:
                             continue
-                        checks[group, model] += 1
-                if min(checks.values()) >= (minimum or MIN_GROUP_MODEL_CAPACITY):
+                        countable = True
+                        if model in required:
+                            checks[group, model] += 1
+                    if group in healthy:
+                        healthy[group] += countable
+                if (min(checks.values()) >= (minimum or MIN_GROUP_MODEL_CAPACITY)
+                        and all(healthy[group] >= minimum for group, minimum in group_minima.items())):
                     return True
             if not entries or (meta.get("pages") is not None and page >= meta["pages"]):
                 break
@@ -2429,7 +2513,12 @@ class EventBackend(TuningBackend):
     def scope():
         return TUNING_GROUPS
 
-    def inspect(self, aid, groups, resting=None, *, ungrouped=False, candidate=False, breaker_removal=False):
+    @staticmethod
+    def can_review(state, aid):
+        return TUNING_READY and not state["trial"] and pilot_matches(state.get("pilot", {}), aid)
+
+    def inspect(self, aid, groups, resting=None, *, ungrouped=False, candidate=False,
+                automatic=False, breaker_removal=False, review=False):
         if (not TUNING_ALL and aid not in TUNING_ACCOUNTS) or schedule_journal.pending(aid):
             return None
         with store.rotation.lock:
@@ -2441,21 +2530,23 @@ class EventBackend(TuningBackend):
         source = "完整成员"
         try:
             full = read_account(self.membership_reader, str(aid))
-            if candidate and (set(group_ids_for(full)) != groups or full.get("status") != "active"
-                              or full.get("schedulable") is not True):
+            if (candidate or automatic) and (set(group_ids_for(full)) != groups or full.get("status") != "active"
+                                             or full.get("schedulable") is not True):
                 return None
             source = "调参身份"
             row = self.detail(aid)
         except APIError as exc:
-            if not candidate:
+            if not (candidate or automatic):
                 raise
             code = f"（HTTP {exc.status}）" if type(exc.status) is int else ""
-            raise ScopeReadError(f"账号 #{aid} 的{source}读取失败{code}，请检查读取权限、分组和主站连接") from None
+            raise ScopeReadError(f"账号 #{aid} 的{source}读取失败{code}，请检查读取权限、分组和主站连接",
+                                 status=exc.status) from None
         params = account_tuning.parameters(full)
-        if (not params or not 1 <= params["priority"] <= 4 or params != account_tuning.parameters(row)
+        if (not params or (not review and not 1 <= params["priority"] <= 4)
+                or params != account_tuning.parameters(row)
                 or any(r.get("platform") != "openai" or r.get("type") != "oauth"
                        or r.get("schedulable") is not True for r in (row, full))
-                or not self.full_groups_match(aid, row, full=full, allow_empty=bool(resting) or ungrouped)):
+                or not self.full_groups_match(aid, row, full=full, allow_empty=bool(resting) or ungrouped or review)):
             return None
         # Sub2API recreates group bindings with one-based ranks. Do not drop custom ranks.
         links = full.get("account_groups") or []
@@ -2463,7 +2554,12 @@ class EventBackend(TuningBackend):
                or link["priority"] != 1 for link in links):
             return None
         members = sorted(group_ids_for(full))
-        if ungrouped:
+        if review:
+            if (len(members) > 1 or any(group not in groups for group in members)
+                    or group_ids_for(row) != members or (members and full.get("status") != "active")
+                    or not self.full_groups_match(aid, full, full=row, allow_empty=True)):
+                return None
+        elif ungrouped:
             if members:
                 return None
         elif resting:
@@ -2473,6 +2569,13 @@ class EventBackend(TuningBackend):
                 return None
         elif not members or not set(members) <= groups or full.get("status") != "active":
             return None
+        if automatic:
+            if len(members) != 1 or group_ids_for(row) != members:
+                return None
+            models = automatic_action_models(full, row, self.now(), breaker_removal)
+            if not models:
+                return None
+            return dict(params, groups=members, models=models)
         if candidate:
             models = explicit_models(full)
             now = self.now()
@@ -2484,15 +2587,20 @@ class EventBackend(TuningBackend):
     def matches(self, aid, expected):
         return self.inspect(aid, TUNING_GROUPS, ungrouped=not expected["groups"]) == expected
 
-    def allowed(self, aid, before, after):
+    def allowed(self, aid, before, after, *, models=None, breaker_removal=False):
         if before["groups"] and (not after["groups"] or after["priority"] > before["priority"]):
             target = read_account(self.membership_reader, str(aid))
-            if sorted(group_ids_for(target)) != before["groups"] or not self.backups(
-                    aid, target, minimum=max(2, MIN_GROUP_CAPACITY, MIN_GROUP_MODEL_CAPACITY),
-                    detail_reader=self.membership_reader):
+            if (sorted(group_ids_for(target)) != before["groups"]
+                    or (models is not None and (not explicit_models(target)
+                                                or target["credentials"]["model_mapping"] != models))
+                    or not self.backups(aid, target, minimum=max(2, MIN_GROUP_CAPACITY, MIN_GROUP_MODEL_CAPACITY),
+                                        detail_reader=self.membership_reader)):
                 return False
         if not before["groups"]:
             return self.inspect(aid, TUNING_GROUPS, {"groups": after["groups"]}) == before
+        if models is not None:
+            fresh = self.inspect(aid, TUNING_GROUPS, automatic=True, breaker_removal=breaker_removal)
+            return fresh == dict(before, models=models)
         return self.matches(aid, before)
 
     def apply(self, aid, before, after):
@@ -2757,7 +2865,7 @@ def production_candidates(backend, group):
         full = group_candidates(backend.membership_reader, group, operating=True)
     except APIError as exc:
         code = f"（HTTP {exc.status}）" if type(exc.status) is int else ""
-        raise ScopeReadError(f"{source}分组目录读取失败{code}，未变更名单") from None
+        raise ScopeReadError(f"{source}分组目录读取失败{code}，未变更名单", status=exc.status) from None
     if scoped != full:
         raise ScopeReadError("调参身份与完整成员读取到的投产名单不一致，请核对权限或稍后重试")
     if any(i >= 2**53 for i in scoped):
@@ -3017,11 +3125,83 @@ def rollout(aid, group, version, actor, requested=None):
         return "", allowed
 
 
-def policy_logs(cursors, end, *, cancel=None):
+def policy_logs(cursors, end, *, cancel=None, checkpoint=None, required=()):
     base, key = account_monitor._config()
-    reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key, cancel=cancel)
-    return account_policy.collect(reader.get, min(cursors.values()) - account_policy.OVERLAP,
-                                  end, cursors, TUNING_GROUPS)
+    reader = account_monitor._DailyOverloadReader(account_monitor._opener(), base, key, cancel=cancel,
+                                                 checkpoint=checkpoint)
+    start = min(cursors.values()) - account_policy.OVERLAP
+    missing = {f"{account_policy.ERRORS}/{row_id}" for row_id in required}
+
+    def read(path, params=None):
+        result = reader.get(path, params)
+        missing.discard(path)
+        return result
+
+    try:
+        events = account_policy.collect(read, start, end, cursors, TUNING_GROUPS)
+    except account_policy.IncompleteSample as exc:
+        exc.missing_count = len(missing)
+        raise
+    if missing:
+        raise account_policy.IncompleteSample({}, events, len(missing))
+    return events
+
+
+def tuning_health():
+    health = {**tuning_status, "overdue_count": None, "oldest_overdue_seconds": None,
+              "unconfirmed_count": None, "overdue_reasons": {}, "recovery_error": ""}
+    if not TUNING_READY:
+        return health
+    try:
+        current = time.time()
+        state = account_tuner.read()
+        nodes = state.get("event_policy", {})
+        overdue = [(int(aid), node) for aid, node in nodes.items()
+                   if "rest" in node and node["rest"]["until"] <= current]
+        health["unconfirmed_count"] = sum("intent" in node for node in nodes.values())
+        oldest = min((node["rest"]["until"] for _, node in overdue), default=None)
+        health.update(overdue_count=len(overdue), oldest_overdue_seconds=max(0, int(current - oldest))
+                      if oldest is not None else 0)
+    except (*account_monitor.CARD_STORE_ERRORS, AttributeError, TypeError, ValueError, KeyError, OverflowError):
+        health.update(recovery_error="调参恢复账本暂不可读", overdue_count=None,
+                      oldest_overdue_seconds=None, unconfirmed_count=None)
+        return health
+
+    pilot = state.get("pilot", {})
+    paused = state.get("paused", False) and not pilot.get("checking")
+    health["recovery_mode"] = ("paused" if paused else "active" if any(policy_flags(state).values())
+                               else "recovery_only")
+    owner, version, failures = tuning_recovery_failures
+    in_scope = policy_control_available() and (scope_confirmed(pilot) or pilot.get("checking"))
+    reasons = Counter()
+    for aid, node in overdue:
+        if paused:
+            reason = "paused"
+        elif aid in state["holds"]:
+            reason = "held"
+        elif not in_scope or not pilot_matches(pilot, aid) or state["trial"]:
+            reason = "authorization_or_scope"
+        elif "intent" in node:
+            reason = "unconfirmed"
+        elif (owner is account_tuner and version == state["control_version"]
+              and failures.get(aid) == node["rest"]["until"]):
+            reason = "restore_failed"
+        else:
+            reason = "waiting_for_restore"
+        reasons[reason] += 1
+    health["overdue_reasons"] = dict(reasons)
+    for field in ("breaker_gap", "last_breaker_gap"):
+        gap = state.get(field)
+        if gap:
+            health[field] = {key: gap[key] for key in ("start", "end", "first_seen_at", "confirmed_hits")}
+    if "breaker_gap" in health:
+        owner, first_seen, retry = breaker_retry
+        retry = retry if owner is account_tuner and first_seen == state["breaker_gap"]["first_seen_at"] else {}
+        health["breaker_gap"].update(retry, reason="incomplete_upstream_attempts",
+                                     scope="whole_sampled_group", truncated_count=len(state["breaker_gap"]["rows"]))
+    if "last_breaker_gap" in health:
+        health["last_breaker_gap"].update(reason="outside_backfill", scope="whole_sampled_group")
+    return health
 
 
 def policy_scores(nodes, group, stamp):
@@ -3157,7 +3337,73 @@ def change_tuning(running, version, actor, aid, members=None):
         return ""
 
 
+def save_breaker_gap(state, gap, *, archive=None):
+    with tuning_write_lock:
+        live = account_tuner.read()
+        if (live.get("paused") or live["trial"] or live["control_version"] != state["control_version"]
+                or live.get("pilot") != state.get("pilot") or live.get("holds") != state["holds"]):
+            return False
+        if archive is not None:
+            live["last_breaker_gap"] = archive
+        if gap is None:
+            live.pop("breaker_gap", None)
+        elif archive is None and live.get("breaker_gap") == gap:
+            return True
+        else:
+            live["breaker_gap"] = gap
+        account_tuner.save(live)
+    return True
+
+
+def collect_breaker_events(state, cursors, end, stamp, checkpoint):
+    global breaker_retry
+    start = min(cursors.values()) - account_policy.OVERLAP
+    gap = state.get("breaker_gap")
+    last_gap = state.get("last_breaker_gap")
+    changed = "开关或记录已变化，本轮停止"
+    if gap:
+        # Age out the affected rows individually rather than discard the rest of a valid window.
+        expired = [logged for logged in gap["rows"].values() if logged < start]
+        if expired:
+            last_gap = {key: gap[key] for key in ("start", "first_seen_at", "confirmed_hits")}
+            last_gap.update(end=math.nextafter(max(expired), math.inf))
+            remaining = {row: logged for row, logged in gap["rows"].items() if logged >= start}
+            gap = {**gap, "rows": remaining} if remaining else None
+            if not save_breaker_gap(state, gap, archive=last_gap):
+                return {}, changed
+    owner, first_seen, retry = breaker_retry
+    retry = retry if gap and owner is account_tuner and first_seen == gap["first_seen_at"] else {}
+    if stamp < retry.get("next_retry_at", 0):
+        return {}, "上游尝试详情不完整，等待重采"
+    try:
+        events = policy_logs(cursors, end, cancel=tuning_wakeup, checkpoint=checkpoint,
+                             required=gap["rows"] if gap else ())
+    except account_policy.IncompleteSample as exc:
+        checkpoint()
+        previous = gap or {"start": start, "end": end, "first_seen_at": int(stamp), "confirmed_hits": 0, "rows": {}}
+        incomplete = {**previous, "rows": {**previous["rows"], **exc.truncated},
+                      "confirmed_hits": max(previous["confirmed_hits"], exc.confirmed_hits)}
+        if set(exc.truncated) - previous["rows"].keys():
+            incomplete["end"] = end
+        if not save_breaker_gap(state, incomplete):
+            return {}, changed
+        attempts = retry.get("attempts", 0) + 1
+        breaker_retry = (account_tuner, incomplete["first_seen_at"], {"attempts": attempts,
+                         "missing_count": exc.missing_count,
+                         "next_retry_at": int(EventBackend.now()) + min(300, 10 * 2 ** min(attempts, 5))})
+        return {}, "上游尝试详情不完整，整组暂停新增自动调参，等待重采"
+    checkpoint()
+    if gap and not save_breaker_gap(state, None):
+        return {}, changed
+    if last_gap:
+        # Parent records in a newer range can still carry attempts from an unresolved older range.
+        events = {member: [event for event in hits if event[0] >= last_gap["end"]]
+                  for member, hits in events.items()}
+    return events, ""
+
+
 def event_cycle(stamp):
+    global tuning_recovery_failures
     if not policy_control_available():
         return "自动调参缺少可暂停调参的授权操作员，未运行"
     end = int(stamp) - account_policy.LAG
@@ -3197,6 +3443,8 @@ def event_cycle(stamp):
     def evaluate(member, events, score=None):
         with tuning_write_lock, store.rotation.lock:
             live = account_tuner.read()
+            if not policy_control_available():
+                raise APIError("调参授权变化，停止写入", status=403)
             if (live.get("paused") or live.get("control_version") != version or live["trial"]
                     or live.get("pilot") != pilot or live["event_policy"].get(str(member)) != nodes[str(member)]):
                 return "开关或记录已变化，本轮停止"
@@ -3208,14 +3456,44 @@ def event_cycle(stamp):
                 backend.excluded_backups = excluded_backups
                 return account_policy.process(account_tuner, live, backend, member, events,
                                               end, TUNING_GROUPS, score=score)
-            except (APIError, CapacityDeferred, ScopeReadError):
+            except (APIError, ScopeReadError) as exc:
+                if exc.status in (401, 403):
+                    raise
+                return "账号读写未确认，检查权限及待核对记录"
+            except (CapacityDeferred, IncompleteRead):
                 return "账号读写未确认，检查权限及待核对记录"
 
-    # Always complete recoveries first. A broken usage endpoint must not strand a resting account.
+    # The same event-policy writer can service a deadline between reads without dropping the sample.
     waiting = ""
-    for member in pending:
+    failures = {}
+    tuning_recovery_failures = (account_tuner, version, failures)
+    due = deque(sorted((nodes[str(member)]["rest"]["until"], member) for member in pending
+                       if "rest" in nodes[str(member)]))
+    attempted = set()
+
+    def recover(member, until=None):
+        nonlocal waiting
+        attempted.add(member)
         error = evaluate(member, ())
+        if error and until is not None:
+            failures[member] = until
         waiting = waiting or error
+
+    def recovery_checkpoint():
+        while due:
+            until, member = due[0]
+            delay = until - EventBackend.now()
+            if delay > 0:
+                return delay
+            due.popleft()
+            if member not in attempted:
+                recover(member, until)
+        return float("inf")
+
+    recovery_checkpoint()
+    for member in pending:
+        if member not in attempted and "intent" in nodes[str(member)]:
+            recover(member)
     if pilot.get("auto_enroll") and not follows_group(pilot):
         return "整组授权已变化，停止新调参，请核对"
     if pilot.get("auto_enroll") and not roster_status.get("checked"):
@@ -3233,7 +3511,11 @@ def event_cycle(stamp):
         cursors[member] = max(node["cursor"], end - account_policy.DAY)
     if not cursors:
         return waiting or ("" if pending else "等待首个完整采样区间")
-    events = policy_logs(cursors, end, cancel=tuning_wakeup) if rules["breaker"] else {}
+    events = {}
+    if rules["breaker"]:
+        events, sample_error = collect_breaker_events(state, cursors, end, stamp, recovery_checkpoint)
+        if sample_error:
+            return waiting or sample_error
     breaking = {i for i in cursors if rules["breaker"]
                 and (events.get(i) or account_policy.pending_overload(nodes[str(i)]))}
     regular = {i: nodes[str(i)] for i in cursors if i not in breaking}
@@ -3249,12 +3531,14 @@ def event_cycle(stamp):
         excluded_backups.update(str(i) for i, node in regular.items()
                                 if account_policy.slow_backup(node, scores.get(i), stamp))
     for member in sorted(breaking):
+        recovery_checkpoint()
         error = evaluate(member, events.get(member, ()))
         waiting = waiting or error
     observations = {}
     for member, node in regular.items():
         score = scores.get(member)
         if account_policy.may_adjust(score, adjust=rules["ttft"], tps=tps):
+            recovery_checkpoint()
             error = evaluate(member, (), score)
             waiting = waiting or error
         else:
@@ -3381,6 +3665,8 @@ def tuning_loop():
             reason = "上游采样返回业务错误" if type(exc) is RuntimeError else "采样、参数写入或回读失败"
             if isinstance(exc, TuningSampleError):
                 reason = str(exc)
+            if isinstance(exc, (APIError, ScopeReadError)) and exc.status in (401, 403):
+                reason = "上游管理接口拒绝授权，已停止本轮写入"
             try:
                 with tuning_write_lock:
                     if tuning_wakeup.is_set():
@@ -3507,40 +3793,73 @@ def read_pause_backups(client, protected, resting, excluded, platform, deadline)
     return backups
 
 
+def pause_backup_exclusions(state, stamp):
+    # The directory can still list a backup affected by a pending operation or a recent slow batch.
+    rules = policy_flags(state)
+    return {key for key, node in state.get("event_policy", {}).items()
+            if "rest" in node or "intent" in node or (rules["breaker"] and account_policy.pending_overload(node))
+            or (rules.get("tps") and account_policy.slow_backup(node, None, stamp))}
+
+
 def check_tuned_pause(account_id, row):
     """Called under the tuning and rotation locks before reserving a manual pause."""
     state = account_tuner.read()
-    if account_id not in registered_accounts(state) and not TUNING_GROUPS.intersection(group_ids_for(row)):
-        return
+    memberships = set(group_ids_for(row))
+    resting_groups = {group for node in state.get("event_policy", {}).values()
+                      for group in (node.get("rest") or {}).get("groups", ())}
+    resting_groups.update(group for node in state.get("event_policy", {}).values()
+                          if node.get("intent", {}).get("action") == "remove"
+                          for group in node["intent"].get("before", {}).get("groups", ()))
+    membership_known = any(isinstance(row.get(key), list) for key in ("group_ids", "groups"))
+    protected = memberships & resting_groups if membership_known else resting_groups
+    managed = account_id in registered_accounts(state) or TUNING_GROUPS.intersection(memberships)
+    if not protected and (not managed or not TUNING_READY):
+        return None
+    if not TUNING_READY:
+        raise RotationConflict("无法核实静置分组的授权，本次未暂停")
     store.rotation.ensure_storage()
     backend = EventBackend()
-    # A live directory can still list accounts with unsettled operations, a
-    # deferred 503 removal or a recent slow batch. They cannot cover this pause.
-    rules = policy_flags(state)
-    stamp = time.time()
-    backend.excluded_backups = {
-        key for key, node in state.get("event_policy", {}).items()
-        if "rest" in node or "intent" in node
-        or (rules["breaker"] and account_policy.pending_overload(node))
-        or (rules.get("tps") and account_policy.slow_backup(node, None, stamp))
-    }
+    backend.excluded_backups = pause_backup_exclusions(state, time.time())
     # Scoped detail omits model mappings. Keep discovery scoped and
     # use the same full read-only detail checks as automatic tuning.
-    scoped = backend.detail(account_id)
-    full = read_account(backend.membership_reader, str(account_id))
-    if (not backend.full_groups_match(account_id, scoped, full=full)
-            or scoped.get("schedulable") is not True or full.get("schedulable") is not True
-            or not backend.backups(account_id, full, detail_reader=backend.membership_reader)):
-        raise RotationConflict("无法确认该账号暂停后的逐模型备用容量")
+    def read_target():
+        scoped = backend.detail(account_id)
+        full = read_account(backend.membership_reader, str(account_id))
+        if (not backend.full_groups_match(account_id, scoped, full=full)
+                or scoped.get("schedulable") is not True or full.get("schedulable") is not True
+                or (membership_known and set(group_ids_for(full)) != memberships)):
+            raise RotationConflict("账号分组或调度状态已变化，本次未暂停")
+        return full
+
+    full = read_target()
+    old_groups = {entry["group_id"] for entry in store.rotation.entries.values() if entry["status"] != "ready"}
+    group_minima = dict.fromkeys(set(group_ids_for(full)) & (resting_groups | old_groups), MIN_GROUP_CAPACITY)
+    if not backend.backups(account_id, full, group_minima=group_minima,
+                           detail_reader=backend.membership_reader):
+        raise RotationConflict("无法确认该账号暂停后的分组或逐模型备用容量")
+
+    def revalidate():
+        store.rotation.ensure_storage()
+        fresh = read_target()
+        if (sorted(group_ids_for(fresh)) != sorted(group_ids_for(full))
+                or fresh.get("platform") != full.get("platform") or not explicit_models(fresh)
+                or fresh["credentials"]["model_mapping"] != full["credentials"]["model_mapping"]):
+            raise RotationConflict("账号分组、平台或模型已变化，本次未暂停")
+
+    return revalidate
 
 
-def begin_schedule_change(client, account_id, row, operation_id, desired, membership_version):
+def begin_schedule_change(client, account_id, row, operation_id, desired, membership_version, revalidate=None):
     """Serialize pause intents with stock membership writes, including after restart."""
     if desired or not STOCK_ROTATION:
+        if revalidate:
+            revalidate()
         return schedule_journal.begin(account_id, operation_id, desired)
     rotation = store.rotation
 
     def reserve_pause():
+        if revalidate:
+            revalidate()
         seq = schedule_journal.begin(account_id, operation_id, False)
         if seq:
             rotation.schedule_revision += 1
@@ -3560,6 +3879,8 @@ def begin_schedule_change(client, account_id, row, operation_id, desired, member
             return reserve_pause()
         signature = rotation.file_signature, rotation.schedule_revision
         excluded = schedule_journal.pending_pauses() | {str(account_id)}
+        if TUNING_ENABLED:
+            excluded |= pause_backup_exclusions(account_tuner.read(), time.time())
         platform = str(row.get("platform") or "").lower()
         for gid in protected:
             failures = rotation.recent_failures.get(json.dumps([platform, str(gid), ""]), {})
@@ -3681,9 +4002,9 @@ def _account_schedule(account_id, actor, *, expected=None, desired=None, operati
             if desired == expected:
                 return 200, {**observe(row), "outcome": "verified"}
             try:
-                if TUNING_ENABLED and TUNING_READY and desired is False:
-                    check_tuned_pause(account_id, row)
-                intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired, membership_version)
+                revalidate = check_tuned_pause(account_id, row) if TUNING_ENABLED and desired is False else None
+                intent_seq = begin_schedule_change(client, account_id, row, operation_id, desired, membership_version,
+                                                   revalidate=revalidate)
             except RotationConflict as exc:
                 audit("capacity_blocked")
                 return 409, {"outcome": "not_sent", "error": str(exc)}
@@ -3933,21 +4254,27 @@ class Handler(BaseHTTPRequestHandler):
                         change = {**change, **observed}
                 row = {**row, **change}
             rows.append(row)
-        review = None
+        reviews = []
         if TUNING_ENABLED:
             try:
                 tuning = account_tuner.read()
                 registered = registered_accounts(tuning)
                 can_manage = can_schedule and named_tuning_operator(actor)
                 if can_manage:
-                    review = account_tuner.review_ticket(tuning)
-                    if not review:
-                        review = account_policy.ticket(tuning, registered)
+                    if tuning["trial"]:
+                        trial = account_tuner.review_ticket(tuning)
+                        if trial:
+                            reviews = [trial]
+                    else:
+                        reviews = [ticket for ticket in account_policy.tickets(tuning, registered)
+                                   if EventBackend.can_review(tuning, ticket["account_id"])
+                                   and access.get(ticket["account_id"]) != "denied"]
                 rows = [{**row, "tuning": tuning_display(row, tuning, snapshot, can_resume=can_manage)}
                         if row["id"] in registered else row for row in rows]
             except (*account_monitor.CARD_STORE_ERRORS, ValueError):
                 notes.append("自动调参状态暂不可读取")
-        self.send_json(200, {**snapshot, "tuning_review": review, "tuning_health": tuning_status if TUNING_ENABLED else None, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
+        self.send_json(200, {**snapshot, "tuning_review": reviews[0] if reviews else None, "tuning_reviews": reviews,
+                             "tuning_health": tuning_status if TUNING_ENABLED else None, "accounts": rows, "total": len(rows), "scheduling_enabled": can_schedule,
                              "schedule_store_error": schedule_error, "scheduling_readonly_reason": readonly_reason or schedule_error,
                              "reset_cards_enabled": can_use and not card_readonly_reason,
                              "reset_card_receipts_enabled": can_use,
@@ -4314,20 +4641,34 @@ class Handler(BaseHTTPRequestHandler):
             if not named_tuning_operator(actor):
                 return self.send_json(403, {"error": "当前操作员未获授权核对调参"})
             payload = self.read_write_payload()
-            if (set(payload) != {"account_id", "operation_id"} or type(payload["account_id"]) is not int
+            fields = {"account_id", "operation_id"}
+            accept_conflict = "accept_parameter_conflict" in payload
+            actual = None
+            if accept_conflict:
+                fields.update(("accept_parameter_conflict", "observed_parameters"))
+                actual = payload.get("observed_parameters")
+                if (payload["accept_parameter_conflict"] is not True or not isinstance(actual, dict)
+                        or set(actual) != {"priority", "concurrency"} or not account_tuning.parameters(actual)):
+                    return self.send_json(400, {"error": "请明确确认主站实际参数"})
+            if (set(payload) != fields or not account_policy.positive(payload["account_id"])
                     or not isinstance(payload["operation_id"], str) or not re.fullmatch("[0-9a-f]{32}", payload["operation_id"])):
                 return self.send_json(400, {"error": "无效调参核对记录"})
+            conflict = {}
             try:
-                with tuning_write_lock:
-                    if TUNING_READY and payload["account_id"] in registered_accounts() and not account_tuner.read()["trial"]:
-                        with store.rotation.lock:
-                            closed = account_policy.reconcile(account_tuner, EventBackend(), payload["account_id"],
-                                                              payload["operation_id"], redact_text(actor))
+                with account_tuner.ledger._account_lock("event-policy", wait=True), tuning_write_lock:
+                    aid, ref = payload["account_id"], payload["operation_id"]
+                    if account_tuner.read()["trial"]:
+                        closed = not accept_conflict and account_tuner.close_review(aid, ref, redact_text(actor))
                     else:
-                        closed = account_tuner.close_review(payload["account_id"], payload["operation_id"], redact_text(actor))
-            except (APIError, *account_monitor.CARD_STORE_ERRORS):
+                        with store.rotation.lock:
+                            closed = account_policy.reconcile(account_tuner, EventBackend(), aid, ref, redact_text(actor),
+                                                              observed_parameters=actual, conflict=conflict)
+            except (APIError, HTTPException, *account_monitor.CARD_STORE_ERRORS):
                 return self.send_json(503, {"error": "调参结案记录保存失败"})
-            return self.send_json(200 if closed else 409, {"closed": closed} if closed else {"error": "试调记录已变化，请刷新"})
+            if conflict:
+                return self.send_json(409, {"error": "主站已回原分组，参数与原操作不同，请核对实际值",
+                                            "parameter_conflict": conflict})
+            return self.send_json(200 if closed else 409, {"closed": closed} if closed else {"error": "调参记录暂无法结案，请刷新并核对主站"})
         resume_tuning = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,17})/tuning/resume", parsed.path)
         if TUNING_ENABLED and resume_tuning:
             account_id = int(resume_tuning[1])

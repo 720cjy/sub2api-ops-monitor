@@ -25,6 +25,14 @@ LAG = 0
 ERRORS = "/api/v1/admin/ops/upstream-errors"
 
 
+class IncompleteSample(ValueError):
+    def __init__(self, truncated, events, missing_count=0):
+        super().__init__("上游尝试详情已截断或缺失")
+        self.truncated = dict(truncated)
+        self.confirmed_hits = sum(map(len, events.values()))
+        self.missing_count = missing_count
+
+
 def stamp(value):
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if dt.tzinfo is None:
@@ -42,7 +50,8 @@ def pages(read, path, params):
     for page in range(1, 101):
         data = read(path, dict(params, page=page))
         items, count, total = data["items"], data["pages"], data["total"]
-        if (not isinstance(items, list) or type(count) is not int or count < 0
+        if (not isinstance(items, list) or len(items) > params.get("page_size", 500)
+                or type(count) is not int or count < 0
                 or type(total) is not int or total < 0 or (not items and total)):
             raise ValueError("invalid policy page")
         for item in items:
@@ -62,6 +71,7 @@ def pages(read, path, params):
 def collect(read, start, end, pilot, groups):
     """Require both status and the complete overload message on one attributable upstream attempt."""
     result = defaultdict(list)
+    truncated = {}
     lo, hi = [datetime.fromtimestamp(s, timezone.utc) for s in (start, end)]
     params = dict(start_time=lo.isoformat(), end_time=hi.isoformat(), view="all", page_size=500)
     for row, logged in pages(read, ERRORS, params):
@@ -73,7 +83,11 @@ def collect(read, start, end, pilot, groups):
                 or stamp(detail["created_at"]) != logged):
             raise ValueError("upstream detail mismatch")
         hits = {}
-        attempts = account_monitor._failed_attempts(detail, 0, float("inf"), for_breaker=True)
+        try:
+            attempts = account_monitor._failed_attempts(detail, 0, float("inf"), for_breaker=True)
+        except account_monitor.TruncatedAttempts:
+            truncated[str(row["id"])] = logged
+            continue
         for (account, at, status, _), matched in attempts:
             aid = int(account)
             if (status == 503 and matched and aid in pilot
@@ -81,6 +95,10 @@ def collect(read, start, end, pilot, groups):
                 hits[aid] = max(at, hits.get(aid, at))
         for aid, at in hits.items():
             result[aid].append((at, "e"+str(row["id"]), BREAKER_HIT))
+    if truncated:
+        # A missing attempt may have failed over through any account in this group.
+        # Preserve verified positive evidence for diagnostics, but certify no clean accounts.
+        raise IncompleteSample(truncated, result)
     return result
 
 
@@ -290,11 +308,13 @@ def resumed_sampling(node, now):
     return saved
 
 
-def record_external_return(tuner, state, backend, aid, node, groups, actor):
+def record_external_return(tuner, state, backend, aid, node, groups, actor, *, observed=None):
     rest = node["rest"]
     if rest.get("kind") not in RETURNABLE_RESTS or not rest.get("groups") or not set(rest["groups"]) <= groups:
         return False
-    observed = backend.inspect(aid, groups)
+    intent = node.get("intent")
+    if observed is None and not intent:
+        observed = backend.inspect(aid, groups)
     if not observed or observed["groups"] != rest["groups"]:
         return False
     now = backend.now()
@@ -303,12 +323,23 @@ def record_external_return(tuner, state, backend, aid, node, groups, actor):
                   account_id=str(aid), original_group=rest["groups"][0], rest_kind=rest["kind"],
                   scheduled_return=rest["until"], reason="主站已回原分组，Monitor 回读确认",
                   previous=params, target=params)
-    if actor:
-        record["actor"] = actor
+    if intent:
+        # Keep the original intent, parameters and actor in the same journal entry.
+        ref = intent["id"]
+        record = dict(intent["event"], external=True, verified_at=now, reviewer=actor, reviewed_at=now,
+                      operation_id=ref, parameter_conflict=True, actual=params,
+                      reason="人工确认已回原组，保留主站实际参数，账号暂挂")
+        record.setdefault("scheduled_return", rest["until"])
+        record.setdefault("original_group", rest["groups"][0])
+        tuner.mark_hold(state, aid)
+    else:
+        ref = secrets.token_hex(16)
+        if actor:
+            record["actor"] = actor
     if rest.get("started_at"):
         record["rest_started_at"] = rest["started_at"]
     state["accounts"].setdefault(str(aid), {}).update(current=params, verified_at=now)
-    checkpoint(tuner, state, aid, resumed_sampling(node, now), record["reason"], (secrets.token_hex(16), record))
+    checkpoint(tuner, state, aid, resumed_sampling(node, now), record["reason"], (ref, record))
     return True
 
 
@@ -392,9 +423,13 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         checkpoint(tuner, state, aid, planned, "")
         return ""
     planned = _plan_poll(node, events, end) if not resting and not verify else None
-    if not resting and state.get("pilot", {}).get("auto_enroll"):
+    models = None
+    breaker_removal = False
+    if not resting and not verify:
         breaker_removal = planned is not None and planned.get("rest", {}).get("kind") == BREAKER_HIT
-        before = backend.inspect(aid, groups, candidate=True, breaker_removal=breaker_removal)
+        before = backend.inspect(aid, groups, automatic=True, breaker_removal=breaker_removal)
+        if before:
+            models = before.pop("models")
     else:
         before = backend.inspect(aid, groups, resting)
     if before is None:
@@ -427,7 +462,9 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
     after = dict(before, priority=priority, groups=target)
     uncertain = any(item.get("intent", {}).get("action") == "remove"
                     for item in state["event_policy"].values())
-    if action == "remove" and (uncertain or not backend.allowed(aid, before, after)):
+    allowed = not (action == "remove" and uncertain) and backend.allowed(
+        aid, before, after, models=models, breaker_removal=breaker_removal)
+    if action == "remove" and not allowed:
         reason = "移组回执待核对" if uncertain else "备用容量不足或状态已变化"
         if planned["rest"]["kind"] == TPS_REST:
             # A stale slowdown must never become an unconditional queued removal.
@@ -437,7 +474,7 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
             planned["deferred"] = planned.pop("rest")
             checkpoint(tuner, state, aid, planned, "503 移组等待复核 · " + reason)
         return reason
-    if action != "remove" and not backend.allowed(aid, before, after):
+    if not allowed:
         if rule == "tps":
             checkpoint(tuner, state, aid, planned, "TPS 未调档，等待新样本 · 备用容量不足或状态已变化")
         return "备用容量不足或状态已变化"
@@ -475,29 +512,54 @@ def dispatch(tuner, state, backend, aid, node, before, after, planned, record):
     return "写入结果待核对，未重发"
 
 
-def ticket(state, pilot):
+def tickets(state, pilot):
     for key, node in state.get("event_policy", {}).items():
         intent = node.get("intent")
         if intent and int(key) in pilot:
             event = intent["event"]
-            return dict(account_id=int(key), operation_id=intent["id"], before=event["previous"],
-                        after=event["target"], action=intent["action"], phase="policy")
-    return None
+            row = dict(account_id=int(key), operation_id=intent["id"], before=event["previous"],
+                       after=event["target"], action=intent["action"], phase="policy")
+            rest = node.get("rest", {})
+            if intent["action"] == "return" and rest.get("kind") in RETURNABLE_RESTS and len(rest.get("groups", ())) == 1:
+                row["return_group"] = rest["groups"][0]
+            yield row
 
 
-def reconcile(tuner, backend, aid, ref, actor):
-    """A human may acknowledge a definitely unapplied request. Never resend it here."""
+def ticket(state, pilot):
+    return next(tickets(state, pilot), None)
+
+
+def reconcile(tuner, backend, aid, ref, actor, *, observed_parameters=None, conflict=None):
+    """Close a verified result with fresh observations. Never resend it here."""
     state = tuner.read()
     node = state.get("event_policy", {}).get(str(aid), {})
     intent = node.get("intent")
-    if not intent or intent["id"] != ref:
+    if not actor or not intent or intent["id"] != ref or not backend.can_review(state, aid):
         return False
-    if not set(intent["before"]["groups"] or intent["expected"]["groups"]) <= backend.scope():
+    original = intent["before"]["groups"] or intent["expected"]["groups"]
+    if original != [state["pilot"]["group"]] or set(original) != backend.scope():
         return False
-    if backend.matches(aid, intent["expected"]):
+    rest = node.get("rest", {})
+    return_conflict = (intent["action"] == "return" and rest.get("kind") in RETURNABLE_RESTS
+                       and rest.get("groups") == original)
+    if observed_parameters is not None and not return_conflict:
+        return False
+    observed = backend.inspect(aid, backend.scope(), review=True)
+    if observed is None:
+        return False
+    actual = {key: observed[key] for key in ("priority", "concurrency")}
+    if return_conflict and observed["groups"] == original and observed != intent["expected"]:
+        if observed_parameters == actual:
+            return record_external_return(tuner, state, backend, aid, node, backend.scope(), actor, observed=observed)
+        if conflict is not None:
+            conflict.update(return_group=original[0], actual=actual)
+        return False
+    if observed_parameters is not None and (observed["groups"] != original or observed_parameters != actual):
+        return False
+    if observed == intent["expected"]:
         settle(tuner, state, aid, node, backend.now())
         return True
-    if not backend.matches(aid, intent["before"]):
+    if observed != intent["before"]:
         return False
     node.pop("intent")
     if state.get("pilot", {}).get("checking") and intent["action"] == "remove":

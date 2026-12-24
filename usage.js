@@ -56,6 +56,7 @@ async function get(url, signal) {
     const seconds = Math.min(60, Math.max(1, data.retry_after));
     $('status').textContent = '查询繁忙，' + seconds + ' 秒后自动重试';
     await waitForRead(seconds, signal);
+    signal.throwIfAborted();
     $('status').textContent = '正在重试…';
   }
 }
@@ -202,32 +203,34 @@ async function load() {
   $('status').textContent = '查询中…';
   $('notice').textContent = '';
   $('content').hidden = true;
+  $('export').disabled = true;
   $('scope-label').textContent = scope.title;
   $('period').textContent = $('range-label').textContent + ' · 北京时间';
   current = null;
   renderMetrics(null);
   try {
     let result;
+    const reports = [];
     const {mode, ids} = scope;
-    if (scope.mode !== 'all') {
+    const rolling = query.get('range') === '24h';
+    if (mode !== 'all') {
       const updated = await get('/api/usage/catalog', request.signal);
       if (request.signal.aborted) return;
       catalog = updated;
-      const available = new Set(catalog[scope.mode].map(row => row.id));
-      if (scope.ids.some(id => !available.has(id))) throw new Error('账号或分组已变动，请重新选择查询范围');
+      const available = new Set(catalog[mode].map(row => row.id));
+      if (ids.some(id => !available.has(id))) throw new Error('账号或分组已变动，请重新选择查询范围');
     }
-    const accounts = members(scope.mode, scope.ids);
-    if (scope.mode !== 'all' && !accounts.length) throw new Error('没有可查询的账号，请重新选择查询范围');
-    if (scope.mode !== 'all') {
-      scope.title = selectionTitle(scope.mode, scope.ids, accounts);
+    const accounts = members(mode, ids);
+    if (mode !== 'all' && !accounts.length) throw new Error('没有可查询的账号，请重新选择查询范围');
+    if (mode !== 'all') {
+      scope.title = selectionTitle(mode, ids, accounts);
       $('scope-label').textContent = $('scope-title').textContent = scope.title;
     }
-    if (scope.mode === 'all' || range.range === '24h') {
+    if (mode === 'all' || rolling) {
       if (accounts.length) query.set('account_id', accounts.map(a => a.id).join(','));
       result = await get('/api/usage?' + query, request.signal);
     } else {
       // Serial requests keep large account selections cancellable and avoid a burst of admin reads.
-      const reports = [];
       for (const account of accounts) {
         if (request.signal.aborted) return;
         $('status').textContent = '查询账号 ' + (reports.length + 1) + ' / ' + accounts.length;
@@ -235,20 +238,20 @@ async function load() {
         const data = await get('/api/usage?' + query, request.signal);
         reports.push({...data, account});
       }
-      if (mode === 'groups' || accounts.length > 1) {
-        const updated = await get('/api/usage/catalog', request.signal);
-        if (request.signal.aborted) return;
-        const available = new Set(updated[mode].map(row => row.id));
-        const used = new Set(accounts.map(account => account.id));
-        const latest = members(mode, ids, updated);
-        if (ids.some(id => !available.has(id)) || latest.length !== used.size || latest.some(account => !used.has(account.id))) {
-          throw new Error('查询期间账号或分组成员已变化，请刷新后重新查询');
-        }
-        catalog = updated;
-      }
-      result = combine(reports);
     }
     if (request.signal.aborted) return;
+    if (mode === 'groups' || (!rolling && accounts.length > 1)) {
+      const updated = await get('/api/usage/catalog', request.signal);
+      if (request.signal.aborted) return;
+      const available = new Set(updated[mode].map(row => row.id));
+      const used = new Set(accounts.map(account => account.id));
+      const latest = new Set(members(mode, ids, updated).map(account => account.id));
+      if (ids.some(id => !available.has(id)) || latest.size !== used.size || [...latest].some(id => !used.has(id))) {
+        throw new Error('查询期间账号或分组成员已变化，请刷新后重新查询');
+      }
+      catalog = updated;
+    }
+    if (reports.length) result = combine(reports);
     current = result;
     render(result);
     $('status').textContent = '已更新 · ' + new Date().toLocaleTimeString('zh-CN', {timeZone: 'Asia/Shanghai', hour12: false});
@@ -541,6 +544,7 @@ function workbook(sheets) {
 }
 
 function exportReport() {
+  if (!current) return;
   const columns = ['请求数', '输入', '输出', '缓存写入', '缓存读取', '总 Token', '标准金额 $', '实际扣费 $'];
   const values = row => metrics.map(key => row[key]);
   const basis = $('basis').value;

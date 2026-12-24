@@ -339,6 +339,68 @@ test('an authorized operator can close a removed account trial without a visible
   assert.equal(ui.requests.filter(r => r.method === 'POST').length, 1);
 });
 
+test('policy review can select a second account and keeps its operation bound across refreshes', async () => {
+  const first = {account_id:21, operation_id:'a'.repeat(32), phase:'policy', action:'adjust',
+    before:{priority:1, concurrency:4}, after:{priority:2, concurrency:4}};
+  const second = {...first, account_id:22, operation_id:'b'.repeat(32)};
+  let reviews = [first, second];
+  const seen = [];
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[], updated_at:new Date().toISOString(),
+      scheduling_enabled:true, tuning_review:reviews[0], tuning_reviews:reviews});
+    assert.equal(url, '/api/tuning/close-review');
+    const payload = JSON.parse(options.body);
+    seen.push(payload);
+    if (payload.account_id === 21) return Response.json({error:'暂无法结案'}, {status:409});
+    reviews = [first];
+    return Response.json({closed:true});
+  });
+  const selector = ui.element('tuning-review-account');
+  assert.equal(selector.hidden, false);
+  assert.match(selector.innerHTML, /账号 21.*账号 22/);
+  await ui.element('tuning-review').onclick();
+  selector.value = second.operation_id;
+  selector.onchange();
+  reviews = [second, first];
+  await ui.refresh();
+  assert.equal(selector.value, second.operation_id);
+  assert.match(ui.element('tuning-review').textContent, /账号 22/);
+  await ui.element('tuning-review').onclick();
+  assert.deepEqual(seen, [first, second].map(row => ({account_id:row.account_id, operation_id:row.operation_id})));
+  assert.equal(selector.hidden, true);
+  assert.match(ui.element('tuning-review').textContent, /账号 21/);
+});
+
+test('a return conflict shows the actual parameters and requires a separate bound confirmation', async () => {
+  const review = {account_id:21, operation_id:'c'.repeat(32), phase:'policy', action:'return', return_group:19,
+    before:{priority:1, concurrency:4}, after:{priority:1, concurrency:4}};
+  const actual = {priority:2, concurrency:6};
+  let active = true;
+  const seen = [];
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[], updated_at:new Date().toISOString(),
+      scheduling_enabled:true, tuning_reviews:active ? [review] : []});
+    assert.equal(url, '/api/tuning/close-review');
+    seen.push(JSON.parse(options.body));
+    if (seen.length === 1) return Response.json({error:'请核对实际值', parameter_conflict:{return_group:19, actual}}, {status:409});
+    active = false;
+    return Response.json({closed:true});
+  });
+  const conflict = ui.element('tuning-review-conflict');
+  assert.equal(conflict.hidden, true);
+  await conflict.onclick();
+  assert.equal(seen.length, 0);
+  await ui.element('tuning-review').onclick();
+  const binding = {account_id:21, operation_id:review.operation_id};
+  assert.deepEqual(seen, [binding]);
+  assert.equal(conflict.hidden, false);
+  await conflict.onclick();
+  assert.match(ui.prompts.at(-1), /原分组 19，实际并发\/优先级为 6\/2，原操作目标为 4\/1/);
+  assert.deepEqual(seen, [binding, {...binding, accept_parameter_conflict:true, observed_parameters:actual}]);
+  assert.equal(conflict.hidden, true);
+  assert.equal(ui.element('tuning-review').hidden, true);
+});
+
 test('an unhealthy account with scheduling off counts as stopped and has an icon-only switch', async () => {
   const ui = await page(() => Response.json({updated_at:new Date().toISOString(), scheduling_enabled:true,
     accounts:[{...status(false), name:'fixture', status_category:'error', status:'异常'}]}));
