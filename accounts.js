@@ -299,9 +299,22 @@ async function refreshReceipt(id, state) {
   const operationId = state.waitingFor || state.operation?.id;
   const {response, result} = await cardRequest(id, '/operations/'+(operationId || 'latest'));
   if (response.status === 409 && result.receipt_status === 'awaiting_submission') return result.error;
-  if (response.status === 404) return result.receipt_status === 'not_received'
-    ? '暂未查到本次用卡回执，原凭证已失效。可核对主站用卡记录后重新载入页面。'
-    : '暂时无法核验账号或用卡回执，请稍后再次查询';
+  if (response.status === 404) {
+    if (result.receipt_status !== 'not_received' || !operationId || state.waitingFor !== operationId)
+      return '暂时无法核验账号或用卡回执，请稍后再次查询';
+    if (!canReviewCards || cardLookups.get(id) !== state) return;
+    // The server invalidated the original ticket. Read the latest ledger entry
+    // so a different operator's pending spend still blocks this account.
+    const latest = await cardRequest(id, '/operations/latest');
+    if (!canReviewCards || cardLookups.get(id) !== state || state.waitingFor !== operationId) return;
+    const operation = latest.result.operation;
+    if (!latest.response.ok || (operation !== null && (!operation ||
+        !/^[0-9a-f]{32}$/.test(operation.id) || !cardReceipt(operation))))
+      throw Error('暂时无法核对最新用卡记录');
+    recordOperation(state, operation);
+    state.waitingFor = null;
+    return '服务端确认未收到本次用卡提交。请核对最新记录和卡数后再操作。';
+  }
   if (!response.ok) throw Error(result.error || '暂时无法核对用卡记录');
   recordOperation(state, result.operation);
 }

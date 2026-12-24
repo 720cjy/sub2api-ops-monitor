@@ -239,6 +239,19 @@ test('the home page opens today’s request logs and still switches tabs and dat
     rules:{ttft:false,tps:true,breaker:true}}]);
   vm.runInContext("state.tuning.resting_count=2;renderTuningStatus(state.tuning)",context);
   assert.match(get('rotation').textContent,/2 个账号静置中.*到期回组/);
+  const recoveryOnly = get('recovery-only');
+  assert.equal(recoveryOnly.disabled, false);
+  recoveryOnly.onclick();
+  assert.deepEqual(posts.pop(), ['rules',{group_id:19,version:1,key_ref:'writer',members:context.roster,
+    rules:{ttft:false,tps:false,breaker:false}}]);
+  vm.runInContext('renderTuningStatus({...state.tuning,rules:{ttft:false,tps:false,breaker:false}})',context);
+  assert.equal(get('tuning-state').textContent,'仅恢复');
+  assert.equal(recoveryOnly.hidden,true);
+  recoveryOnly.onclick();
+  vm.runInContext('renderTuningStatus({...state.tuning,can_control:false})',context);
+  assert.equal(recoveryOnly.hidden,true);
+  recoveryOnly.onclick();
+  vm.runInContext('renderTuningStatus(state.tuning)',context);
   assert.equal(posts.length,0);
   assert.equal(toggle['aria-checked'],'true');
   toggle.onclick();

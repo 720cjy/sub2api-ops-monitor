@@ -68,7 +68,7 @@
 #scope-options small{display:block;margin-top:6px}
 #tuning #scope-start,#tuning #scope-cancel{margin:9px 8px 0 0;padding:7px 13px;border-radius:7px;background:var(--hub-accent-bg)}
 #tuning #scope-start{background:var(--hub-primary);color:var(--hub-primary-text)}
-#scope-start:disabled,#scope-preview:disabled{opacity:.6}
+#scope-start:disabled,#scope-preview:disabled,#recovery-only:disabled{opacity:.6}
 @container (max-width:920px){
   .rule-switches{gap:8px;padding-inline:12px}
   .rule-switches label{padding:10px 9px;gap:7px}
@@ -187,6 +187,7 @@
       <span id="tuning-zone">北京时间</span>
     </div>
     <a id="tuning-link" target="_blank" rel="noopener noreferrer" hidden>前往调参控制台</a>
+    <button type="button" id="recovery-only" title="关闭首字、TPS 和 503 规则，保留到期回组及回执核对" hidden disabled>仅保留恢复</button>
     <button type="button" id="scope-preview" hidden disabled>核对全部账号</button>
     <button type="button" id="scope-count" aria-controls="scope-saved" aria-expanded="false" hidden>名单与授权<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
   </div>
@@ -434,6 +435,10 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
     tps:tuning.rules?.tps ?? (!bound && !members.length && !tuning.checking)}};
   const draft = ruleDraft?.rules || rules;
   const inactiveRules = !ruleNames.some(name => rules[name]);
+  const recoveryOnly = $('recovery-only');
+  recoveryOnly.hidden = !(ready && bound && on && tuning.active && tuning.group_id && tuning.key_ref &&
+    Array.isArray(tuning.members) && !inactiveRules);
+  recoveryOnly.disabled = recoveryOnly.hidden || Boolean(controlBusy) || Boolean(scopePreview) || tuning.checking === true;
   const roster = tuning.roster || {};
   const following = ready && tuning.auto_enroll === true;
   const count = tuning.member_count ?? members.length;
@@ -497,7 +502,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
     (!on && (bound ? tuning.unconfirmed === true : !canPreview));
   $('tuning-state').textContent = controlBusy ? (controlBusy==='preview' ? '核对中' : '保存中') : scopePreview ? '待确认' :
     tuning.enabled === undefined ? '读取中' : tuning.enabled === false ? '只读' :
-    on ? (tuning.active ? '已开启' : '未生效') : paused ? '已暂停' : ready ? '未开启' : '不可操作';
+    on ? (tuning.active ? (inactiveRules ? '仅恢复' : '已开启') : '未生效') : paused ? '已暂停' : ready ? '未开启' : '不可操作';
   $('tuning-state').setAttribute('data-mode',warning ? 'warning' : on && !controlBusy ? 'active' : 'idle');
   toggle.title = toggle.disabled ? $('rotation').textContent : on ? '暂停自动调参及到期回组' :
     bound ? '恢复自动调参和到期回组' : '先核对投产名单，再确认开启';
@@ -518,7 +523,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   $('scope-info').textContent = ready ? '当前名单 '+members.length+' 个账号 · 授权标识 '+(tuning.key_ref || '—') : '';
   $('scope-members').textContent = ready && members.length ? '#'+members.join('、#') : '';
   $('rule-notice').textContent = ready ? ruleNotice(draft) : '';
-  $('tuning-foot').hidden = !mode && $('tuning-zone').hidden && link.hidden && preview.hidden && details.hidden;
+  $('tuning-foot').hidden = !mode && $('tuning-zone').hidden && link.hidden && recoveryOnly.hidden && preview.hidden && details.hidden;
   $('scope-options').hidden = !scopePreview;
   const ids = scopePreview?.eligible || [], excluded = scopePreview?.excluded || [];
   $('scope-eligible').textContent = scopePreview ? '符合条件 '+ids.length+' 个'+(ids.length ? ' · #'+ids.join('、#') : '') : '';
@@ -547,6 +552,12 @@ for (const name of ruleNames) {
     }
   };
 }
+$('recovery-only').onclick = () => {
+  const t = state.tuning;
+  if (controlBusy || !t?.can_control || $('recovery-only').disabled) return;
+  return postTuning('rules', {...scopeFields(t), members:t.members,
+    rules:{ttft:false,tps:false,breaker:false}}, t);
+};
 function previewTuningScope() {
   const t = state.tuning;
   if (controlBusy || !t?.can_control || $('scope-preview').disabled) return;
