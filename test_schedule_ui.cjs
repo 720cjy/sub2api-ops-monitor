@@ -578,9 +578,15 @@ test('account rows stop at current parameters and the snapshot time, keeping tun
 });
 
 test('parameter times show the verified timestamp without a source label or stale fallback', async () => {
+  const now = Date.parse('2026-12-22T02:05:00Z');
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
   const row = {...status(true), name:'Fixture', groups:[], tuning:{current:{priority:2, concurrency:1},
     source:'主站回读', verified_at:Date.parse('2026-12-22T02:03:41Z')/1000}};
-  const ui = await page(() => Response.json({accounts:[row],updated_at:'2026-12-22T01:00:07Z'}));
+  const ui = await page(() => Response.json({accounts:[row],updated_at:'2026-12-22T01:00:07Z'}),
+    new Map(), {Date:Clock});
   await ui.fold('normal');
   assert.match(ui.html(), /<time>[^<]+:41<\/time>/);
   assert.doesNotMatch(ui.html(), /主站回读|目录快照/);
