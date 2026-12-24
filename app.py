@@ -337,6 +337,10 @@ class UsagePaginationError(APIError):
     """The usage pages could not be combined into a complete window."""
 
 
+class UsagePageOrderError(UsagePaginationError):
+    """Offset pages overlap or disagree with the requested order."""
+
+
 class CapacityDeferred(RuntimeError):
     """No writes were made; retry this decision with a fresh view next poll."""
 
@@ -743,7 +747,7 @@ class Client:
                 raise HistoryPageLimit(f"{path} 达到后台历史采样页数上限")
         raise APIError(f"{path} 历史分页未读取完整")
 
-    def usage_window(self, start: datetime, end: datetime, on_page: Any) -> None:
+    def usage_window(self, start: datetime, end: datetime, on_page: Any, *, ascending: bool = False) -> None:
         """Read paginated usage rows; the API filters by local dates, so trim times locally."""
         path = "/api/v1/admin/usage"
         lower, upper = start.timestamp(), end.timestamp()
@@ -753,7 +757,7 @@ class Client:
         query = {
             "start_date": local_start.date().isoformat(),
             "end_date": local_end.date().isoformat(), "timezone": "UTC",
-            "sort_by": "created_at", "sort_order": "desc", "exact_total": "false",
+            "sort_by": "created_at", "sort_order": "asc" if ascending else "desc", "exact_total": "false",
             "page_size": str(requested_size),
         }
         size = requested_size
@@ -788,18 +792,19 @@ class Client:
                 if ts is None:
                     raise UsagePaginationError("用量记录时间无效")
                 key = record_key(item)
-                if key in seen or (last is not None and ts > last):
-                    raise UsagePaginationError("用量分页出现重复或乱序，窗口未完整同步")
+                out_of_order = last is not None and (ts < last if ascending else ts > last)
+                if key in seen or out_of_order:
+                    raise UsagePageOrderError("用量分页出现重复或乱序，窗口未完整同步")
                 seen.add(key)
                 last = ts
                 if lower <= ts < upper:
                     selected.append(item)
             if selected:
                 on_page(selected)
-            # created_at desc, including all pages tied at the inclusive lower bound.
             if not more and (len(batch) < size or pages == number):
                 return
-            if last is not None and last < lower:
+            # The lower bound is inclusive. The upper bound and all its ties are excluded.
+            if last is not None and (last >= upper if ascending else last < lower):
                 return
             expected_page = more
         raise HistoryPageLimit(f"{path} 达到后台历史采样页数上限")
@@ -2218,11 +2223,12 @@ class Store:
 
             try:
                 client.usage_window(lower, upper, stage)
-            except UsagePaginationError:
-                # Offset pagination can move while the source is being written.
-                # Retry once from page one, with the original time bounds.
+            except UsagePaginationError as error:
+                # New usage moves descending offsets. Read forward once so
+                # newer records append past the fixed upper time bound.
+                # Keep every validation and discard the failed scan's batch.
                 batch.clear()
-                client.usage_window(lower, upper, stage)
+                client.usage_window(lower, upper, stage, ascending=isinstance(error, UsagePageOrderError))
             # This worker is the sole writer. Keep the large merge outside the monitor lock.
             with self.lock:
                 previous = self.value["usage_logs"]
