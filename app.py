@@ -4863,6 +4863,14 @@ def read_schedule(client: Client, path: str, account_id: int) -> dict[str, Any]:
     return row
 
 
+def schedule_membership_known(row):
+    """Scheduling prechecks read with API_KEY; only a complete administrator can prove zero groups."""
+    if any(isinstance(row.get(key), list) for key in ("group_ids", "groups")):
+        return True
+    return bool(FULL_ADMIN_ACCESS and row.get("platform") and row.get("type")
+                and not {"group_ids", "groups", "account_groups"} & row.keys())
+
+
 def schedule_pending(account_id, operation, observed=None):
     result = {**account_monitor.unknown_schedule(account_id), "outcome": "pending",
               "operation_id": operation["id"], "desired": bool(operation["desired"]),
@@ -4976,7 +4984,7 @@ def check_tuned_pause(account_id, row, actor):
     resting_groups.update(group for node in nodes
                           if node.get("intent", {}).get("action") == "remove"
                           for group in node["intent"].get("before", {}).get("groups", ()))
-    membership_known = any(isinstance(row.get(key), list) for key in ("group_ids", "groups"))
+    membership_known = schedule_membership_known(row)
     protected = memberships & resting_groups if membership_known else resting_groups
     managed = has_tuning_membership(state, account_id) or (TUNING_GROUPS | extra_tuning_runtimes.keys()).intersection(memberships)
     if not protected and (not managed or not TUNING_READY):
@@ -5047,7 +5055,7 @@ def begin_schedule_change(client, account_id, row, operation_id, desired, member
         for entry in rotation.entries.values():
             if entry["status"] in ("quarantined", "quarantine_pending"):
                 resting.setdefault(int(entry["group_id"]), set()).add(str(entry["account_id"]))
-        membership_known = any(isinstance(row.get(key), list) for key in ("group_ids", "groups"))
+        membership_known = schedule_membership_known(row)
         protected = set(group_ids_for(row)) & resting.keys() if membership_known else set(resting)
         if not protected:
             return reserve_pause()
