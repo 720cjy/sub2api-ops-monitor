@@ -1039,6 +1039,7 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
     created = pick(item, "created_at", "started_at", "timestamp", "time")
     return {
         "id": pick(item, "id"),
+        "error_id": pick(item, "error_id"),
         "created_at": created,
         "ts": parse_time(created),
         "status": status,
@@ -1048,6 +1049,7 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
         "path": pick(item, "request_path", "path", "endpoint", "url"),
         "model": pick(item, "requested_model", "model"),
         "platform": pick(item, "platform"),
+        "channel": usage.display_name(pick(item, "channel_name", "channel"), ""),
         "account_name": pick(item, "account_name", "account", "account_id"),
         "group_name": pick(item, "group_name", "group", "group_id"),
         "account_id": pick(item, "account_id"),
@@ -1107,6 +1109,14 @@ def record_key(item: dict[str, Any]) -> str:
     request_id = str(item.get("request_id") or "")
     if request_id:
         return f"rq:{request_id}"
+    if "explicit_outcome" in item:
+        if item.get("error_id"):
+            return f"error:{item['error_id']}"
+        # Request logs without IDs can share timestamps and timings across channels.
+        fields = ("created_at", "account_id", "model", "platform", "channel", "status",
+                  "status_code", "stream", "duration_ms", "first_token_ms")
+        values = [item.get("group_id") or item.get("group_name"), *(item.get(k) for k in fields)]
+        return "log:" + json.dumps(values, separators=(",", ":"))
     return "|".join(str(item.get(key) or "") for key in ("created_at", "account_id", "group_id", "model", "duration_ms", "first_token_ms"))
 
 
@@ -1854,6 +1864,7 @@ class Store:
         self.poll_lock = threading.Lock()
         self.quality_sampler = quality_sampler.Sampler()
         self.quality_lock = threading.Lock()
+        self.model_slots = threading.BoundedSemaphore(2)
         self.rotation = RotationStore()
         self.account_names: dict[str, Any] = {}
         self.group_names: dict[str, Any] = {}
@@ -1902,6 +1913,47 @@ class Store:
         out["tuning"] = {"enabled": TUNING_ENABLED, "policy": TUNING_POLICY,
                          **(tuning_context.get().status if TUNING_ENABLED else {})}
         return tag, sanitize(out)
+
+    def model_snapshot(self, start, end):
+        """Use immutable poll results. A large report must not hold up log ingestion or tuning."""
+        stamp = time.time()
+        if start is None or end is None or not 0 <= start < end <= stamp + 120:
+            return {"error": "请选择有效的统计时间范围"}
+        cutoff = stamp - DATA_RETENTION_HOURS * 3600
+        if end <= cutoff:
+            return {"error": "所选时间早于已保留的请求日志"}
+        max_age = max(3 * POLL_SECONDS, 180)
+        scoped = API_KEY.startswith("adm_sc_")
+        with self.lock:
+            sources = self.value["sources"]
+            checked = {name: sources[name] for name in (("logs", "accounts") if scoped else ("logs",))}
+            for name, source in checked.items():
+                if name == "logs" and source["state"] == "unavailable":
+                    return {"error": "主站未提供完整请求日志，无法计算成功率"}
+                updated = parse_time(source.get("updated_at")) or 0
+                if source["state"] != "ok" or not 0 <= stamp - updated <= max_age:
+                    label = "请求日志" if name == "logs" else "账号目录"
+                    return {"error": label + "未同步或已过期，已隐藏旧统计"}
+            accounts = None
+            if scoped:
+                with self.quality_sampler.lock:
+                    accounts = self.quality_sampler.accounts
+                if not accounts and self.account_names:
+                    return {"error": "账号目录不完整，已隐藏旧统计"}
+            logs = self.value["request_logs"]
+            groups = self.group_names if sources["groups"]["state"] == "ok" else {}
+            history = self.value["history"]["state"]
+        if not self.model_slots.acquire(blocking=False):
+            return {"error": "模型统计繁忙，请稍后刷新"}
+        try:
+            result = quality.model_stats(logs, max(start, cutoff), end, accounts, groups)
+            result = sanitize(dict(result, history=history, retained_after=cutoff if start < cutoff else None))
+        finally:
+            self.model_slots.release()
+        with self.lock:
+            if any(self.value["sources"][name] is not source for name, source in checked.items()):
+                return {"error": "请求日志正在更新，请稍后刷新"}
+        return result
 
     def recent_tps_snapshot(self, actor=None):
         """Compute TPS locally. Verify recent scheduling receipts outside the snapshot locks."""
@@ -2257,7 +2309,12 @@ class Store:
             ts = item.get("ts")
             if ts is not None and ts < cutoff:
                 continue
-            merged[record_key(item)] = item
+            key = record_key(item)
+            if ("explicit_outcome" in item and key in merged
+                    and quality.outcome_rank(merged[key]) > quality.outcome_rank(item)):
+                # Newest-first pages and late backfill must not overwrite a final request result.
+                continue
+            merged[key] = item
         return sorted(merged.values(), key=lambda item: (item.get("ts") is None, -(item.get("ts") or 0)))
 
     # ---------- history backfill (background, once) ----------
@@ -4933,7 +4990,12 @@ class Handler(BaseHTTPRequestHandler):
         control_tag = hashlib.sha256(json.dumps(payload["tuning"], sort_keys=True).encode()).hexdigest()[:16]
         tag = tag[:-1] + '|' + control_tag + '"'
         if not include_logs:
-            tag = tag[:-1] + '|paged"'
+            # Incremental error lists cover only 30 minutes. The summary always uses the selected timeline.
+            if "model_start" in query or "model_end" in query:
+                start, end = query_number(query, "model_start"), query_number(query, "model_end")
+            payload["model_stats"] = store.model_snapshot(start, end)
+            model_tag = hashlib.sha256(json.dumps(payload["model_stats"], sort_keys=True).encode()).hexdigest()[:16]
+            tag = tag[:-1] + '|paged|' + model_tag + '"'
         if self.headers.get("If-None-Match") == tag:
             return self.send_bytes(304, b"", "application/json; charset=utf-8", {"ETag": tag})
         self.send_json(200, payload, {"ETag": tag})
