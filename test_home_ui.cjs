@@ -441,6 +441,20 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(vm.runInContext('state.tuning',context), undefined);
   assert.deepEqual(events,['ops-access-expired','ops-access-expired']);
 
+  // Manual refresh and log pagination can each be the first request to observe a lost login.
+  for (const trigger of ['manualRefresh()', 'readLogPage(1)']) {
+    context.snapshot = refreshed;
+    vm.runInContext('state = snapshot; render()', context);
+    assert.match(get('model-body').innerHTML, /fresh/);
+    context.fetch = async url => url.startsWith('/api/request-logs') && trigger === 'manualRefresh()'
+      ? {ok:true, json:async () => logs('current')} : {ok:false, status:401};
+    vm.runInContext('opsPost=async()=>({type:"opaqueredirect"})', context);
+    await vm.runInContext(trigger, context);
+    assert.equal(get('model-body').innerHTML, '');
+    assert.equal(get('model-table').hidden, true);
+    assert.match(get('model-empty').textContent, /重新登录/);
+  }
+
   context.URL = URL;
   context.location = {href:'https://test.invalid/?tuning_group=20'};
   vm.runInContext("state.tuning={...policy,group_id:20,group_options:[{id:19,label:'A'},{id:20,label:'B'}]}; renderTuningStatus(state.tuning)", context);

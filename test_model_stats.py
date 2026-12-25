@@ -43,6 +43,17 @@ class ModelStatsTests(unittest.TestCase):
         anonymous = [sample(i, id=i, request_id="") for i in range(1, 3)]
         self.assertEqual(quality.model_stats(app.Store._merge_records(anonymous, anonymous, 0), 0, 10)["requests"], 2)
 
+    def test_unlinked_channels_and_error_ids_stay_distinct_across_overlapping_pages(self):
+        inputs = [dict(channel_name="alpha", kind="success"), dict(channel_name="beta", kind="success"),
+                  dict(channel_name="beta", kind="error", error_id=8),
+                  dict(channel_name="beta", kind="error", error_id=9)]
+        logs = [app.normalize_log(dict(item, created_at="1970-01-01T00:00:01Z", model="m")) for item in inputs]
+        merged = app.Store._merge_records(logs, logs, 0)
+        self.assertEqual(len(merged), 4)
+        result = quality.model_stats(merged, 0, 2)
+        self.assertEqual([(r["channel"], r["requests"], r["failures"]) for r in result["rows"]],
+                         [("alpha", 1, 0), ("beta", 3, 2)])
+
     def test_success_only_means_have_independent_valid_sample_counts(self):
         values = [None, "", -1, True, "bad", 0, 10**500, float("nan"), float("inf"), []]
         items = [sample(i, duration_ms=v, first_token_ms=v) for i, v in enumerate(values)]

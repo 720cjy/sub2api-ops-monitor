@@ -1146,9 +1146,9 @@ function recordKey(item){return String(item.id||item.request_id||[item.created_a
     const fetchStatus = async fullRange => {
       const query = statusQuery(fullRange);
       const response = refresh
-        ? await opsPost(query.replace('/api/status', '/api/refresh'), {cache:'no-store'})
+        ? await opsPost(query.replace('/api/status', '/api/refresh'), {cache:'no-store', redirect:'manual'})
         : await fetch(scopedTuningURL(query), {cache:'no-store', redirect:'manual'});
-      if (!refresh && ([401, 403].includes(response.status) || response.type === 'opaqueredirect')) {
+      if ([401, 403].includes(response.status) || response.type === 'opaqueredirect') {
         if (generation === statusGeneration) clearDashboardAccess();
         throw Error('访问已失效，请重新登录后刷新');
       }

@@ -1039,6 +1039,7 @@ def normalize_log(item: dict[str, Any]) -> dict[str, Any]:
     created = pick(item, "created_at", "started_at", "timestamp", "time")
     return {
         "id": pick(item, "id"),
+        "error_id": pick(item, "error_id"),
         "created_at": created,
         "ts": parse_time(created),
         "status": status,
@@ -1108,6 +1109,14 @@ def record_key(item: dict[str, Any]) -> str:
     request_id = str(item.get("request_id") or "")
     if request_id:
         return f"rq:{request_id}"
+    if "explicit_outcome" in item:
+        if item.get("error_id"):
+            return f"error:{item['error_id']}"
+        # Request logs without IDs can share timestamps and timings across channels.
+        fields = ("created_at", "account_id", "model", "platform", "channel", "status",
+                  "status_code", "stream", "duration_ms", "first_token_ms")
+        values = [item.get("group_id") or item.get("group_name"), *(item.get(k) for k in fields)]
+        return "log:" + json.dumps(values, separators=(",", ":"))
     return "|".join(str(item.get(key) or "") for key in ("created_at", "account_id", "group_id", "model", "duration_ms", "first_token_ms"))
 
 
@@ -2301,7 +2310,8 @@ class Store:
             if ts is not None and ts < cutoff:
                 continue
             key = record_key(item)
-            if "explicit_outcome" in item and key in merged and quality.outcome_rank(merged[key]) > quality.outcome_rank(item):
+            if ("explicit_outcome" in item and key in merged
+                    and quality.outcome_rank(merged[key]) > quality.outcome_rank(item)):
                 # Newest-first pages and late backfill must not overwrite a final request result.
                 continue
             merged[key] = item
