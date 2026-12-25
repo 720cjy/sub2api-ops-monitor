@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextvars import ContextVar
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, IncompleteRead
@@ -203,6 +204,7 @@ ROTATION_CAPABILITY_RETRY_SECONDS = max(5, int(os.getenv("ROTATION_CAPABILITY_RE
 # Upper bound of rows sent to the browser per list for the selected time range.
 MAX_WINDOW_ROWS = max(100, int(os.getenv("OPS_MAX_WINDOW_ROWS", "1000000")))
 HISTORY_DAYS = max(1, DATA_RETENTION_HOURS // 24)
+HISTORY_MIN_WINDOW = timedelta(hours=1)
 EVENTS_LIMIT = 300
 AUTO_ROTATION_STATE_FILE = Path(os.getenv("AUTO_ROTATION_STATE_FILE", "./data/auto-rotation.json"))
 PROBE_ENABLED = os.getenv("ROTATION_PROBE_ENABLED", "true").lower() == "true"
@@ -273,6 +275,51 @@ def can_control_site_schedule(actor):
 
 def can_edit_site_priority(actor):
     return MANUAL_PRIORITY_ENABLED and can_control_site_schedule(actor)
+
+
+def can_edit_site_config(actor):
+    """Concurrency and memberships need the same complete administrator for reads and writes."""
+    return can_edit_site_priority(actor) and FULL_ADMIN_ACCESS and SCHEDULING_API_KEY == API_KEY
+
+
+def site_control_reason(actor, enabled, setting):
+    """Say which prerequisite is missing instead of silently hiding a control."""
+    if reason := schedule_readonly_reason(actor):
+        return reason
+    if not enabled:
+        return f"服务端未开启（{setting}）"
+    if not named_tuning_operator(actor):
+        return "需要通过登录代理识别的具名操作员"
+    if not SCHEDULING_API_KEY:
+        return "服务端未配置调度写入密钥"
+    if not can_control_site_schedule(actor):
+        return "完整账号读取密钥权限不足，需要全权管理密钥"
+    return ""
+
+
+def site_config_reason(actor):
+    return (site_control_reason(actor, MANUAL_PRIORITY_ENABLED, "OPS_ACCOUNT_MANUAL_PRIORITY_ENABLED")
+            or ("" if can_edit_site_config(actor) else "并发和分组需要全权管理密钥（OPS_ADMIN_FULL_ACCESS）"))
+
+
+@contextmanager
+def site_operation_lock(seconds=15):
+    """Wait briefly for a tuning cycle. An immediate refusal made the controls fail at random."""
+    deadline = time.monotonic() + seconds
+    while True:
+        lock = active_tuner().ledger._account_lock("event-policy" if tuning_context.get().group is None
+                                                  else f"event-policy-{tuning_context.get().group}")
+        try:
+            lock.__enter__()
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.1)
+    try:
+        yield
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def can_control_manual_rest(actor):
@@ -826,7 +873,18 @@ class Client:
 
     def page(self, path: str, start: datetime, end: datetime, number: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
         raw = self.get(path, {"page": str(number), "start_time": utc_iso(start), "end_time": utc_iso(end)})
-        return rows(raw), page_meta(raw)
+        if isinstance(raw,dict) and raw.get("code") not in (None,0,200):
+            raise APIError("日志接口返回业务错误")
+        data = unwrap(raw)
+        batch = data if isinstance(data, list) else next((data[k] for k in ("items", "results", "records", "data")
+                if k in data), None) if isinstance(data, dict) else None
+        if not isinstance(batch, list) or any(not isinstance(item, dict) for item in batch):
+            raise APIError("日志分页列表格式无效")
+        if isinstance(data, dict):
+            for key in ("page", "pages", "page_size", "total"):
+                if key in data and (type(data[key]) is not int or data[key] < (1 if key in ("page", "page_size") else 0)):
+                    raise APIError("日志分页元数据无效")
+        return batch, page_meta(raw)
 
     def account_index(self, first_page: Any) -> dict[str, dict[str, Any]]:
         """Load the same complete account list for rotation and the dashboard."""
@@ -868,20 +926,44 @@ class Client:
 
     def window(self, path: str, start: datetime, end: datetime, on_page: Any) -> None:
         """Fetch every page of a time window. The API caps page_size, so trust the returned metadata."""
+        seen = set()
+        expected_total = None
+        staged = []
+        promised = False
         for number in range(1, MAX_API_PAGES + 1):
             batch, meta = self.page(path, start, end, number)
-            if batch:
-                on_page(batch)
+            if meta.get("page", number) != number:
+                raise APIError("历史分页页码不一致")
+            total = meta.get("total")
+            if number == 1:
+                expected_total = total
+            if total != expected_total:
+                raise APIError("历史分页总数发生变化")
+            if promised and not batch:
+                raise APIError("历史分页提前结束")
+            for item in batch:
+                key = record_key(item)
+                if key in seen:
+                    raise APIError("历史分页记录重复")
+                seen.add(key)
+            staged.extend(batch)
             size = meta.get("page_size") or PAGE_SIZE
             pages = meta.get("pages") or 0
-            total = meta.get("total")
-            if (pages and number >= pages) or (not pages and (
-                (total is not None and number * size >= total) or (total is None and len(batch) < size)
-            )):
+            if pages and pages < number:
+                raise APIError("历史分页页数不一致")
+            done = (pages and number >= pages) or (not pages and (
+                (total is not None and number * size >= total) or (total is None and len(batch) < size)))
+            if done:
+                if total is not None and len(seen) != total:
+                    raise APIError("历史分页记录数量不完整")
+                if staged:
+                    on_page(staged)
                 return
             if not batch:
-                break
+                raise APIError("历史分页提前结束")
+            promised = bool(pages > number or total is not None and number * size < total)
             if number == MAX_API_PAGES:
+                on_page(staged)  # The caller marks this window partial; keep every verified row.
                 raise HistoryPageLimit(f"{path} 达到后台历史采样页数上限")
         raise APIError(f"{path} 历史分页未读取完整")
 
@@ -2045,7 +2127,8 @@ class Store:
             usage_logs, requests, upstream = map(visible, (usage_logs, requests, upstream))
         attempts = quality.account_attempts(usage_logs, requests, upstream)
         result = quality.evaluate(attempts, names, now_ts=stamp, assessment_ready=(
-            source.get("state") == "ok" and history.get("state") == "ok"))
+            source.get("state") == "ok" and history.get("state") == "ok"
+            and 0 <= stamp - (parse_time(source.get("updated_at")) or 0) <= max(3*POLL_SECONDS, 180)))
         result["retention_hours"] = DATA_RETENTION_HOURS
         result["client_requests"] = quality.request_outcomes(usage_logs, requests, stamp - quality.WEEK_SECONDS)
         result["stability_complete"] = (result["assessment_ready"] and upstream_ok and
@@ -2372,16 +2455,30 @@ class Store:
                 failures: dict[str, str] = {}
 
                 def load(name: str) -> None:
-                    try:
-                        def on_page(batch: list[dict[str, Any]], name: str = name) -> None:
-                            collected[name].extend(batch)
-                            pages[name] += 1
-                            self._set_history(f"{label} · 共 {sum(pages.values())} 页")
-                        client.window(ENDPOINTS[name], start, end, on_page)
-                    except HistoryPageLimit:
-                        limited_sources.add(name)
-                    except APIError as exc:
-                        failures[name] = str(exc)
+                    def on_page(batch: list[dict[str, Any]], name: str = name) -> None:
+                        collected[name].extend(batch)
+                        pages[name] += 1
+                        self._set_history(f"{label} · 已读 {sum(pages.values())} 段")
+
+                    # Split only a window that really exceeds the page budget. Merging drops the overlap.
+                    windows = [(start, end)]
+                    while windows:
+                        begin, stop = windows.pop()
+                        for attempt in range(3):
+                            try:
+                                client.window(ENDPOINTS[name], begin, stop, on_page)
+                                break
+                            except HistoryPageLimit:
+                                if stop - begin > HISTORY_MIN_WINDOW:
+                                    middle = begin + (stop - begin) / 2
+                                    windows += [(begin, middle), (middle, stop)]
+                                else:
+                                    limited_sources.add(name)
+                                break
+                            except APIError as exc:
+                                if attempt == 2 or exc.status is not None:
+                                    failures[name] = str(exc)
+                                    return
 
                 with ThreadPoolExecutor(max_workers=3) as executor:
                     list(executor.map(load, (name for name in ENDPOINTS if not (name == "logs" and logs_unavailable))))
@@ -2451,7 +2548,7 @@ class Store:
             return
         with self.lock:
             self.source_cursors["usage"] = end.timestamp()
-            self.value["sources"]["usage"] = {"state": "ok", "updated_at": now()}
+            self.value["sources"]["usage"] = {"state": "ok", "updated_at": utc_iso(end)}
             self.revision += 1
         if self.usage_history_done:
             return
@@ -3050,7 +3147,7 @@ def manual_priority(aid, expected, target, ref, actor):
 def manual_return(aid, ref, actor):
     if not can_control_tuning(actor):
         return "当前操作员无恢复权限"
-    with tuning_action_lock(), tuning_write_lock, store.rotation.lock:
+    with site_operation_lock(), tuning_write_lock, store.rotation.lock:
         state = active_tuner().read()
         if not ref or return_reference(state, aid) != ref:
             return "静置记录、授权或开关已变化，请刷新后核对"
@@ -3070,20 +3167,103 @@ def priority_context(writer, reader, aid):
             or not TuningBackend(writer, {}, reader).full_groups_match(aid, scoped, full=full, allow_empty=True)):
         raise APIError("主站未返回一致的优先级或完整分组")
     return full, dict(params, groups=sorted(group_ids_for(full)), schedulable=full["schedulable"],
-                      updated_at=str(full.get("updated_at") or ""))
+                      updated_at=str(full.get("updated_at") or ""), activity=account_activity(full))
+
+
+def account_activity(row):
+    """Digest only the markers that Sub2API moves while serving traffic or refreshing quota."""
+    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+    credentials = row.get("credentials") if isinstance(row.get("credentials"), dict) else {}
+    # OAuth renewal also moves updated_at, including while an account is paused.
+    raw = json.dumps([row.get("last_used_at"), extra.get("codex_usage_updated_at"),
+                      credentials.get("expires_at"), credentials.get("_token_version")], default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def managed_state(current):
+    # updated_at also moves on every served request, so it cannot identify an operator change.
+    return {field: current.get(field) for field in ("priority", "concurrency", "groups", "schedulable")}
+
+
+def unchanged_since_pause(paused, current):
+    if not paused or managed_state(paused) != managed_state(current):
+        return False
+    if paused.get("updated_at") == current["updated_at"]:
+        return True
+    # A newer timestamp without any traffic or quota update is an outside edit.
+    return bool(paused.get("activity")) and paused["activity"] != current["activity"]
+
+
+def site_operation_conflict(state, aid):
+    """Name the record blocking a manual operation, so it can be settled in the right place."""
+    key = str(aid)
+    if schedule_journal.pending(aid):
+        return "该账号有调度开关回执待核对，请先在账号行核对调度"
+    if key in state.get("manual_priorities", {}):
+        return "该账号有人工调整待核对，请先在账号详情核对回执"
+    if key in state.get("manual_rests", {}):
+        return "该账号正在定时停调，请先恢复或结案"
+    if state.get("trial") or state.get("pilot", {}).get("checking"):
+        return "旧版调参试点仍待核对，请先在自动调参处结案"
+    for _, policy in site_policy_states(state):
+        node = policy.get("event_policy", {}).get(key, {})
+        if "intent" in node:
+            return "自动调参写入待核对，请先在自动调参处结案"
+        if "rest" in node:
+            return "该账号正在自动静置，请先解除静置或等待到期回组"
+        if account_policy.pending_overload(node):
+            return "该账号的 503 移组等待复核，请稍后重试或先关闭 503 规则"
+        if (policy.get("trial") or {}).get("id") == aid:
+            return "旧版调参试点仍待核对，请先在自动调参处结案"
+    if any(str(e["account_id"]) == key and e["status"] != "ready" for e in store.rotation.entries.values()):
+        return "该账号有旧版静置记录待处理，请先在恢复记录中核对"
+    return ""
+
+
+def group_choices(reader, platform):
+    """Active groups of the same platform. A clipped directory is an error, never a short list."""
+    choices, number, total = {}, 1, None
+    while number <= MAX_API_PAGES:
+        response = reader.get("/api/v1/admin/groups", {"page": str(number), "page_size": "100"})
+        batch, meta = rows(response), page_meta(response)
+        total = meta.get("total") if total is None else total
+        for row in batch:
+            if type(row.get("id")) is not int or row["id"] <= 0:
+                raise APIError("分组目录含无效 ID")
+            choices[row["id"]] = row
+        if number >= (meta.get("pages") or 1) or not batch:
+            break
+        number += 1
+    if total is not None and len(choices) != total:
+        raise APIError("分组目录未读取完整")
+    return [{"id": gid, "name": redact_plain_text(str(row.get("name") or f"#{gid}"))}
+            for gid, row in sorted(choices.items())
+            if row.get("platform", platform) == platform and row.get("status", "active") == "active"]
+
+
+def ordered_groups(full, target):
+    """Keep the existing scheduling order. Sub2API ranks groups by their position in this list."""
+    ranks = {link.get("group_id"): link.get("priority") for link in full.get("account_groups") or []
+             if isinstance(link, dict) and type(link.get("priority")) is int}
+    existing = sorted(dict.fromkeys(group_ids_for(full)), key=lambda gid: ranks.get(gid, math.inf))
+    return [gid for gid in existing if gid in target] + sorted(set(target) - set(existing))
 
 
 def reconcile_site_priority(state, aid, entry, current, actor, acknowledge):
     target = entry["target"]
     previous = entry["previous"]
-    result = {"id": aid, **current, "operation_id": entry["id"], "target_priority": target["priority"]}
-    if (any(current[k] != target[k] for k in ("priority", "concurrency", "groups", "schedulable"))
-            and not acknowledge):
+    result = {"id": aid, **managed_state(current), "operation_id": entry["id"], "target_priority": target["priority"]}
+    if managed_state(current) != managed_state(target) and not acknowledge:
         return 409, {**result, "outcome": "pending", "error": "主站读回与目标不一致，请先核对本次写入是否结束"}
     del state["manual_priorities"][str(aid)]
+    field = entry.get("field", "priority")
+    label = {"priority": "优先级", "concurrency": "并发", "groups": "分组"}[field]
+    # Older builds and the release checker accept this event shape for every manual edit.
     event = dict(kind="policy", action="adjust", manual=True, actor=entry["actor"],
-                 at=entry["at"], account_id=str(aid), reason="全站人工调整优先级",
+                 at=entry["at"], account_id=str(aid), reason="全站人工调整" + label,
                  previous=account_tuning.parameters(previous), target=account_tuning.parameters(target))
+    if field == "groups":
+        event.update(groups_before=previous["groups"], groups_after=target["groups"])
     if acknowledge:
         event.update(reviewed_at=time.time(), reviewer=redact_text(actor), actual=account_tuning.parameters(current))
     else:
@@ -3092,28 +3272,59 @@ def reconcile_site_priority(state, aid, entry, current, actor, acknowledge):
     for group, policy in site_policy_states(state):
         registered = (aid in primary_tuning_runtime.run(lambda: registered_accounts(policy)) if group is None
                       else aid in selected_accounts(policy.get("pilot", {})) or aid in policy["holds"])
-        if registered:
+        if not registered:
+            continue
+        # Tuning never changes concurrency, and a following roster handles departures itself.
+        if field == "priority" or (field == "groups" and not policy.get("pilot", {}).get("auto_enroll")):
             account_tuning.Tuning.mark_hold(policy, aid)
-            policy["accounts"].setdefault(str(aid), {}).update(
-                current=account_tuning.parameters(current), verified_at=time.time(),
-                reason="人工调档已核对，自动调参暂挂")
+            reason = "人工调档已核对，自动调参暂挂" if field == "priority" else "人工调整分组已核对，自动调参暂挂"
+        else:
+            reason = f"人工调整{label}已核对"
+        policy["accounts"].setdefault(str(aid), {}).update(
+            current=account_tuning.parameters(current), verified_at=time.time(), reason=reason)
     account_tuner.save(state, event=(entry["id"], event))
+    with store.lock:
+        names = store.group_names.copy()
+    account_monitor.update_config(aid, priority=current["priority"], concurrency=current["concurrency"],
+                                  groups=[str(names.get(str(gid)) or f"#{gid}") for gid in current["groups"]])
+    if field == "groups":
+        for runtime in (primary_tuning_runtime, *extra_tuning_runtimes.values()):
+            runtime.roster_wakeup.set()
     return 200, {**result, "outcome": "acknowledged" if acknowledge else "confirmed"}
 
 
+def site_change(payload):
+    """Exactly one field per operation keeps every receipt unambiguous."""
+    fields = set(payload) - {"action", "ref"}
+    if len(fields) != 1:
+        return None
+    field = fields.pop()
+    value = payload[field]
+    if field == "priority" and type(value) is int and 0 <= value < 2**31:
+        return field, value
+    if field == "concurrency" and type(value) is int and 1 <= value <= 1000:
+        return field, value
+    if (field == "group_ids" and isinstance(value, list) and len(value) <= 100
+            and all(type(gid) is int and 0 < gid < 2**53 for gid in value) and len(set(value)) == len(value)):
+        return "groups", sorted(value)
+    return None
+
+
 def site_priority(aid, actor, payload):
+    """Edit priority, concurrency or memberships for any account, inside or outside a tuning roster."""
     if not can_edit_site_priority(actor):
         return 403, {"error": "当前身份未启用全站人工优先级写入"}
     action = payload.get("action")
-    fields = {"inspect": {"action"}, "change": {"action", "ref", "priority"},
-              "verify": {"action", "operation_id"}, "acknowledge": {"action", "operation_id", "ref"}}
-    if (not isinstance(action, str) or set(payload) != fields.get(action)
+    fields = {"inspect": {"action"}, "verify": {"action", "operation_id"},
+              "acknowledge": {"action", "operation_id", "ref"}}
+    change = site_change(payload) if action == "change" and "ref" in payload else None
+    if (not isinstance(action, str) or (change is None if action == "change" else set(payload) != fields.get(action))
             or any(not isinstance(payload[k], str) or not re.fullmatch("[0-9a-f]{32}", payload[k])
-                   for k in ("operation_id", "ref") if k in payload)
-            or (action == "change" and (type(payload["priority"]) is not int
-                                        or not 0 <= payload["priority"] < 2**31))):
-        return 400, {"error": "调档请求格式不正确，优先级须为非负整数"}
-    with account_tuner.ledger._account_lock("event-policy"), tuning_write_lock, store.rotation.lock, schedule_journal.lock(aid):
+                   for k in ("operation_id", "ref") if k in payload)):
+        return 400, {"error": "请求格式不正确。优先级须为非负整数，并发为 1 至 1000，分组须为有效 ID"}
+    if change and change[0] != "priority" and not can_edit_site_config(actor):
+        return 403, {"error": site_config_reason(actor)}
+    with site_operation_lock(), tuning_write_lock, store.rotation.lock, schedule_journal.lock(aid):
         state = account_tuner.read()
         entries = state.setdefault("manual_priorities", {})
         entry = entries.get(str(aid))
@@ -3126,57 +3337,96 @@ def site_priority(aid, actor, payload):
                 return 403, {"error": "主站拒绝读取此账号，请核对调度密钥的 accounts.read 及分组范围"}
             raise
         ref = hmac.digest(WRITE_TOKEN.encode(), json.dumps(
-            [aid, current, entry and entry["id"]], sort_keys=True).encode(), "sha256").hex()[:32]
-        result = {"id": aid, **current, "ref": ref}
+            [aid, managed_state(current), entry and entry["id"]], sort_keys=True).encode(), "sha256").hex()[:32]
+        result = {"id": aid, **managed_state(current), "ref": ref}
         if action == "inspect":
             if entry:
-                result.update(outcome="pending", operation_id=entry["id"], target_priority=entry["target"]["priority"])
+                field = entry.get("field", "priority")
+                result.update(outcome="pending", operation_id=entry["id"], target_priority=entry["target"]["priority"],
+                              pending_field=field, pending_target=entry["target"][field])
+            elif can_edit_site_config(actor):
+                result["group_choices"] = group_choices(reader, full.get("platform"))
             return 200, result
         if action in ("verify", "acknowledge"):
             if not entry or payload["operation_id"] != entry["id"] or (action == "acknowledge" and payload["ref"] != ref):
                 return 409, {"error": "操作回执或主站状态已变化，请刷新核对"}
             return reconcile_site_priority(state, aid, entry, current, actor, action == "acknowledge")
         if entry:
-            return 409, {"outcome": "pending", "error": "该账号有待核对的人工调档，请先读回原操作"}
+            return 409, {"outcome": "pending", "error": "该账号有待核对的人工调整，请先读回原操作"}
         if payload["ref"] != ref:
-            return 409, {"error": "主站优先级、分组或状态已变化，请刷新核对"}
-        target = payload["priority"]
-        if target == current["priority"]:
+            return 409, {"error": "主站优先级、并发、分组或接单状态已变化，请重新读取"}
+        field, target = change
+        if target == current[field]:
             return 200, {**result, "outcome": "verified"}
         store.rotation.ensure_storage()
-        if (schedule_journal.pending(aid) or state.get("trial") or state.get("pilot", {}).get("checking")
-                or site_tuning_busy(state, aid)
-                or str(aid) in state.get("manual_rests", {})
-                or any(str(e["account_id"]) == str(aid) and e["status"] != "ready" for e in store.rotation.entries.values())):
-            return 409, {"error": "该账号有调度、调参或静置记录待处理，请先核对"}
-        if has_tuning_membership(state, aid) and target not in range(1, 5):
-            return 409, {"error": "该账号已纳入自动调参，请先从名单移出再设为 1 至 4 以外的优先级"}
-        if current["schedulable"] and current["groups"] and target > current["priority"]:
+        if reason := site_operation_conflict(state, aid):
+            return 409, {"error": reason}
+        body = {field: target}
+        affected = current["groups"]
+        if field == "groups":
+            allowed = {row["id"] for row in group_choices(reader, full.get("platform"))}
+            if unknown := sorted(set(target) - set(current["groups"]) - allowed):
+                return 409, {"error": "分组不存在、已停用或平台不同：#" + "、#".join(map(str, unknown))}
+            affected = sorted(set(current["groups"]) - set(target))
+            body = {"group_ids": ordered_groups(full, target)}
+        reducing = bool(affected) and (field == "groups" or (field == "priority" and target > current["priority"]))
+        if reducing and current["schedulable"] and candidate_available(full, None, time.time()):
             backend = TuningBackend(reader, {}, reader)
             backend.excluded_backups = pause_backup_exclusions(state, time.time(), include_inactive=True)
-            if not backend.backups(aid, full, minimum=max(2, MIN_GROUP_MODEL_CAPACITY),
-                                   group_minima=dict.fromkeys(current["groups"], MIN_GROUP_CAPACITY)):
-                return 409, {"error": "无法确认受影响分组和模型有足够的健康备用账号，未降低优先级"}
+            minimum = max(2, MIN_GROUP_MODEL_CAPACITY) if field == "priority" else MIN_GROUP_MODEL_CAPACITY
+            if not backend.backups(aid, dict(full, group_ids=affected), minimum=minimum,
+                                   group_minima=dict.fromkeys(affected, MIN_GROUP_CAPACITY)):
+                return 409, {"error": "无法确认受影响分组和模型有足够的健康备用账号，"
+                             + ("未降低优先级" if field == "priority" else "未移出分组 #" + "、#".join(map(str, affected)))}
             fresh, observed = priority_context(writer, reader, aid)
-            if (observed != current or not explicit_models(fresh)
+            if (managed_state(observed) != managed_state(current) or not explicit_models(fresh)
                     or fresh["credentials"]["model_mapping"] != full["credentials"]["model_mapping"]):
                 return 409, {"error": "容量核对期间账号状态或模型已变化，请重新核对"}
         entry = {"id": secrets.token_hex(16), "at": time.time(), "actor": redact_text(actor), "previous": current,
-                 "target": dict(current, priority=target)}
+                 "target": dict(current, **{field: target}), "field": field}
         entries[str(aid)] = entry
         account_tuner.save(state)
+        rejected = False
         try:
-            writer.put(account_tuning.ACCOUNT_PATH + str(aid), {"priority": target})
+            writer.put(account_tuning.ACCOUNT_PATH + str(aid), body)
         except APIError as exc:
             if exc.status in (401, 403, 404):
                 del entries[str(aid)]
                 account_tuner.save(state)
-                return 403, {"error": "主站拒绝调整此账号，请核对 accounts.schedule 及分组范围"}
+                permission = "accounts.groups" if field == "groups" else "accounts.schedule"
+                return 403, {"error": f"主站拒绝调整此账号，请核对 {permission} 及分组范围"}
+            rejected = type(exc.status) is int and 400 <= exc.status < 500 and exc.status not in (408, 429)
         try:
             _, actual = priority_context(writer, reader, aid)
         except (APIError, HTTPException, OSError):
             return 502, {"outcome": "pending", "operation_id": entry["id"], "error": "写入结果待核对，请查询回执"}
+        if rejected and managed_state(actual) == managed_state(current):
+            # A definitive refusal that changed nothing must not leave a receipt blocking the account.
+            del entries[str(aid)]
+            account_tuner.save(state)
+            return 409, {"outcome": "rejected", "error": "主站拒绝了本次调整，账号未变化"}
         return reconcile_site_priority(state, aid, entry, actual, actor, False)
+
+
+def hold_tuning(aid, actor, payload):
+    """Leave the account serving traffic and only stop automatic changes to it."""
+    if payload:
+        return 400, {"error": "请求格式不正确"}
+    if not named_tuning_operator(actor) or aid not in registered_accounts():
+        return 403, {"error": "账号不在自动调参名单，或当前操作员未获授权"}
+    with site_operation_lock(), tuning_write_lock:
+        state = active_tuner().read()
+        node = state.get("event_policy", {}).get(str(aid), {})
+        if "intent" in node or "rest" in node or state.get("trial"):
+            return 409, {"error": "该账号正在静置或有调参写入待核对，请先处理"}
+        if aid in state["holds"] and aid not in state.get("schedule_holds", ()):
+            return 200, {"held": True}
+        account_tuning.Tuning.mark_hold(state, aid)
+        state["accounts"].setdefault(str(aid), {}).update(reason="人工暂挂自动调参", verified_at=time.time())
+        active_tuner().save(state)
+    print(json.dumps({"action": "tuning_hold", "at": now(), "operator": redact_text(actor), "account_id": aid},
+                     ensure_ascii=False), flush=True)
+    return 200, {"held": True}
 
 
 def save_manual_rest(state, aid, entry, *, completed=None, actor=None):
@@ -3199,8 +3449,8 @@ def revalidate_manual_rest(aid, row, snapshot, desired):
     # original snapshot again after capacity checks and before recording intent.
     previous, expected = snapshot
     fresh, current = priority_context(Client(BASE_URL, SCHEDULING_API_KEY), Client(BASE_URL, membership_key), aid)
-    if (current != expected
-            or any(k in row and row[k] != expected[k] for k in ("priority", "concurrency", "updated_at"))
+    if (managed_state(current) != managed_state(expected)
+            or any(k in row and row[k] != expected[k] for k in ("priority", "concurrency"))
             or (("groups" in row or "group_ids" in row) and sorted(group_ids_for(row)) != expected["groups"])
             or any(fresh.get(k) != previous.get(k) for k in ("platform", "type", "status"))):
         raise RotationConflict("定时停调核对期间账号状态已变化，未更改接单状态，请重新核对")
@@ -3217,7 +3467,7 @@ def restore_manual_rest(state, aid, entry, full, current, actor):
         entry["phase"] = "review"
         save_manual_rest(state, aid, entry)
         return 409, {"error": "这笔旧单组记录请在 Sub2API 核对回组后结案"}
-    if (current != entry.get("paused") or full.get("status") != "active"
+    if (not unchanged_since_pause(entry.get("paused"), current) or full.get("status") != "active"
             or not candidate_available(dict(full, schedulable=True), None, time.time())):
         entry["phase"] = "review"
         save_manual_rest(state, aid, entry)
@@ -3251,14 +3501,14 @@ def manual_rest(aid, actor, payload):
                                        or not isinstance(payload["reason"], str)
                                        or not 1 <= len(payload["reason"].strip()) <= 120))):
         return 400, {"error": "请填写 1 至 1440 分钟和 1 至 120 字的停调原因"}
-    with account_tuner.ledger._account_lock("event-policy"), tuning_write_lock, store.rotation.lock:
+    with site_operation_lock(), tuning_write_lock, store.rotation.lock:
         state = account_tuner.read()
         entry = state.get("manual_rests", {}).get(str(aid))
         writer = Client(BASE_URL, SCHEDULING_API_KEY)
         reader = Client(BASE_URL, membership_key)
         full, current = priority_context(writer, reader, aid)
         ref = hmac.digest(WRITE_TOKEN.encode(), json.dumps(
-            [aid, current, entry], sort_keys=True).encode(),
+            [aid, managed_state(current), entry], sort_keys=True).encode(),
             "sha256").hex()[:32]
         if action == "inspect":
             rest = {k: entry[k] for k in ("phase", "until", "reason", "groups")} if entry else None
@@ -3284,24 +3534,26 @@ def manual_rest(aid, actor, payload):
             save_manual_rest(account_tuner.read(), aid, entry, completed="closed", actor=actor)
             return 200, {"outcome": "closed"}
         store.rotation.ensure_storage()
-        if (entry or not current["schedulable"] or parse_time(current["updated_at"]) is None
-                or schedule_journal.pending(aid) or str(aid) in state.get("manual_priorities", {})
-                or state.get("trial") or state.get("pilot", {}).get("checking")
-                or site_tuning_busy(state, aid)
-                or any(str(e["account_id"]) == str(aid) and e["status"] != "ready" for e in store.rotation.entries.values())):
-            return 409, {"error": "账号已停调、主站未提供可核对的更新时间，或存在其他待处理操作"}
+        if entry:
+            return 409, {"error": "账号已有定时停调记录，请先恢复或结案"}
+        if not current["schedulable"]:
+            return 409, {"error": "账号调度已经关闭，无需定时停调"}
+        if parse_time(current["updated_at"]) is None:
+            return 409, {"error": "主站未提供账号更新时间，无法确认停调结果"}
+        if reason := site_operation_conflict(state, aid):
+            return 409, {"error": reason}
         if current["groups"]:
             backend = TuningBackend(reader, {}, reader)
             backend.excluded_backups = pause_backup_exclusions(state, time.time())
             if not backend.backups(aid, full, group_minima=dict.fromkeys(current["groups"], MIN_GROUP_CAPACITY)):
                 return 409, {"error": "无法确认全部受影响分组及模型的健康备用容量，本次未暂停"}
             fresh, observed = priority_context(writer, reader, aid)
-            if (observed != current or not explicit_models(fresh)
+            if (managed_state(observed) != managed_state(current) or not explicit_models(fresh)
                     or fresh["credentials"]["model_mapping"] != full["credentials"]["model_mapping"]):
                 return 409, {"error": "容量核对期间账号状态或模型已变化，请重新核对"}
         nonce = secrets.token_hex(16)
         entry = {"id": nonce, "schedule_id": nonce, "phase": "pausing", "actor": redact_text(actor),
-                 "reason": redact_text(payload["reason"].strip()), "until": time.time() + 60 * payload["minutes"],
+                 "reason": redact_text(payload["reason"].strip()), "until": time.time() + 60 * payload["minutes"], "duration_seconds": 60 * payload["minutes"],
                  "groups": current["groups"]}
         save_manual_rest(state, aid, entry)
         code, result = _account_schedule(aid, actor, expected=True, desired=False, operation_id=nonce,
@@ -3314,7 +3566,7 @@ def manual_rest(aid, actor, payload):
             if (not paused["schedulable"] and paused["updated_at"] != current["updated_at"]
                     and parse_time(paused["updated_at"]) is not None
                     and all(paused[k] == current[k] for k in ("groups", "priority", "concurrency"))):
-                entry.update(phase="resting", paused=paused)
+                entry.update(phase="resting", paused=paused, until=time.time() + entry["duration_seconds"])
                 save_manual_rest(account_tuner.read(), aid, entry)
                 return 200, {"outcome": "resting", "until": entry["until"]}
         return 502, {"error": "暂停结果待核对，定时恢复未启动，请确认写入结束后结案"}
@@ -3414,7 +3666,63 @@ def eligible_subset(backend, group, candidates, holds):
         return [aid for aid, ok in zip(candidates, pool.map(check, candidates)) if ok]
 
 
-def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, auto_enroll=False):
+def exclusion_reason(backend, aid, group, state):
+    """Explain a decision already made by eligible_member. Never used to admit an account."""
+    if aid in state["holds"]:
+        return "人工暂挂，需先恢复自动调参"
+    root = account_tuner.read()
+    if schedule_journal.pending(aid):
+        return "调度开关回执待核对"
+    if str(aid) in root.get("manual_priorities", {}):
+        return "人工调整待核对"
+    if str(aid) in root.get("manual_rests", {}):
+        return "定时停调中"
+    if account_has_tuning_operation(root, aid, skip_current=True):
+        return "其他调参分组正在处理"
+    with store.rotation.lock:
+        if any(str(e["account_id"]) == str(aid) and e["status"] != "ready" for e in store.rotation.entries.values()):
+            return "旧版静置记录待处理"
+    try:
+        full = read_account(backend.membership_reader, str(aid))
+    except APIError:
+        return "账号详情暂不可读"
+    groups, params, stamp = sorted(group_ids_for(full)), account_tuning.parameters(full), backend.now()
+    if groups != [group]:
+        return ("同时属于分组 #" + "、#".join(str(g) for g in groups if g != group)) if group in groups else "已离开本组"
+    if full.get("status") != "active" or full.get("schedulable") is not True:
+        return "主站状态异常或调度已关闭"
+    if not params:
+        return "并发或优先级缺失"
+    if not 1 <= params["priority"] <= 4:
+        return f"优先级 {params['priority']} 不在 1 至 4"
+    if not explicit_models(full):
+        return "未配置明确的模型映射"
+    if any(isinstance(link, dict) and link.get("priority") != 1 for link in full.get("account_groups") or []):
+        return "分组内排序不是 1"
+    if not candidate_available(full, None, stamp):
+        return "限流、过载冷却或已到期"
+    if not all(candidate_available(full, model, stamp) for model in explicit_models(full)):
+        return "部分模型正在限流"
+    return "核对期间状态已变化，请重新核对"
+
+
+def carried_rests(state, group):
+    """Confirmed rests keep their owner and deadline. None means one cannot be carried safely."""
+    pilot, carried = state.get("pilot", {}), {}
+    for key, node in state.get("event_policy", {}).items():
+        if "intent" in node:
+            return None
+        if "rest" not in node:
+            continue
+        aid = int(key)
+        if (pilot.get("group") != group or pilot.get("writer") != writer_ref() or aid not in selected_accounts(pilot)
+                or not (whole_group_tuning() or aid in TUNING_ACCOUNTS) or node["rest"].get("groups") != [group]):
+            return None
+        carried[aid] = node
+    return carried
+
+
+def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, auto_enroll=False, explain=False):
     """Preview or atomically start the exact current eligible set. No account mutations."""
     if auto_enroll and (not whole_group_tuning() or not can_control_tuning(actor)):
         return "新增投产账号自动纳入需要整组授权及具名操作员", {}
@@ -3424,12 +3732,12 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, au
                 and state.get("control_version", 0) == version
                 and (not state.get("pilot") or state.get("paused") is True)
                 and not state.get("pilot", {}).get("checking")
-                and not state["trial"] and not account_policy.active(state))
+                and not state["trial"] and carried_rests(state, group) is not None)
 
     with tuning_write_lock, store.rotation.lock:
         state = active_tuner().read()
         if not ready(state):
-            return "请核对授权、暂停策略并结清静置和在途操作后刷新", {}
+            return "请核对授权、暂停策略并结清待核对操作后刷新", {}
         store.rotation.ensure_storage()
         revision = store.rotation.schedule_revision, store.rotation.file_signature
     backend = EventBackend()
@@ -3452,29 +3760,40 @@ def full_scope(group, version, actor, key_ref, requested=None, rules=None, *, au
         live = active_tuner().read()
         store.rotation.ensure_storage()
         if (not ready(live) or live.get("pilot") != state.get("pilot") or live["holds"] != state["holds"]
+                or carried_rests(live, group) != carried_rests(state, group)
                 or revision != (store.rotation.schedule_revision, store.rotation.file_signature)):
             return "核对期间调度、名单或授权已变化，请重新核对", {}
+        carried = carried_rests(live, group)
         if requested is None:
-            return "", {"eligible": allowed, "excluded": sorted(set(candidates) - set(allowed))}
-        stamp = time.time()
-        # RC6 requires id to be a member for ledger handoff. It is never probed or used as consent.
-        live.update(paused=False, control_version=version+1, rules=rules,
-                    pilot=dict(id=allowed[0], group=group, writer=key_ref, members=allowed, confirmed_at=stamp),
-                    event_policy={str(i): account_policy.fresh(stamp) for i in allowed})
-        for aid in allowed:
-            summary = live["accounts"].get(str(aid), {})
-            for field in ("reason", "waiting_503", "score", "rest_until", "slow_count", "watch_until"):
-                summary.pop(field, None)
-        event = dict(kind="start", at=stamp, actor=redact_text(actor), group=group, members=allowed,
-                     count=len(allowed), version=version+1, rules=rules)
-        if auto_enroll:
-            live["pilot"].update(auto_enroll=True, approved_by=actor)
-            event["auto_enroll"] = True
-        active_tuner().save(live, event=(secrets.token_hex(16), event))
-        tuning_context.get().roster_status = {"checked": stamp, "operating": len(candidates), "excluded": len(candidates)-len(allowed)}
-        tuning_context.get().status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样"}
-        tuning_context.get().wakeup.set()
-        return "", {}
+            excluded = sorted(set(candidates) - set(allowed) - set(carried))
+            result = {"eligible": allowed, "excluded": excluded}
+        else:
+            members = sorted(set(allowed) | set(carried))
+            stamp = time.time()
+            # RC6 requires id to be a member for ledger handoff. It is never probed or used as consent.
+            live.update(paused=False, control_version=version+1, rules=rules,
+                        roster_recheck=[],
+                        pilot=dict(id=allowed[0], group=group, writer=key_ref, members=members, confirmed_at=stamp),
+                        event_policy={**{str(i): account_policy.fresh(stamp) for i in allowed},
+                                      **{str(i): dict(node, policy=TUNING_POLICY) for i, node in carried.items()}})
+            for aid in allowed:
+                summary = live["accounts"].get(str(aid), {})
+                for field in ("reason", "waiting_503", "score", "rest_until", "slow_count", "watch_until"):
+                    summary.pop(field, None)
+            event = dict(kind="start", at=stamp, actor=redact_text(actor), group=group, members=members,
+                         count=len(members), version=version+1, rules=rules)
+            if auto_enroll:
+                live["pilot"].update(auto_enroll=True, approved_by=actor)
+                event["auto_enroll"] = True
+            active_tuner().save(live, event=(secrets.token_hex(16), event))
+            tuning_context.get().roster_status = {"checked": stamp, "operating": len(candidates), "excluded": len(candidates)-len(allowed)}
+            tuning_context.get().status = {"last_evaluated_at": None, "error": "", "waiting": "等待完整采样"}
+            tuning_context.get().wakeup.set()
+            return "", {}
+    if explain:
+        result.update(resting=sorted(carried),
+                      excluded_reasons={str(aid): exclusion_reason(backend, aid, group, state) for aid in excluded})
+    return "", result
 
 
 def follows_group(pilot):
@@ -3507,10 +3826,36 @@ def sync_roster():
         revision = store.rotation.schedule_revision, store.rotation.file_signature
 
     backend = EventBackend()
-    operating = set(production_candidates(backend, group))
-    # Retained members still pass live detail and capacity checks immediately before writes.
-    added = eligible_subset(backend, group, sorted(operating - previous), state["holds"])
-    members = sorted((previous & operating) | protected | set(added))
+    try:
+        operating = set(production_candidates(backend, group))
+    except (APIError, ScopeReadError, OSError, ValueError, TypeError, KeyError, AttributeError, HTTPException):
+        with tuning_write_lock:
+            live = active_tuner().read()
+            if live.get("control_version") == version and live.get("pilot") == pilot:
+                unknown = sorted(previous - protected)
+                if live.get("roster_recheck", []) != unknown:
+                    live.update(roster_recheck=unknown, control_version=version+1)
+                    active_tuner().save(live)
+        raise
+    # Shared accounts lose eligibility, but existing recovery duties keep their owner.
+    retained, uncertain = set(), set()
+    for aid in sorted(previous & operating):
+        if aid in protected:
+            retained.add(aid)
+            continue
+        try:
+            if group_ids_for(read_account(backend.membership_reader, str(aid))) == [group]:
+                retained.add(aid)
+        except (APIError, ScopeReadError, OSError, ValueError, TypeError, KeyError, AttributeError, HTTPException):
+            retained.add(aid)
+            uncertain.add(aid)
+    added_error = None
+    try:
+        added = eligible_subset(backend, group, sorted(operating - previous), state["holds"])
+    except (APIError, ScopeReadError, OSError, ValueError, TypeError, KeyError, AttributeError, HTTPException) as exc:
+        added = []  # Keep confirmed exclusions when a prospective member is unreadable.
+        added_error = exc
+    members = sorted(retained | protected | set(added))
     removed = sorted(previous - set(members))
     with tuning_write_lock, store.rotation.lock:
         live = active_tuner().read()
@@ -3521,10 +3866,12 @@ def sync_roster():
                 or revision != (store.rotation.schedule_revision, store.rotation.file_signature)):
             return
         stamp = time.time()
-        if added or removed:
+        renewed = set(live.get("roster_recheck", [])) & retained - uncertain - protected
+        if added or removed or renewed or live.get("roster_recheck", []) != sorted(uncertain):
+            live["roster_recheck"] = sorted(uncertain)
             for aid in removed:
                 del live["event_policy"][str(aid)]
-            for aid in added:
+            for aid in set(added) | renewed:
                 # No sample, queued signal or cursor from before enrollment is actionable.
                 account_policy.stage(live, aid, account_policy.fresh(stamp), "已自动纳入投产名单")
             bound = live["pilot"]
@@ -3539,6 +3886,10 @@ def sync_roster():
             active_tuner().save(live, event=(secrets.token_hex(16), event))
             tuning_context.get().wakeup.set()
         tuning_context.get().roster_status = dict(checked=stamp, operating=len(operating), excluded=len(operating-set(members)))
+        if uncertain:
+            tuning_context.get().roster_status["error"] = "部分账号成员关系待读回，已暂停这些账号的新调参"
+    if added_error:
+        raise added_error
 
 
 def roster_loop():
@@ -4033,7 +4384,8 @@ def event_cycle(stamp):
     cursors = {}
     for member in ids:
         node = nodes[str(member)]
-        if member in pending or member in state["holds"] or node["cursor"] >= end:
+        if (member in pending or member in state["holds"] or node["cursor"] >= end
+                or pilot.get("auto_enroll") and member in state.get("roster_recheck", [])):
             continue
         if node.get("policy") != account_policy.POLICY:
             waiting = "策略已变更，需先暂停并确认开启自动调参"
@@ -4106,6 +4458,7 @@ def tuning_display(row, state, snapshot, *, can_resume=False):
             summary.get("reason", "").startswith("移组核验通过")):
         summary["reason"] = "已纳入自动调参"
     return {**summary, "hold": row["id"] in state["holds"], "can_resume": can_resume,
+            "hold_ref": account_tuning.hold_reference(state, row["id"]),
             "tps_enabled": policy_flags(state).get("tps") is True,
             "selected": row["id"] in selected_accounts(state.get("pilot", {}))}
 
@@ -4163,7 +4516,11 @@ def tuning_controls(actor):
     if allowed:
         group = next(iter(tuning_groups())) if len(tuning_groups()) == 1 else None
         nodes = state.get("event_policy", {}).values()
-        info.update(pilot_id=None if pilot.get("confirmed_at") else pilot.get("id"), group_id=group,
+        worker_name = "account-tuning" if tuning_context.get().group is None else f"account-tuning-{tuning_context.get().group}"
+        info.update(worker_alive=any(thread.name==worker_name and thread.is_alive() for thread in threading.enumerate()),
+                    pilot_id=None if pilot.get("confirmed_at") else pilot.get("id"), group_id=group,
+                    recovery_records=[dict(account_id=key, ref=hashlib.sha256(json.dumps(value["rest"],sort_keys=True).encode()).hexdigest())
+                                      for key,value in state.get("event_policy",{}).items() if "rest" in value],
                     resting_count=sum("rest" in node for node in nodes),
                     unconfirmed=bool(state["trial"] or any("intent" in node for node in nodes)),
                     can_verify=bool(group and writer_ref() and not whole_group_tuning()),
@@ -4407,7 +4764,7 @@ def management_pending_operations(actor):
         return []
     root = account_tuner.read()
     result = [{"account_id": aid, "operation_id": entry["id"], "kind": kind,
-               "phase": entry.get("phase", "pending")}
+               "phase": entry.get("phase", "pending"), "until": entry.get("until")}
               for kind, field in (("priority", "manual_priorities"), ("rest", "manual_rests"))
               for aid, entry in root.get(field, {}).items()]
     for pending in schedule_journal.outstanding():
@@ -4418,7 +4775,8 @@ def management_pending_operations(actor):
     for group, state in site_policy_states(root):
         for aid in state.get("event_policy", {}):
             if record := missing_tuning_record(state, aid):
-                result.append({**record, "tuning_group": group})
+                result.append({**record, "tuning_group": group,
+                               "until": state["event_policy"][aid].get("rest", {}).get("until")})
     return sorted(result, key=lambda row: (int(row["account_id"]), row["kind"]))
 
 
@@ -4434,21 +4792,24 @@ def management_overview(actor):
     catalog = usage.catalog(store, max(3 * POLL_SECONDS, 180))
     by_id = {str(row["id"]): row for row in snapshot["accounts"]}
     groups = []
+
+    def condition(row):
+        if row.get("schedulable") is False:
+            return "disabled"
+        if (row.get("schedulable") is not True or type(row.get("healthy")) is not bool
+                or row.get("status") == "状态待确认"):
+            return "unknown"
+        return "healthy" if row["healthy"] else "unavailable"
+
     for group in catalog["groups"]:
-        states = Counter()
         members = set(group["members"])
-        for aid in members:
-            row = by_id.get(str(aid), {})
-            if row.get("schedulable") is False:
-                states["disabled"] += 1
-            elif (row.get("schedulable") is not True or type(row.get("healthy")) is not bool
-                  or row.get("status") == "状态待确认"):
-                states["unknown"] += 1
-            elif row["healthy"]:
-                states["healthy"] += 1
-            else:
-                states["unavailable"] += 1
+        states = Counter(condition(by_id.get(str(aid), {})) for aid in members)
         groups.append({"id": group["id"], "name": group["name"], "total": len(members), **states})
+    loose = [row for row in snapshot["accounts"] if row.get("groups_scope") == "full" and not row.get("groups")]
+    if loose:
+        # Accounts outside every group would otherwise be missing from the site overview.
+        states = Counter(map(condition, loose))
+        groups.append({"id": None, "name": "未分组", "total": len(loose), **states})
     health = store.health()
     tuning = health["tuning"] or {}
     additional = health.get("additional_tuning", {}).values()
@@ -5005,6 +5366,7 @@ class Handler(BaseHTTPRequestHandler):
         include_logs = query.get("logs") != ["paged"]
         tag, payload = store.snapshot(start, end, include_logs=include_logs)
         payload["tuning"].update(tuning_controls(actor))
+        payload["capabilities"] = {"management":True,"usage":True,"model_stats":True,"execution_records":1}
         # The operator's permissions and the runtime switch change independently of polls.
         control_tag = hashlib.sha256(json.dumps(payload["tuning"], sort_keys=True).encode()).hexdigest()[:16]
         tag = tag[:-1] + '|' + control_tag + '"'
@@ -5138,6 +5500,12 @@ class Handler(BaseHTTPRequestHandler):
                              "manual_priority_enabled": can_schedule and can_edit_site_priority(actor),
                              "manual_rest_enabled": can_schedule and can_control_manual_rest(actor),
                              "manual_group_rest_enabled": False,
+                             "manual_config_enabled": can_schedule and can_edit_site_config(actor),
+                             "manual_priority_reason": schedule_error or site_control_reason(
+                                 actor, MANUAL_PRIORITY_ENABLED, "OPS_ACCOUNT_MANUAL_PRIORITY_ENABLED"),
+                             "manual_rest_reason": schedule_error or site_control_reason(
+                                 actor, MANUAL_REST_ENABLED, "OPS_ACCOUNT_MANUAL_REST_ENABLED"),
+                             "manual_config_reason": schedule_error or site_config_reason(actor),
                              "schedule_store_error": schedule_error, "scheduling_readonly_reason": readonly_reason or schedule_error,
                              "reset_cards_enabled": can_use and not card_readonly_reason,
                              "reset_card_receipts_enabled": can_use,
@@ -5168,7 +5536,7 @@ class Handler(BaseHTTPRequestHandler):
         if not groups:
             return handle()
         supported = (parsed.path in ("/api/refresh", "/api/accounts/refresh") or parsed.path.startswith("/api/tuning/")
-                     or re.fullmatch(r"/api/accounts/[1-9][0-9]*/(?:priority|tuning/resume)", parsed.path)) if write else (
+                     or re.fullmatch(r"/api/accounts/[1-9][0-9]*/(?:priority|tuning/(?:resume|hold))", parsed.path)) if write else (
                          parsed.path in {"/api/status", "/api/accounts", "/api/quality", "/api/tuning/logs"})
         if not supported:
             return handle()
@@ -5366,7 +5734,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not authorized:
                     row.pop("actor", None)
                     row.pop("reviewer", None)
-                    row.pop("original_group", None)
+                    for field in ("original_group", "groups_before", "groups_after"):
+                        row.pop(field, None)
                 for field in ("members", "added", "removed"):
                     if not authorized or any(str(i) not in names for i in row.get(field, [])):
                         row.pop(field, None)
@@ -5516,6 +5885,8 @@ class Handler(BaseHTTPRequestHandler):
             fields = {"group_id", "version", "key_ref"}
             if action == "start" and whole_group_tuning():
                 fields.add("auto_enroll")
+            if action == "preview" and payload.get("explain") is True:
+                fields.add("explain")
             if action != "preview":
                 fields.update(("members", "rules"))
             rules = payload.get("rules")
@@ -5539,7 +5910,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not scope_slots.acquire(blocking=False):
                         return self.send_json(409, {"error": "正在核对账号，请稍后刷新"})
                     try:
-                        error, result = full_scope(*args, auto_enroll=payload.get("auto_enroll", False))
+                        error, result = full_scope(*args, auto_enroll=payload.get("auto_enroll", False),
+                                                   explain=payload.get("explain", False))
                     finally:
                         scope_slots.release()
                 if error:
@@ -5651,16 +6023,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(409, {"error": "主站已回原分组，参数与原操作不同，请核对实际值",
                                             "parameter_conflict": conflict})
             return self.send_json(200 if closed else 409, {"closed": closed} if closed else {"error": "调参记录暂无法结案，请刷新并核对主站"})
+        hold_route = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,15})/tuning/hold", parsed.path)
+        if TUNING_ENABLED and hold_route:
+            try:
+                status, result = hold_tuning(int(hold_route[1]), actor, self.read_write_payload())
+            except BlockingIOError:
+                return self.send_json(409, {"error": "调参任务正在处理，请稍后重试"})
+            except account_monitor.CARD_STORE_ERRORS:
+                return self.send_json(503, {"error": "调参账本暂不可写"})
+            return self.send_json(status, result)
         resume_tuning = re.fullmatch(r"/api/accounts/([1-9][0-9]{0,17})/tuning/resume", parsed.path)
         if TUNING_ENABLED and resume_tuning:
             account_id = int(resume_tuning[1])
             if not named_tuning_operator(actor) or account_id not in registered_accounts():
                 return self.send_json(403, {"error": "当前操作员未获授权恢复自动调参"})
-            if self.read_write_payload() != {}:
-                return self.send_json(400, {"error": "恢复自动调参不接受附加参数"})
+            payload = self.read_write_payload()
+            if (not isinstance(payload, dict) or set(payload) != {"hold_ref"}
+                    or not isinstance(payload["hold_ref"], str)):
+                return self.send_json(409, {"error": "暂挂记录已变化，请刷新后重试"})
             try:
                 with tuning_write_lock:
+                    if payload["hold_ref"] != account_tuning.hold_reference(active_tuner().read(), account_id):
+                        return self.send_json(409, {"error": "暂挂记录已变化，请刷新后重试"})
                     live = read_account(Client(BASE_URL, API_KEY), str(account_id))
+                    params = account_tuning.parameters(live)
+                    if params and not 1 <= params["priority"] <= 4:
+                        return self.send_json(409, {"error": "自动调参只管理优先级 1 至 4，请先调回再恢复"})
                     if (live.get("schedulable") is not True or schedule_journal.pending(account_id)
                             or not active_tuner().resume(account_id, account_tuning.parameters(live))):
                         return self.send_json(409, {"error": "请先核对主站参数并恢复账号调度"})

@@ -162,7 +162,7 @@
 #model-count b{color:var(--hub-text);font-size:14px}
 #model-note{margin:0;padding:0 18px 11px;font-size:12px;color:var(--hub-warning)}
 #model-note:empty{display:none}
-#model-stats .scroll{border-top:1px solid var(--hub-line)}
+#model-stats .scroll{max-height:351px;border-top:1px solid var(--hub-line)}
 #model-stats table{width:100%;min-width:735px;border-collapse:separate;border-spacing:0;font-size:13px}
 #model-stats :is(th,td){padding:10px 16px;text-align:right;white-space:nowrap}
 #model-stats :is(th,td):nth-child(-n+2){text-align:left}
@@ -356,7 +356,7 @@ document.getElementById('tuning-group-select').onchange = event => {
   url.hash = 'tuning';
   location.assign(url.href);
 };
-let state={};let needsFullLoad=true;let pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};let timelineVersion=0;let timelineHours=document.getElementById('timeline-select').value;let timelineStart='';let timelineEnd='';const pageSize=20;const $=id=>document.getElementById(id);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const text=v=>v===''||v==null?'—':esc(v);function timelineBounds(){const nowDate=new Date();if(timelineHours==='today'){const start=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());return{start:start.getTime(),end:nowDate.getTime()}}if(timelineHours==='yesterday'){const end=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());const start=new Date(end);start.setDate(start.getDate()-1);return{start:start.getTime(),end:end.getTime()}}const end=timelineEnd?new Date(timelineEnd).getTime():Date.now();const start=timelineStart?new Date(timelineStart).getTime():end-(Number(timelineHours)||24)*3600000;return{start,end}}function inTimeline(value){const parsed=new Date(value||'').getTime();if(!Number.isFinite(parsed))return true;const bounds=timelineBounds();return parsed>=bounds.start&&parsed<=bounds.end}function timelineRows(list){return (list||[]).filter(x=>inTimeline(x.created_at))}function syncTimelineControls(){const select=$('timeline-select');if(select)select.value=String(timelineHours);const custom=timelineHours==='custom';['timeline-start','timeline-end','timeline-to'].forEach(id=>{const item=$(id);if(item)item.classList.toggle('visible',Boolean(custom))});if($('timeline-start'))$('timeline-start').value=timelineStart;if($('timeline-end'))$('timeline-end').value=timelineEnd}function reloadTimeline(){state.model_stats=undefined;logPage=1;logPages=1;logBounds=null;timelineVersion++;pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};syncTimelineControls();render();needsFullLoad=true;loadData()}function localDateTime(ms){const date=new Date(ms);return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}function changeTimeline(value){if(value==='custom'){timelineHours='custom';timelineStart=timelineStart||localDateTime(Date.now()-24*3600000);timelineEnd=timelineEnd||localDateTime(Date.now())}else{timelineHours=(value==='today'||value==='yesterday')?value:(Number(value)||24);timelineStart='';timelineEnd=''}reloadTimeline()}function customTimeline(){timelineHours='custom';timelineStart=$('timeline-start').value;timelineEnd=$('timeline-end').value;reloadTimeline()}function hoursDuration(seconds){const n=Number(seconds);return Number.isFinite(n)?`${(n/3600).toFixed(2)} 小时`:'—'}function duration(v){const n=Number(v);if(!Number.isFinite(n))return'—';if(n<1000)return `${Math.round(n)} ms`;if(n<60000)return `${(n/1000).toFixed(2)} s`;return `${(n/60000).toFixed(2)} min`}function durationClass(v,kind='total',completionTokens=0){const n=Number(v);if(!Number.isFinite(n))return'muted';const seconds=n/1000;if(kind==='total'&&Number(completionTokens)>=100&&seconds>0){const tps=Number(completionTokens)/seconds;if(tps>=30)return'good';if(tps>=15)return'warn';return'bad'}const warning=kind==='first'?5:10;const danger=kind==='first'?10:30;if(seconds<warning)return'good';if(seconds<danger)return'warn';return'bad'}function time(v){if(!v)return'—';const numeric=typeof v==='number'||(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v));const raw=numeric?Number(v):v;const d=new Date(numeric?(raw<1e11?raw*1000:raw):v);if(Number.isNaN(d.getTime()))return esc(String(v).replace('T',' ').replace(/\.\d+(?=\s|\+|-|$)/,'').replace(/\s*\+\d\d:\d\d$/,''));const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}function level(x){const s=String(x.severity||'').toUpperCase();return s?`<span class="${s==='P0'||s==='P1'?'bad':s==='P2'?'warn':'muted'}">${esc(s)}</span>`:'<span class="muted">—</span>'}function errorRows(list,kind){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${kind==='request'?text(x.api_key_name):text(x.account_name||x.account_id)}<br><span class="muted">${text(x.group_name||x.group_id)}</span></td><td class="code">${text(x.request_path)}</td><td class="status-cell"><strong class="${Number(x.status_code)>=500?'bad':'warn'}">${x.status_code?'HTTP '+esc(x.status_code):'—'}</strong></td><td class="code error-detail">${text(x.message)}</td></tr>`).join(''):`<tr><td colspan="${kind==='request'?7:6}" class="empty">暂无记录</td></tr>`}function rotationAction(action){const labels={review_closed:'人工核对结案',settings_saved:'保存策略',removed:'移除分组',already_removed:'已移除',restored:'恢复分组',manual_restored:'手动恢复',ignored:'重复错误',pending:'等待处理',enabled:'启用自动轮换',disabled:'停用自动轮换',network_paused:'网络异常暂停',network_resumed:'数据源恢复',guard_blocked:'保护机制阻止',probe_succeeded:'探活成功',probe_failed:'探活失败',counter_cleared:'错误计数清零',verification_failed:'分组核对失败',membership_drift:'分组差异'};return labels[action]||action||'—'}function rotationTime(value) {
+let state={};let needsFullLoad=true;let pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};let timelineVersion=0;let timelineHours=document.getElementById('timeline-select').value;let timelineStart='';let timelineEnd='';const pageSize=20;const $=id=>document.getElementById(id);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const text=v=>v===''||v==null?'—':esc(v);function timelineBounds(){const nowDate=new Date();if(timelineHours==='today'){const start=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());return{start:start.getTime(),end:nowDate.getTime()}}if(timelineHours==='yesterday'){const end=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());const start=new Date(end);start.setDate(start.getDate()-1);return{start:start.getTime(),end:end.getTime()}}const end=timelineEnd?new Date(timelineEnd).getTime():Date.now();const start=timelineStart?new Date(timelineStart).getTime():end-(Number(timelineHours)||24)*3600000;return{start,end}}function inTimeline(value){const parsed=new Date(value||'').getTime();if(!Number.isFinite(parsed))return true;const bounds=timelineBounds();return parsed>=bounds.start&&parsed<=bounds.end}function timelineRows(list){return (list||[]).filter(x=>inTimeline(x.created_at))}function syncTimelineControls(){const select=$('timeline-select');if(select)select.value=String(timelineHours);const custom=timelineHours==='custom';['timeline-start','timeline-end','timeline-to'].forEach(id=>{const item=$(id);if(item)item.classList.toggle('visible',Boolean(custom))});if($('timeline-start'))$('timeline-start').value=timelineStart;if($('timeline-end'))$('timeline-end').value=timelineEnd}function reloadTimeline(){state.model_stats=undefined;logPage=1;logPages=1;logBounds=null;timelineVersion++;pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};syncTimelineControls();render();needsFullLoad=true;loadData()}function localDateTime(ms){const date=new Date(ms);return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}function changeTimeline(value){if(value==='custom'){timelineHours='custom';timelineStart=timelineStart||localDateTime(Date.now()-24*3600000);timelineEnd=timelineEnd||localDateTime(Date.now())}else{timelineHours=(value==='today'||value==='yesterday')?value:(Number(value)||24);timelineStart='';timelineEnd=''}reloadTimeline()}function customTimeline(){timelineHours='custom';timelineStart=$('timeline-start').value;timelineEnd=$('timeline-end').value;reloadTimeline()}function hoursDuration(seconds){const n=Number(seconds);return Number.isFinite(n)?`${(n/3600).toFixed(2)} 小时`:'—'}function duration(v){if(typeof v==='boolean'||v==null||String(v).trim()===''||Number(v)<0)return'—';const n=Number(v);if(!Number.isFinite(n))return'—';if(n<1000)return `${Math.round(n)} ms`;if(n<60000)return `${(n/1000).toFixed(2)} s`;return `${(n/60000).toFixed(2)} min`}function durationClass(v,kind='total',completionTokens=0){if(typeof v==='boolean'||v==null||String(v).trim()===''||Number(v)<0)return'muted';const n=Number(v);if(!Number.isFinite(n))return'muted';const seconds=n/1000;if(kind==='total'&&Number(completionTokens)>=100&&seconds>0){const tps=Number(completionTokens)/seconds;if(tps>=30)return'good';if(tps>=15)return'warn';return'bad'}const warning=kind==='first'?5:10;const danger=kind==='first'?10:30;if(seconds<warning)return'good';if(seconds<danger)return'warn';return'bad'}function time(v){if(!v)return'—';const numeric=typeof v==='number'||(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v));const raw=numeric?Number(v):v;const d=new Date(numeric?(raw<1e11?raw*1000:raw):v);if(Number.isNaN(d.getTime()))return esc(String(v).replace('T',' ').replace(/\.\d+(?=\s|\+|-|$)/,'').replace(/\s*\+\d\d:\d\d$/,''));const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}function level(x){const s=String(x.severity||'').toUpperCase();return s?`<span class="${s==='P0'||s==='P1'?'bad':s==='P2'?'warn':'muted'}">${esc(s)}</span>`:'<span class="muted">—</span>'}function errorRows(list,kind){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${kind==='request'?text(x.api_key_name):text(x.account_name||x.account_id)}<br><span class="muted">${text(x.group_name||x.group_id)}</span></td><td class="code">${text(x.request_path)}</td><td class="status-cell"><strong class="${Number(x.status_code)>=500?'bad':'warn'}">${x.status_code?'HTTP '+esc(x.status_code):'—'}</strong></td><td class="code error-detail">${text(x.message)}</td></tr>`).join(''):`<tr><td colspan="${kind==='request'?7:6}" class="empty">暂无记录</td></tr>`}function rotationAction(action){const labels={review_closed:'人工核对结案',settings_saved:'保存策略',removed:'移除分组',already_removed:'已移除',restored:'恢复分组',manual_restored:'手动恢复',ignored:'重复错误',pending:'等待处理',enabled:'启用自动轮换',disabled:'停用自动轮换',network_paused:'网络异常暂停',network_resumed:'数据源恢复',guard_blocked:'保护机制阻止',probe_succeeded:'探活成功',probe_failed:'探活失败',counter_cleared:'错误计数清零',verification_failed:'分组核对失败',membership_drift:'分组差异'};return labels[action]||action||'—'}function rotationTime(value) {
   return time(value).replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/, '<span class="event-date">$1</span>$2');
 }
 function rotationReason(event) {
@@ -551,7 +551,7 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   const paused = tuning.master_paused ?? (tuning.running === false && (bound || tuning.member_count || tuning.auto_enroll));
   const members = tuning.members || [];
   const rules = {tps:false,...(tuning.rules || {ttft:true,breaker:true})};
-  const canPreview = Boolean(ready && tuning.group_id && tuning.key_ref && !tuning.pending && !tuning.checking &&
+  const canPreview = Boolean(ready && tuning.group_id && tuning.key_ref && !(tuning.unconfirmed ?? tuning.pending) && !tuning.checking &&
     !on && (!tuning.all_group || tuning.can_follow));
   if (!canPreview || !currentScope(tuning, scopePreview)) scopePreview = null;
   // Only an unconfirmed roster has a draft. Existing switches always reflect the server.
@@ -656,8 +656,10 @@ function renderTuningStatus(tuning = {}, rotation = {}) {
   $('tuning-foot').hidden = !mode && $('tuning-zone').hidden && link.hidden && recoveryOnly.hidden && preview.hidden && details.hidden;
   $('scope-options').hidden = !scopePreview;
   const ids = scopePreview?.eligible || [], excluded = scopePreview?.excluded || [];
-  $('scope-eligible').textContent = scopePreview ? '符合条件 '+ids.length+' 个'+(ids.length ? ' · #'+ids.join('、#') : '') : '';
-  $('scope-excluded').textContent = excluded.length ? '排除 '+excluded.length+' 个 · #'+excluded.join('、#')+'。请核对暂挂、可用性、分组、优先级及模型。' : '';
+  $('scope-eligible').textContent = scopePreview ? '符合条件 '+ids.length+' 个'+(ids.length ? ' · #'+ids.join('、#') : '')+
+    (scopePreview.resting?.length ? '。静置中 '+scopePreview.resting.length+' 个保留原到期时间 · #'+scopePreview.resting.join('、#') : '') : '';
+  $('scope-excluded').textContent = excluded.length ? '排除 '+excluded.length+' 个 · '+(scopePreview.reasons ? excluded.map(id=>'#'+id+' '+(scopePreview.reasons[id] || '原因待核对')).join('；') :
+    '#'+excluded.join('、#')+'。请核对暂挂、可用性、分组、优先级及模型。') : '';
   $('scope-notice').textContent = scopePreview ? '授权标识 '+tuning.key_ref+' · '+ruleNotice(draft) : '';
   $('scope-start').disabled = !ids.length || Boolean(controlBusy) || !canPreview;
   $('scope-cancel').disabled = Boolean(controlBusy);
@@ -692,7 +694,7 @@ function previewTuningScope() {
   const t = state.tuning;
   if (controlBusy || !t?.can_control || $('scope-preview').disabled) return;
   scopePreview = null;
-  return postTuning('preview', scopeFields(t), t);
+  return postTuning('preview', {...scopeFields(t),explain:true}, t);
 }
 $('scope-preview').onclick = previewTuningScope;
 $('scope-cancel').onclick = () => {
@@ -744,7 +746,8 @@ async function postTuning(action, body, tuning) {
     if (!response.ok) throw Error(result.error || '请刷新并核对开关状态');
     $('tuning-message').textContent = '';
     if (action === 'preview' && state.tuning?.can_control && currentScope(state.tuning, body)) {
-      scopePreview = {...body,eligible:result.eligible,excluded:result.excluded};
+      scopePreview = {...body,eligible:result.eligible,excluded:result.excluded,
+        reasons:result.excluded_reasons,resting:result.resting};
     } else if (state.tuning?.can_control && result.version >= state.tuning.version) {
       state.tuning = {...state.tuning,...result,waiting:'',error:''};
       ruleDraft = scopePreview = null;
@@ -917,6 +920,13 @@ function journalRow(row, priorityOnly = false) {
   const total = sample ? sample.success + sample.failed : 0;
   const details = !restore && total ? '<small>近窗 '+esc(total)+' 次 · 失败 '+esc(sample.failed)+' · 503 过载 '+
     esc(sample.overloaded)+'</small><small>窗口截至 '+time(row.window)+'</small>' : '';
+  if (Array.isArray(row.groups_after)) {
+    const names = list => list.length ? '#'+list.map(esc).join('、#') : '无分组';
+    const state = row.verified_at ? '回读确认' : row.reviewed_at ? '人工已结案' : '待核对';
+    return start+'<td>'+text(row.account_name)+'<small>#'+text(row.account_id)+'</small></td><td>人工调整分组</td>'+
+      '<td>—</td>'+(priorityOnly ? '' : '<td>—</td>')+'<td>'+names(row.groups_before || [])+' → '+names(row.groups_after)+
+      '<small>操作员 '+text(row.actor)+'</small></td><td>'+state+'</td></tr>';
+  }
   const change = key => before[key] === after[key] ? text(before[key])+'（不变）' : text(before[key])+' → '+text(after[key]);
   const result = row.verified_at ? (membership && row.action === 'return' ? '已恢复' : '回读确认')+
     '<small>'+beijingTime(row.verified_at)+'</small>' : row.reviewed_at ? '未确认写入' : '<span class="warn">待核对</span>';
@@ -1123,6 +1133,7 @@ function clearDashboardAccess() {
   document.dispatchEvent(new Event('ops-access-expired'));
 }
 let statusGeneration = 0, refreshingRange = null;
+let lastRangeStart = null, lastFullEnd = 0;
 function manualRefresh(){needsFullLoad=true;return loadData(true)}
 function statusQuery(full) {
   const bounds = timelineBounds();
@@ -1137,7 +1148,10 @@ function recordKey(item){return String(item.id||item.request_id||[item.created_a
   if (refresh) refreshingRange = rangeVersion;
   const generation = ++statusGeneration;
   if (logPage === 1 || refresh) readLogPage(logPage, logPage === 1);
-  let full = needsFullLoad;
+  const bounds = timelineBounds();
+  const rangeStart = Math.floor(bounds.start);
+  let full = needsFullLoad || lastRangeStart !== rangeStart && ['today','yesterday'].includes(timelineHours)
+    || Date.now() - lastFullEnd > 30*60*1000;
   const button = document.querySelector('.actions > .button');
   const wrap = document.querySelector('.wrap');
   button?.classList.add('loading');
@@ -1173,6 +1187,7 @@ function recordKey(item){return String(item.id||item.request_id||[item.created_a
       }
       Object.assign(state, incoming);
     }
+    if (full) { lastRangeStart = rangeStart; lastFullEnd = Date.now(); }
     needsFullLoad = false;
     render();
     loadJournal();

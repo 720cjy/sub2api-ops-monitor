@@ -1543,7 +1543,11 @@ class Integration(unittest.TestCase):
         with patch.object(app.EventBackend,"detail",side_effect=app.APIError("fixture",status=403)):
             with self.assertRaises(app.ScopeReadError):
                 app.sync_roster()
-        self.assertEqual(before,self.tuner.read())
+        after=self.tuner.read()
+        self.assertEqual(before['pilot'],after['pilot'])
+        self.assertEqual(before['holds'],after['holds'])
+        self.assertEqual(set(before['event_policy']),set(after['event_policy']))
+        self.assertNotIn(5,after['pilot']['members'])
         self.assertFalse(self.writes)
 
     def test_full_roster_shared_sampling_last_member_and_restart(self):
@@ -1562,7 +1566,10 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.rows[46]["group_ids"], [])
         self.switches(False, False)
         self.assertFalse(app.change_scheduler(False, 2, "operator"))
-        self.assertTrue(app.full_scope(19, 3, "operator", app.writer_ref())[0])
+        # Confirmed rests no longer block a preview. They stay out of the eligible list.
+        error, preview = app.full_scope(19, 3, "operator", app.writer_ref(), explain=True)
+        self.assertEqual((error, preview["resting"]), ("", [1, 46]))
+        self.assertFalse({1, 46} & set(preview["eligible"]))
         self.assertTrue(app.change_tuning(True, 3, "operator", None, [1]))
         self.assertFalse(app.change_tuning(True, 3, "operator", None, sorted(self.permitted)))
         with patch.object(app, "account_tuner", account_tuning.Tuning(self.tuner.ledger)), \

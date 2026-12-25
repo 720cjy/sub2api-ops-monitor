@@ -1,7 +1,6 @@
 (() => {
   const tabs = document.querySelector('.tabs');
   if (!tabs) return;
-  const mainAccounts = document.querySelector('meta[name="ops-admin-accounts"]')?.content;
   const tuningURL = path => typeof scopedTuningURL === 'function' ? scopedTuningURL(path) : path;
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
     '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
@@ -180,8 +179,8 @@
     if (r.priority_pending) return '<small>待核对</small>';
     if (!Number.isSafeInteger(r.priority) || r.priority < 0) return '—';
     if (!canAdjust(r)) {
-      const native = /^https?:\/\//.test(mainAccounts || '') && data.scheduling_enabled === true
-        ? ' <a href="'+esc(mainAccounts)+'" target="_blank" rel="noopener noreferrer">主站调档</a>' : '';
+      const native = data.scheduling_enabled === true && /^[1-9][0-9]{0,15}$/.test(r.id)
+        ? ' <a href="/accounts?account='+r.id+'">详情调整</a>' : '';
       return '<b class="q-priority">'+r.priority+'</b>'+native;
     }
     const options = [1,2,3,4].map(n=>'<option value="'+n+'"'+(r.priority===n?' selected':'')+'>'+n+'</option>');

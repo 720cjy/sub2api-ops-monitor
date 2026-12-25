@@ -635,7 +635,7 @@ class OpsRegressionTests(unittest.TestCase):
         with store.lock:
             store.value["usage_logs"] = [usage]
             store.value["request_logs"] = [error]
-            store.value["sources"]["usage"] = {"state": "ok"}
+            store.value["sources"]["usage"] = {"state": "ok", "updated_at": app.now()}
             store.value["usage_history"] = {"state": "ok"}
         result = store.quality_snapshot()
         metrics = result["rows"][0]["metrics"]

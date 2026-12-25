@@ -24,7 +24,10 @@
         const text = document.createElement('span');
         const label = row.kind === 'tuning' ? '分组 #'+row.group_id+' 自动调参' :
           row.kind === 'rest' ? '定时停调' : row.kind === 'schedule' ? '接单开关待核对' : '优先级待核对';
-        text.textContent = '账号 #'+row.account_id+' · '+label+' ';
+        const resting = row.phase === 'resting' && Number.isFinite(row.until);
+        const overdue = resting && row.until * 1000 <= Date.now();
+        text.textContent = '账号 #'+row.account_id+' · '+label+
+          (overdue ? ' · 已到恢复时间，等待回组，请核对恢复状态。' : resting ? ' · 正常静置，预计恢复 '+time(new Date(row.until*1000).toISOString())+'。无需结案。' : ' · 待核对 ');
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = '账号已删除，核验结案';
@@ -47,7 +50,10 @@
             button.disabled = false;
           }
         };
-        item.append(text, button);
+        const open = document.createElement('a');
+        open.href = '/accounts?account='+encodeURIComponent(row.account_id);
+        open.textContent = '打开账号处理';
+        item.append(text, button, open);
         pendingRows.append(item);
       }
     } catch (error) {
@@ -68,8 +74,8 @@
       for (const group of data.groups) {
         const row = rows.insertRow();
         const link = document.createElement('a');
-        link.href = '/?group_id=' + encodeURIComponent(group.id);
-        link.textContent = group.name + ' · #' + group.id + ' · 请求日志';
+        link.href = group.id === null ? '/accounts' : '/?group_id=' + encodeURIComponent(group.id);
+        link.textContent = group.id === null ? group.name + ' · 账号列表' : group.name + ' · #' + group.id + ' · 请求日志';
         row.insertCell().append(link);
         for (const field of ['total', 'healthy', 'disabled', 'unavailable', 'unknown']) {
           row.insertCell().textContent = group[field] ?? '0';

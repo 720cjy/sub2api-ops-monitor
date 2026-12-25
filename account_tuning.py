@@ -99,6 +99,19 @@ def parameters(row):
     return None
 
 
+def hold_reference(state, aid):
+    if aid not in state.get("holds", []):
+        return None
+    ref = state.get("hold_refs", {}).get(str(aid))
+    # Legacy holds bind to persisted state, then a new hold receives a new nonce.
+    if ref is None:
+        ref = hashlib.sha256(json.dumps([state.get("pilot"), aid, state.get("accounts", {}).get(str(aid))],
+                                       sort_keys=True).encode()).hexdigest()[:32]
+    # Old writers retain unknown keys. Bind the nonce to the persisted hold context.
+    binding = [ref, state.get("pilot"), aid, state.get("accounts", {}).get(str(aid))]
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()[:32]
+
+
 class Tuning:
     def __init__(self, ledger, group=None):
         self.ledger = ledger
@@ -342,8 +355,11 @@ class Tuning:
         # Unmarked (including legacy) holds and later reviews take precedence.
         if account_id not in state["holds"]:
             state["holds"].append(account_id)
+            state.setdefault("hold_refs", {})[str(account_id)] = secrets.token_hex(16)
             if schedule:
                 state.setdefault("schedule_holds", []).append(account_id)
+        if not schedule:
+            state.setdefault("hold_refs", {})[str(account_id)] = secrets.token_hex(16)
         if not schedule and account_id in state.get("schedule_holds", ()):
             state["schedule_holds"].remove(account_id)
 
@@ -388,6 +404,7 @@ class Tuning:
                 summary.pop("score", None)
                 summary["waiting_503"] = False
             state["holds"].remove(account_id)
+            state.get("hold_refs", {}).pop(str(account_id), None)
         if account_id in state.get("schedule_holds", ()):
             state["schedule_holds"].remove(account_id)
         summary.update(reason=reason, current=live, verified_at=stamp, pending=False)

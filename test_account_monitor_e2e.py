@@ -412,7 +412,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertEqual(extra.read()["holds"], [21])
                 resume = path+"/21/tuning/resume"
                 self.assertEqual(fetch(resume, headers=actor, data={})[0], 403)
-                self.assertEqual(fetch(resume+suffix, headers=actor, data={})[0], 200)
+                self.assertEqual(fetch(resume+suffix, headers=actor, data={"hold_ref": __import__("account_tuning").hold_reference(extra.read(),21)})[0], 200)
                 self.assertEqual(extra.read()["holds"], [])
                 self.assertEqual(Tuning(ledger).read()["holds"], [])
                 self.assertEqual(upstream.write_log, [])

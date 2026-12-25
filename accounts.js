@@ -6,6 +6,8 @@ let cardReadonlyReason = "";
 let schedulingEnabled = false, canReviewCards = false;
 let sitePriorityEnabled = false, sitePriorityView = null;
 let timedRestEnabled = false, timedRestView = null;
+let siteConfigEnabled = false, sitePriorityReason = '', siteConfigReason = '', timedRestReason = '';
+let requestedAccount = Number(new URL(location.href).searchParams.get('account')) || null;
 let tuningReviews = [], tuningReviewConflict = null, tuningReviewPending = false;
 const requestedGroups = new URL(location.href).searchParams.getAll('tuning_group');
 const requestedGroup = requestedGroups[0];
@@ -830,6 +832,10 @@ function tuningSummary(account) {
 
 function tuningResume(account) {
   const tuning = account.tuning;
+  if (schedulingEnabled && tuning?.can_resume && !tuning.hold && tuning.selected && !tuning.pending && !tuning.rest_until) {
+    return '<button type="button" class="tuning-resume" data-tuning-hold="'+account.id+
+      '" title="账号继续接单，只停止自动调参">暂挂自动调参</button>';
+  }
   return schedulingEnabled && tuning?.can_resume && tuning.hold && !tuning.pending && account.schedulable === true
     ? '<button type="button" class="tuning-resume" data-tuning-resume="'+account.id+'">恢复自动调参</button>' : '';
 }
@@ -845,7 +851,7 @@ el('rows').addEventListener('click', async event => {
   try {
     const response = await fetch(accountTuningURL('/api/accounts/'+id+'/tuning/resume'), {
       method:'POST', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(30000),
-      headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken}, body:'{}'
+      headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken}, body:JSON.stringify({hold_ref:row.tuning.hold_ref})
     });
     if (loginExpired(response)) {
       discardSnapshot('访问已失效，请重新登录', true);
@@ -862,6 +868,28 @@ el('rows').addEventListener('click', async event => {
   }
 });
 
+
+el('rows').addEventListener('click', async event => {
+  const button = event.target.closest('button[data-tuning-hold]');
+  if (!button || button.disabled) return;
+  const id = Number(button.dataset.tuningHold);
+  if (!Number.isSafeInteger(id) || id <= 0 || schedulePending.has(id)) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(accountTuningURL('/api/accounts/'+id+'/tuning/hold'), {
+      method:'POST', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(30000),
+      headers:{'Content-Type':'application/json', 'X-Ops-Token':writeToken}, body:'{}'});
+    if (loginExpired(response)) return discardSnapshot('访问已失效，请重新登录', true);
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || '未能暂挂自动调参');
+    await refreshAfterChange();
+    if (schedulingEnabled) scheduleNotice(id, '账号继续接单，已暂挂自动调参');
+  } catch (error) {
+    scheduleNotice(id, error.message || '暂时无法核对状态', true);
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function selectedTuningReview() {
   const ref = el('tuning-review-account').value;
@@ -1038,25 +1066,62 @@ function renderDetail(row) {
     tuningSummary(row)+sitePriorityPanel(row.id)+timedRestPanel(row.id);
 }
 
+const siteFields = {priority:'优先级', concurrency:'并发', groups:'分组'};
+function siteValue(field, value, choices = []) {
+  if (field !== 'groups') return String(value);
+  const names = new Map(choices.map(group => [group.id, group.name]));
+  return (value || []).map(id => (names.get(id) || '分组')+' #'+id).join('、') || '无分组';
+}
+
+function blockedPanel(title, reason) {
+  return '<section aria-label="'+title+'"><strong>'+title+'</strong><p class="muted">不可操作：'+esc(reason)+'</p></section>';
+}
+
 function sitePriorityPanel(id) {
-  if (!sitePriorityEnabled) return '';
+  if (!sitePriorityEnabled) return sitePriorityReason ? blockedPanel('人工调整', sitePriorityReason) : '';
   const view = sitePriorityView?.id === id ? sitePriorityView : {};
   const snapshot = view.snapshot;
   const disabled = view.busy ? ' disabled' : '';
   const button = (action, text) => '<button type="button" data-site-priority="'+action+'"'+disabled+'>'+text+'</button>';
-  return '<section aria-label="人工优先级"><strong>人工优先级</strong> '+
-    button('inspect', '读取主站')+
-    (!snapshot ? '' : '<p>当前 '+esc(snapshot.priority)+' · 分组 '+esc(snapshot.groups.join('、') || '无分组')+'</p>'+
-      (snapshot.operation_id ?
-        '<p>待核对目标 '+esc(snapshot.target_priority)+'</p>'+button('verify', '核对回执')+
-          ' '+button('acknowledge', '确认写入已结束') :
-        '<label>目标优先级 <input id="site-priority-value" type="number" min="0" max="2147483647" step="1" value="'+
-          esc(view.target ?? snapshot.priority)+'"'+disabled+'></label> '+button('change', '保存优先级')))+
+  let controls = '';
+  if (snapshot?.operation_id) {
+    const field = snapshot.pending_field || 'priority';
+    controls = '<p>待核对 '+esc(siteFields[field])+' 目标 '+
+      esc(siteValue(field, snapshot.pending_target ?? snapshot.target_priority))+'</p>'+
+      button('verify', '核对回执')+' '+button('acknowledge', '确认写入已结束');
+  } else if (snapshot) {
+    controls = '<p><label>目标优先级 <input id="site-priority-value" type="number" min="0" max="2147483647" step="1" value="'+
+      esc(view.target ?? snapshot.priority)+'"'+disabled+'></label> '+button('change', '保存优先级')+'</p>';
+    if (siteConfigEnabled && Array.isArray(snapshot.group_choices)) {
+      const choices = [...snapshot.group_choices];
+      for (const gid of snapshot.groups) {
+        if (!choices.some(group => group.id === gid)) choices.push({id:gid, name:'已停用或不可选'});
+      }
+      const selected = new Set(view.groups ?? snapshot.groups);
+      controls += '<p><label>目标并发 <input id="site-concurrency-value" type="number" min="1" max="1000" step="1" value="'+
+        esc(view.concurrency ?? snapshot.concurrency)+'"'+disabled+'></label> '+button('concurrency', '保存并发')+'</p>'+
+        '<fieldset class="site-groups"><legend>所属分组（全部取消即退出所有分组）</legend>'+choices.map(group =>
+          '<label><input type="checkbox" data-site-group="'+group.id+'"'+(selected.has(group.id) ? ' checked' : '')+disabled+'> '+
+          esc(group.name)+' #'+group.id+'</label>').join('')+'</fieldset>'+button('groups', '保存分组');
+    } else if (siteConfigReason) {
+      controls += '<p class="muted">并发和分组不可操作：'+esc(siteConfigReason)+'</p>';
+    }
+  }
+  return '<section aria-label="人工调整"><strong>人工优先级、并发和分组</strong> '+button('inspect', '读取主站')+
+    (snapshot ? '<p>当前 '+esc(snapshot.priority)+(snapshot.concurrency ? ' · 并发 '+esc(snapshot.concurrency) : '')+
+      ' · 分组 '+esc(siteValue('groups', snapshot.groups, snapshot.group_choices))+'</p>'+controls : '')+
     '<p role="status">'+esc(view.message || '')+'</p></section>';
 }
 
 el('detail-content').addEventListener('input', event => {
   if (event.target.id === 'site-priority-value' && sitePriorityView) sitePriorityView.target = event.target.value;
+  if (event.target.id === 'site-concurrency-value' && sitePriorityView) sitePriorityView.concurrency = event.target.value;
+  const gid = Number(event.target.dataset?.siteGroup);
+  if (gid && sitePriorityView?.snapshot) {
+    const selected = new Set(sitePriorityView.groups ?? sitePriorityView.snapshot.groups);
+    if (event.target.checked) selected.add(gid); else selected.delete(gid);
+    sitePriorityView.groups = [...selected].sort((a, b) => a - b);
+  }
 });
 
 el('detail-content').addEventListener('click', async event => {
@@ -1066,7 +1131,20 @@ el('detail-content').addEventListener('click', async event => {
   const view = sitePriorityView?.id === id ? sitePriorityView : {id};
   const snapshot = view.snapshot;
   const payload = {action};
-  if (action === 'change') {
+  if (action === 'concurrency') {
+    const input = el('site-concurrency-value');
+    payload.action = 'change';
+    payload.concurrency = input.valueAsNumber;
+    if (!snapshot || !input.checkValidity() || !Number.isInteger(payload.concurrency)) return input.reportValidity();
+    payload.ref = snapshot.ref;
+    if (!confirm('将账号 #'+id+' 的并发从 '+snapshot.concurrency+' 改为 '+payload.concurrency+'？')) return;
+  } else if (action === 'groups') {
+    if (!snapshot) return;
+    const target = view.groups ?? snapshot.groups;
+    Object.assign(payload, {action:'change', group_ids:target, ref:snapshot.ref});
+    if (!confirm('将账号 #'+id+' 的分组从 '+siteValue('groups', snapshot.groups, snapshot.group_choices)+' 改为 '+
+        siteValue('groups', target, snapshot.group_choices)+'？加入分组后可能立即接单。')) return;
+  } else if (action === 'change') {
     const input = el('site-priority-value');
     payload.priority = input.valueAsNumber;
     if (!snapshot || !input.checkValidity() || !Number.isInteger(payload.priority)) return input.reportValidity();
@@ -1095,9 +1173,11 @@ el('detail-content').addEventListener('click', async event => {
     if (loginExpired(response)) return discardSnapshot('访问已失效，请重新登录后刷新', true);
     const reply = await response.json();
     view.snapshot = response.ok && action === 'inspect' && reply.ref && Array.isArray(reply.groups) ? reply : null;
-    view.target = undefined;
+    view.target = view.concurrency = view.groups = undefined;
     view.message = reply.error || (action === 'inspect' ? '已读回主站状态' :
-      '主站已核对'+(Number.isInteger(reply.priority) ? '，当前优先级 '+reply.priority : '')+'，请重新读取后再操作');
+      '主站已核对'+(Number.isInteger(reply.priority) ? '，当前优先级 '+reply.priority : '')+
+      (Number.isInteger(reply.concurrency) ? '，并发 '+reply.concurrency : '')+
+      (Array.isArray(reply.groups) ? '，分组 '+siteValue('groups', reply.groups, snapshot?.group_choices) : '')+'，请重新读取后再操作');
     if (response.ok && action !== 'inspect') await refreshAfterChange();
   } catch {
     view.snapshot = null;
@@ -1109,7 +1189,7 @@ el('detail-content').addEventListener('click', async event => {
 });
 
 function timedRestPanel(id) {
-  if (!timedRestEnabled) return '';
+  if (!timedRestEnabled) return timedRestReason ? blockedPanel('定时停调', timedRestReason) : '';
   const view = timedRestView?.id === id ? timedRestView : {};
   const snapshot = view.snapshot;
   const disabled = view.busy ? ' disabled' : '';
@@ -1349,12 +1429,21 @@ function render() {
     && matchesStatus(account, status)
   )).sort(byPriority);
   const filtered = Boolean(query || group || status);
+  const linked = requestedAccount && shown.find(item => item.id === requestedAccount);
+  if (linked) openSections.add(sectionFor(linked));
   if (selectedAccount !== null) {
     const row = shown.find(item => item.id === selectedAccount);
     if (!row || (!filtered && !openSections.has(sectionFor(row)))) closeDetail();
     else renderDetail(row);
   }
   const hidden = renderAccountRows(shown, filtered);
+  if (linked) {
+    // A link from another page opens this account once; later refreshes leave the view alone.
+    requestedAccount = null;
+    selectedAccount = linked.id;
+    renderDetail(linked);
+    detail.show();
+  }
   if (cardObserver) {
     cardObserver.disconnect();
     visibleCards.clear();
@@ -1474,6 +1563,10 @@ function applySnapshot(snapshot, serverDate, readRevision = scheduleRevision, fo
   if (!sitePriorityEnabled) sitePriorityView = null;
   timedRestEnabled = snapshot.manual_rest_enabled === true;
   if (!timedRestEnabled) timedRestView = null;
+  siteConfigEnabled = snapshot.manual_config_enabled === true;
+  sitePriorityReason = snapshot.manual_priority_reason || '';
+  siteConfigReason = snapshot.manual_config_reason || '';
+  timedRestReason = snapshot.manual_rest_reason || '';
   scheduleReadonlyReason = snapshot.scheduling_readonly_reason || snapshot.schedule_store_error || '';
   renderTuningGroup(snapshot);
   showTuningControls(snapshot.tuning_health, snapshot.tuning_review, snapshot.tuning_reviews);
