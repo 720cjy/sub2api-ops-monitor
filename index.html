@@ -82,6 +82,11 @@
   .tuning-foot,.tuning-timing,.tuning-head,.tuning-metrics{flex-wrap:wrap}
   .rule-switches small{white-space:normal}
 }
+@container (max-width:580px){
+  .rule-switches{grid-template-columns:1fr}
+  .rule-switches label{padding:8px 10px;gap:10px}
+  .rule-symbol{display:grid}
+}
 .priority-stat{padding-inline:12px}
 .priority-stat .stat-label{text-wrap:balance}
 #priorities,#priorities .levels{display:flex;flex-direction:column;align-items:flex-start;gap:4px;font-size:12px;margin-top:8px;font-variant-numeric:tabular-nums}
@@ -142,6 +147,45 @@
 .log-filters label{display:grid;gap:4px;color:var(--hub-muted);font-size:.875rem}
 .log-filters input,.log-filters select,.log-filters button{border:1px solid var(--hub-line);border-radius:.4rem;background:var(--hub-surface);color:var(--hub-text);padding:.45rem .55rem}
 .log-filters input{max-width:12rem}
+
+#model-stats{margin-bottom:16px;overflow:hidden;border:1px solid var(--hub-line);border-radius:14px;
+  background:var(--hub-surface);box-shadow:var(--hub-shadow);font-variant-numeric:tabular-nums}
+#model-stats summary{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;padding:12px 18px;cursor:pointer;list-style:none}
+#model-stats summary::-webkit-details-marker{display:none}
+#model-stats summary:focus-visible{outline:2px solid var(--hub-focus);outline-offset:-3px}
+#model-stats summary::after{content:"";width:7px;height:7px;border:solid var(--hub-muted);border-width:0 2px 2px 0;
+  transform:rotate(45deg);margin:0 3px 4px 0}
+#model-stats[open] summary::after{transform:rotate(225deg);margin-block:4px 0}
+#model-stats summary strong{font-size:16px}
+#model-stats summary span{color:var(--hub-muted);font-size:12px}
+#model-count{margin-left:auto}
+#model-count b{color:var(--hub-text);font-size:14px}
+#model-note{margin:0;padding:0 18px 11px;font-size:12px;color:var(--hub-warning)}
+#model-note:empty{display:none}
+#model-stats .scroll{max-height:351px;border-top:1px solid var(--hub-line)}
+#model-stats table{width:100%;min-width:735px;border-collapse:separate;border-spacing:0;font-size:13px}
+#model-stats :is(th,td){padding:10px 16px;text-align:right;white-space:nowrap}
+#model-stats :is(th,td):nth-child(-n+2){text-align:left}
+#model-stats th{position:sticky;top:0;z-index:2;color:var(--hub-muted);background:var(--hub-subtle);
+  font-weight:600;font-size:12px;border-bottom:1px solid var(--hub-line)}
+#model-stats td{background:var(--hub-surface)}
+#model-stats tr+tr td{border-top:1px solid var(--hub-line)}
+#model-stats tbody tr:hover td{background:var(--hub-hover)}
+#model-stats td:nth-child(-n+2){white-space:normal;overflow-wrap:anywhere;max-width:230px}
+#model-stats :is(th,td):first-child{position:sticky;left:0;font-weight:650}
+#model-stats th:first-child{z-index:3}
+#model-stats .rate{display:inline-block;min-width:66px;padding:2px 8px;border-radius:13px;text-align:center;
+  font-size:12px;font-weight:650;color:var(--hub-success);background:var(--hub-success-bg)}
+#model-stats .rate.caution{color:var(--hub-warning);background:var(--hub-warning-bg)}
+#model-stats .rate.low{color:var(--hub-danger);background:var(--hub-danger-bg)}
+#model-empty{padding:16px 18px;color:var(--hub-muted);font-size:13px;border-top:1px solid var(--hub-line)}
+@media(max-width:760px){
+  #model-stats summary{padding:12px;gap:6px 10px}
+  #model-stats .model-scope{order:1;width:100%}
+  #model-stats :is(th,td){padding:9px 8px}
+  #model-stats td:first-child{width:116px}
+  #model-stats :is(th,td):nth-child(n+6){width:83px}
+}
 
 </style><link rel="stylesheet" href="/monitor-shell.css"><script src="/monitor-shell.js"></script></head><body><aside class="hub-nav">
   <div class="hub-brand"><span class="brand-mark" data-icon="pulse"></span>Sub2API</div>
@@ -211,6 +255,22 @@
     <button type="button" id="scope-cancel">取消核对</button>
   </div>
 </div>
+<details id="model-stats" open>
+  <summary><strong>模型请求统计</strong><span class="model-scope">全部可见分组 · 随时间轴更新 · 耗时仅统计成功请求</span>
+    <span id="model-count"></span></summary>
+  <p id="model-note" role="status"></p>
+  <div id="model-table" class="scroll" role="region" aria-label="模型请求统计" tabindex="0" hidden>
+    <table aria-label="按模型和渠道汇总请求">
+      <thead><tr>
+        <th scope="col">模型</th><th scope="col" title="优先显示渠道名，其次为分组名、平台名">渠道</th><th scope="col">请求数</th>
+        <th scope="col">成功</th><th scope="col">失败</th><th scope="col">成功率</th>
+        <th scope="col" title="平均首字耗时">首字 Avg</th><th scope="col" title="平均总耗时">总耗时 Avg</th>
+      </tr></thead>
+      <tbody id="model-body"></tbody>
+    </table>
+  </div>
+  <div id="model-empty">正在读取模型统计…</div>
+</details>
 <section class="stats"><div class="stat"><div class="stat-label">上游错误</div><div id="upstream-count" class="stat-value">—</div><div id="upstream-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求错误</div><div id="request-count" class="stat-value">—</div><div id="request-trend" class="error-trend"></div></div><div class="stat"><div class="stat-label">请求日志</div><div id="log-count" class="stat-value">—</div></div><div class="stat priority-stat"><div class="stat-label">优先级分布 · 已开启调度</div>
   <div id="priorities">—</div><small class="metric-note">数字越小越优先</small>
 </div><div class="stat"><div class="stat-label">开启调度 / 全部账号</div><div id="production-count" class="stat-value small">—</div><small id="production-note" class="metric-note"></small></div><div class="stat"><div class="stat-label">最近成功同步</div><div id="last-success" class="stat-value small">—</div></div></section><nav class="tabs"><button class="tab ops-error-tab" data-tab="upstream">上游错误</button><button class="tab ops-error-tab" data-tab="request">请求错误</button><button class="tab active" data-tab="logs">请求日志</button><button class="tab" data-tab="rotation-board">调度策略</button>
@@ -296,7 +356,7 @@ document.getElementById('tuning-group-select').onchange = event => {
   url.hash = 'tuning';
   location.assign(url.href);
 };
-let state={};let needsFullLoad=true;let pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};let timelineVersion=0;let timelineHours=document.getElementById('timeline-select').value;let timelineStart='';let timelineEnd='';const pageSize=20;const $=id=>document.getElementById(id);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const text=v=>v===''||v==null?'—':esc(v);function timelineBounds(){const nowDate=new Date();if(timelineHours==='today'){const start=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());return{start:start.getTime(),end:nowDate.getTime()}}if(timelineHours==='yesterday'){const end=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());const start=new Date(end);start.setDate(start.getDate()-1);return{start:start.getTime(),end:end.getTime()}}const end=timelineEnd?new Date(timelineEnd).getTime():Date.now();const start=timelineStart?new Date(timelineStart).getTime():end-(Number(timelineHours)||24)*3600000;return{start,end}}function inTimeline(value){const parsed=new Date(value||'').getTime();if(!Number.isFinite(parsed))return true;const bounds=timelineBounds();return parsed>=bounds.start&&parsed<=bounds.end}function timelineRows(list){return (list||[]).filter(x=>inTimeline(x.created_at))}function syncTimelineControls(){const select=$('timeline-select');if(select)select.value=String(timelineHours);const custom=timelineHours==='custom';['timeline-start','timeline-end','timeline-to'].forEach(id=>{const item=$(id);if(item)item.classList.toggle('visible',Boolean(custom))});if($('timeline-start'))$('timeline-start').value=timelineStart;if($('timeline-end'))$('timeline-end').value=timelineEnd}function reloadTimeline(){logPage=1;logPages=1;logBounds=null;timelineVersion++;pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};syncTimelineControls();render();needsFullLoad=true;loadData()}function localDateTime(ms){const date=new Date(ms);return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}function changeTimeline(value){if(value==='custom'){timelineHours='custom';timelineStart=timelineStart||localDateTime(Date.now()-24*3600000);timelineEnd=timelineEnd||localDateTime(Date.now())}else{timelineHours=(value==='today'||value==='yesterday')?value:(Number(value)||24);timelineStart='';timelineEnd=''}reloadTimeline()}function customTimeline(){timelineHours='custom';timelineStart=$('timeline-start').value;timelineEnd=$('timeline-end').value;reloadTimeline()}function hoursDuration(seconds){const n=Number(seconds);return Number.isFinite(n)?`${(n/3600).toFixed(2)} 小时`:'—'}function duration(v){const n=Number(v);if(!Number.isFinite(n))return'—';if(n<1000)return `${Math.round(n)} ms`;if(n<60000)return `${(n/1000).toFixed(2)} s`;return `${(n/60000).toFixed(2)} min`}function durationClass(v,kind='total',completionTokens=0){const n=Number(v);if(!Number.isFinite(n))return'muted';const seconds=n/1000;if(kind==='total'&&Number(completionTokens)>=100&&seconds>0){const tps=Number(completionTokens)/seconds;if(tps>=30)return'good';if(tps>=15)return'warn';return'bad'}const warning=kind==='first'?5:10;const danger=kind==='first'?10:30;if(seconds<warning)return'good';if(seconds<danger)return'warn';return'bad'}function time(v){if(!v)return'—';const numeric=typeof v==='number'||(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v));const raw=numeric?Number(v):v;const d=new Date(numeric?(raw<1e11?raw*1000:raw):v);if(Number.isNaN(d.getTime()))return esc(String(v).replace('T',' ').replace(/\.\d+(?=\s|\+|-|$)/,'').replace(/\s*\+\d\d:\d\d$/,''));const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}function level(x){const s=String(x.severity||'').toUpperCase();return s?`<span class="${s==='P0'||s==='P1'?'bad':s==='P2'?'warn':'muted'}">${esc(s)}</span>`:'<span class="muted">—</span>'}function errorRows(list,kind){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${kind==='request'?text(x.api_key_name):text(x.account_name||x.account_id)}<br><span class="muted">${text(x.group_name||x.group_id)}</span></td><td class="code">${text(x.request_path)}</td><td class="status-cell"><strong class="${Number(x.status_code)>=500?'bad':'warn'}">${x.status_code?'HTTP '+esc(x.status_code):'—'}</strong></td><td class="code error-detail">${text(x.message)}</td></tr>`).join(''):`<tr><td colspan="${kind==='request'?7:6}" class="empty">暂无记录</td></tr>`}function rotationAction(action){const labels={review_closed:'人工核对结案',settings_saved:'保存策略',removed:'移除分组',already_removed:'已移除',restored:'恢复分组',manual_restored:'手动恢复',ignored:'重复错误',pending:'等待处理',enabled:'启用自动轮换',disabled:'停用自动轮换',network_paused:'网络异常暂停',network_resumed:'数据源恢复',guard_blocked:'保护机制阻止',probe_succeeded:'探活成功',probe_failed:'探活失败',counter_cleared:'错误计数清零',verification_failed:'分组核对失败',membership_drift:'分组差异'};return labels[action]||action||'—'}function rotationTime(value) {
+let state={};let needsFullLoad=true;let pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};let timelineVersion=0;let timelineHours=document.getElementById('timeline-select').value;let timelineStart='';let timelineEnd='';const pageSize=20;const $=id=>document.getElementById(id);const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const text=v=>v===''||v==null?'—':esc(v);function timelineBounds(){const nowDate=new Date();if(timelineHours==='today'){const start=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());return{start:start.getTime(),end:nowDate.getTime()}}if(timelineHours==='yesterday'){const end=new Date(nowDate.getFullYear(),nowDate.getMonth(),nowDate.getDate());const start=new Date(end);start.setDate(start.getDate()-1);return{start:start.getTime(),end:end.getTime()}}const end=timelineEnd?new Date(timelineEnd).getTime():Date.now();const start=timelineStart?new Date(timelineStart).getTime():end-(Number(timelineHours)||24)*3600000;return{start,end}}function inTimeline(value){const parsed=new Date(value||'').getTime();if(!Number.isFinite(parsed))return true;const bounds=timelineBounds();return parsed>=bounds.start&&parsed<=bounds.end}function timelineRows(list){return (list||[]).filter(x=>inTimeline(x.created_at))}function syncTimelineControls(){const select=$('timeline-select');if(select)select.value=String(timelineHours);const custom=timelineHours==='custom';['timeline-start','timeline-end','timeline-to'].forEach(id=>{const item=$(id);if(item)item.classList.toggle('visible',Boolean(custom))});if($('timeline-start'))$('timeline-start').value=timelineStart;if($('timeline-end'))$('timeline-end').value=timelineEnd}function reloadTimeline(){state.model_stats=undefined;logPage=1;logPages=1;logBounds=null;timelineVersion++;pageState={upstream:1,request:1,logs:1,rotationLog:1,activeRotation:1};syncTimelineControls();render();needsFullLoad=true;loadData()}function localDateTime(ms){const date=new Date(ms);return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}function changeTimeline(value){if(value==='custom'){timelineHours='custom';timelineStart=timelineStart||localDateTime(Date.now()-24*3600000);timelineEnd=timelineEnd||localDateTime(Date.now())}else{timelineHours=(value==='today'||value==='yesterday')?value:(Number(value)||24);timelineStart='';timelineEnd=''}reloadTimeline()}function customTimeline(){timelineHours='custom';timelineStart=$('timeline-start').value;timelineEnd=$('timeline-end').value;reloadTimeline()}function hoursDuration(seconds){const n=Number(seconds);return Number.isFinite(n)?`${(n/3600).toFixed(2)} 小时`:'—'}function duration(v){const n=Number(v);if(!Number.isFinite(n))return'—';if(n<1000)return `${Math.round(n)} ms`;if(n<60000)return `${(n/1000).toFixed(2)} s`;return `${(n/60000).toFixed(2)} min`}function durationClass(v,kind='total',completionTokens=0){const n=Number(v);if(!Number.isFinite(n))return'muted';const seconds=n/1000;if(kind==='total'&&Number(completionTokens)>=100&&seconds>0){const tps=Number(completionTokens)/seconds;if(tps>=30)return'good';if(tps>=15)return'warn';return'bad'}const warning=kind==='first'?5:10;const danger=kind==='first'?10:30;if(seconds<warning)return'good';if(seconds<danger)return'warn';return'bad'}function time(v){if(!v)return'—';const numeric=typeof v==='number'||(typeof v==='string'&&/^\d+(?:\.\d+)?$/.test(v));const raw=numeric?Number(v):v;const d=new Date(numeric?(raw<1e11?raw*1000:raw):v);if(Number.isNaN(d.getTime()))return esc(String(v).replace('T',' ').replace(/\.\d+(?=\s|\+|-|$)/,'').replace(/\s*\+\d\d:\d\d$/,''));const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}function level(x){const s=String(x.severity||'').toUpperCase();return s?`<span class="${s==='P0'||s==='P1'?'bad':s==='P2'?'warn':'muted'}">${esc(s)}</span>`:'<span class="muted">—</span>'}function errorRows(list,kind){return list.length?list.map(x=>`<tr><td class="time">${time(x.created_at)}</td><td class="platform-model">${text(x.platform)}<br><span class="muted">${text(x.model)}</span></td><td>${kind==='request'?text(x.api_key_name):text(x.account_name||x.account_id)}<br><span class="muted">${text(x.group_name||x.group_id)}</span></td><td class="code">${text(x.request_path)}</td><td class="status-cell"><strong class="${Number(x.status_code)>=500?'bad':'warn'}">${x.status_code?'HTTP '+esc(x.status_code):'—'}</strong></td><td class="code error-detail">${text(x.message)}</td></tr>`).join(''):`<tr><td colspan="${kind==='request'?7:6}" class="empty">暂无记录</td></tr>`}function rotationAction(action){const labels={review_closed:'人工核对结案',settings_saved:'保存策略',removed:'移除分组',already_removed:'已移除',restored:'恢复分组',manual_restored:'手动恢复',ignored:'重复错误',pending:'等待处理',enabled:'启用自动轮换',disabled:'停用自动轮换',network_paused:'网络异常暂停',network_resumed:'数据源恢复',guard_blocked:'保护机制阻止',probe_succeeded:'探活成功',probe_failed:'探活失败',counter_cleared:'错误计数清零',verification_failed:'分组核对失败',membership_drift:'分组差异'};return labels[action]||action||'—'}function rotationTime(value) {
   return time(value).replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/, '<span class="event-date">$1</span>$2');
 }
 function rotationReason(event) {
@@ -372,6 +432,32 @@ function renderErrorTrend(id, rows) {
     '<polyline points="'+points+'" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
 }
 
+function renderModelStats(report) {
+  const rows = report?.rows || [];
+  const count = n => Number(n).toLocaleString('zh-CN');
+  const notes = [];
+  if (report?.history && report.history !== 'ok') {
+    notes.push(report.history === 'loading' ? '历史回填中，仅统计已同步的请求' : '历史覆盖不完整，仅统计已同步的请求');
+  }
+  if (report?.retained_after) notes.push('仅保留 '+time(report.retained_after)+' 之后的记录');
+  if (report?.combined) notes.push('模型与渠道组合过多，超出部分已合并至末行');
+  $('model-note').textContent = notes.join(' · ');
+  $('model-count').innerHTML = rows.length ? '共 <b>'+count(report.requests)+'</b> 次请求' : '';
+  $('model-table').hidden = !rows.length;
+  $('model-empty').hidden = Boolean(rows.length);
+  $('model-empty').textContent = report?.error || (report ? '所选时间内暂无已完成的请求' : '正在读取模型统计…');
+  const average = (ms, samples) => Number.isFinite(ms) && samples > 0
+    ? `<td title="${count(samples)} 条有效样本">${Math.round(ms)} ms</td>` : '<td class="muted">—</td>';
+  $('model-body').innerHTML = rows.map(row => {
+    const rate = 100 * row.successes / row.requests;
+    const tone = rate >= 99.5 ? '' : rate >= 95 ? ' caution' : ' low';
+    const percent = row.failures && rate >= 99.95 ? '&gt;99.9%' : rate.toFixed(1)+'%';
+    return `<tr><td>${text(row.model)}</td><td>${text(row.channel)}</td>
+      <td>${count(row.requests)}</td><td>${count(row.successes)}</td><td>${count(row.failures)}</td>
+      <td><span class="rate${tone}">${percent}</span></td>
+      ${average(row.avg_first_ms, row.first_samples)}${average(row.avg_duration_ms, row.duration_samples)}</tr>`;
+  }).join('');
+}
 function renderProductionAccounts(stats = {}) {
   const priorities = stats.priorities;
   const counts = new Map((priorities || []).map(({priority, count}) => [priority, count]));
@@ -897,7 +983,9 @@ for (const panel of ['journal','rests']) {
   $(panel+'-prev').onclick = () => loadJournal(journalPages[panel] - 1);
   $(panel+'-next').onclick = () => loadJournal(journalPages[panel] + 1);
 }
-function render(){const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;renderErrorTrend('upstream-trend', upstreamRows);renderErrorTrend('request-trend', requestRows);renderProductionAccounts(state.account_stats);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};renderTuningStatus(state.tuning, rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request')}async function closeReview(key, reviewId) {
+function render(){
+  renderModelStats(state.model_stats);
+  const s=state.summary||{};const upstreamRows=timelineRows(state.upstream_errors);const requestRows=timelineRows(state.request_errors);syncTimelineControls();$('upstream-count').textContent=upstreamRows.length;$('request-count').textContent=requestRows.length;renderErrorTrend('upstream-trend', upstreamRows);renderErrorTrend('request-trend', requestRows);renderProductionAccounts(state.account_stats);renderSyncSources();$('last-success').textContent=time(state.last_success_at);$('dot').className='dot '+(state.connected?'ok':'');const history=state.history||{};$('connection').textContent=state.connected?`已连接 · ${time(state.updated_at)}${history.loading?' · 历史数据加载中'+(history.label?'（'+history.label+'）':''):''}`:`未连接${state.last_error?' · '+state.last_error:''}`;$('errors').innerHTML=state.last_error?`<div class="error">${esc(state.last_error)}</div>`:'';const rotation=state.rotation||{};renderTuningStatus(state.tuning, rotation);$('rotation-log-body').innerHTML=rotationEvents(rotation.events||[]);$('active-rotation-body').innerHTML=activeRows([...(rotation.pending||[]), ...(rotation.active||[]).filter(e=>!(rotation.pending||[]).some(p=>p.key===e.key))]);$('upstream-body').innerHTML=errorRows(pageRows(upstreamRows,'upstream'),'upstream');$('request-body').innerHTML=errorRows(pageRows(requestRows,'request'),'request')}async function closeReview(key, reviewId) {
   const note = prompt('请先在主站核对账号分组，填写实际状态和处理结果。此操作仅结案本地记录。');
   if (!note?.trim()) return;
   try {
@@ -970,7 +1058,10 @@ async function readLogPage(target, renew = false) {
   try {
     const coverage = findCoverage ? '&coverage=retained' : '';
     const response = await fetch('/api/request-logs?start='+Math.floor(start)+'&end='+Math.floor(end)+'&page='+logPage+coverage+logFilters, {cache:'no-store', redirect:'manual'});
-    if ([401, 403].includes(response.status) || response.type === 'opaqueredirect') throw Error('请求日志访问已失效，请重新登录');
+    if ([401, 403].includes(response.status) || response.type === 'opaqueredirect') {
+      if (generation === logGeneration) clearDashboardAccess();
+      return;
+    }
     const data = await response.json();
     if (generation !== logGeneration) return;
     if (!response.ok) throw Error(data.error || '读取失败');
@@ -1003,6 +1094,7 @@ function clearDashboardAccess() {
   state = {};
   needsFullLoad = true;
   render();
+  $('model-empty').textContent = '请重新登录后读取';
   $('errors').innerHTML = '<div class="error">访问或操作权限已变化，请重新登录或刷新后核对</div>';
   document.querySelector('.actions > .button')?.classList.remove('loading');
   document.querySelector('.wrap')?.classList.remove('loading');
@@ -1031,7 +1123,15 @@ function clearDashboardAccess() {
   document.dispatchEvent(new Event('ops-access-expired'));
 }
 let statusGeneration = 0, refreshingRange = null;
-function manualRefresh(){needsFullLoad=true;return loadData(true)}function statusQuery(full){if(full){const bounds=timelineBounds();return `/api/status?logs=paged&start=${Math.floor(bounds.start)}&end=${Math.floor(bounds.end)}`;}const start=Date.now()-30*60*1000;const end=Date.now();return `/api/status?logs=paged&start=${Math.floor(start)}&end=${Math.floor(end)}`}function recordKey(item){return String(item.id||item.request_id||[item.created_at,item.account_id,item.group_id,item.model,item.duration_ms,item.first_token_ms].join('|'))}function mergeRecords(previous,incoming){const merged=new Map((previous||[]).map(item=>[recordKey(item),item]));for(const item of incoming||[])merged.set(recordKey(item),item);return [...merged.values()].sort((a,b)=>(Date.parse(b.created_at||'')||0)-(Date.parse(a.created_at||'')||0))}async function loadData(refresh = false) {
+function manualRefresh(){needsFullLoad=true;return loadData(true)}
+function statusQuery(full) {
+  const bounds = timelineBounds();
+  const start = Math.floor(bounds.start), end = Math.floor(bounds.end);
+  if (full) return `/api/status?logs=paged&start=${start}&end=${end}`;
+  const now = Date.now();
+  return `/api/status?logs=paged&start=${now-30*60*1000}&end=${now}&model_start=${start}&model_end=${end}`;
+}
+function recordKey(item){return String(item.id||item.request_id||[item.created_at,item.account_id,item.group_id,item.model,item.duration_ms,item.first_token_ms].join('|'))}function mergeRecords(previous,incoming){const merged=new Map((previous||[]).map(item=>[recordKey(item),item]));for(const item of incoming||[])merged.set(recordKey(item),item);return [...merged.values()].sort((a,b)=>(Date.parse(b.created_at||'')||0)-(Date.parse(a.created_at||'')||0))}async function loadData(refresh = false) {
   const rangeVersion = timelineVersion;
   if (refreshingRange === rangeVersion) return;
   if (refresh) refreshingRange = rangeVersion;
@@ -1078,6 +1178,8 @@ function manualRefresh(){needsFullLoad=true;return loadData(true)}function statu
     loadJournal();
   } catch (error) {
     if (generation === statusGeneration) {
+      state.model_stats = {error:'模型统计读取失败，请稍后刷新'};
+      renderModelStats(state.model_stats);
       $('errors').innerHTML = `<div class="error">${refresh ? '刷新失败' : '本地服务读取失败'}：${esc(error.message)}</div>`;
     }
   } finally {

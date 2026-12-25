@@ -190,6 +190,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return 200, {"page": number, "page_size": 20, "total": 5_000_005, "items": [
                 {"kind": "success", "model": str((number-1)*20+n+1), "request_id": PRIVATE_FIELD,
                  "credentials": {"access_token": PRIVATE_FIELD}} for n in range(20)]}
+        if path == "ops/requests" and hasattr(server, "model_logs"):
+            return 200, page(server.model_logs)
         if path in {"ops/upstream-errors", "ops/request-errors", "ops/requests"}:
             return 200, page([])
         return 404, {}
@@ -1765,6 +1767,32 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
             upstream.schedule_denied = False
             self.assertEqual(fetch(url, headers=headers, data={**value, "operation_id": "d"*32})[0], 200)
             self.assertEqual(len(upstream.write_log), 2)
+
+    def test_model_totals_use_selected_timeline_even_on_incremental_status_reads(self):
+        with running_upstream() as upstream:
+            stamp = datetime.now(timezone.utc)
+            upstream.model_logs = [
+                dict(created_at=(stamp - timedelta(minutes=45, seconds=i)).isoformat(),
+                     request_id=PRIVATE_FIELD+str(i), model="synthetic", platform="example",
+                     channel_name="codex", kind="error" if i == 0 else "success",
+                     stream=True, first_token_ms=300, duration_ms=800) for i in range(26)]
+            with running_monitor(upstream=upstream, overload=False) as (base, _):
+                end = int(stamp.timestamp() * 1000)
+                url = f"{base}/api/status?logs=paged&start={end-1800000}&end={end}"
+                self.assertEqual(fetch(url)[0], 403)
+                code, headers, raw = fetch(url, headers=IDENTITY)
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(raw)["model_stats"]["requests"], 0)
+                wide = url + f"&model_start={end-3600000}&model_end={end}"
+                code, _, raw = fetch(wide, headers={**IDENTITY, "If-None-Match": headers["ETag"]})
+                self.assertEqual(code, 200)
+                self.assertNotIn(PRIVATE_FIELD, raw)
+                result = json.loads(raw)
+                self.assertNotIn("request_logs", result)
+                row, = result["model_stats"]["rows"]
+                self.assertEqual((row["requests"], row["successes"], row["failures"]), (26, 25, 1))
+                self.assertEqual((row["channel"], row["avg_first_ms"], row["avg_duration_ms"]), ("codex", 300, 800))
+                self.assertFalse(upstream.write_log)
 
     def test_log_browser_last_page_caps_at_five_million_and_redacts(self):
         with running_monitor(overload=False) as (base, upstream):

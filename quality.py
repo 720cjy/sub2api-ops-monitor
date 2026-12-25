@@ -48,6 +48,17 @@ def measured_tps(log: dict[str, Any]) -> float | None:
     return tokens * 1000 / duration
 
 
+def metric(value):
+    # Never accept booleans, NaN or unbounded numbers from upstream.
+    if isinstance(value, bool):
+        return None
+    try:
+        number = positive_number(value)
+    except OverflowError:
+        return None
+    return number if number is not None and 1e-6 <= number <= 2**53 - 1 else None
+
+
 def recent_tps(usage_logs, accounts, cutoff, now_ts):
     """Select up to ten distinct successful requests per visible account before validating TPS."""
     selected = defaultdict(dict)
@@ -77,16 +88,6 @@ def recent_tps(usage_logs, accounts, cutoff, now_ts):
         if len(bucket) == 10:
             # Skip older history on the normal newest-first path, still handle ties and reordering.
             oldest_ts[aid] = min(item[0][0] for item in bucket.values())
-
-    def metric(value):
-        # Never accept booleans, NaN or unbounded numbers from upstream.
-        if isinstance(value, bool):
-            return None
-        try:
-            number = positive_number(value)
-        except OverflowError:
-            return None
-        return number if number is not None and 1e-6 <= number <= 2**53 - 1 else None
 
     result = []
     for aid, account in accounts.items():
@@ -181,6 +182,12 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def outcome_rank(row, request_log=True):
+    """Explicit outcomes first, then newest, then request log over billing, then failure."""
+    return (row.get("status") in ("success", "error"), request_log and row.get("explicit_outcome") is True,
+            row.get("ts") or 0, request_log, row.get("status") == "error")
+
+
 def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> dict:
     """Prefer explicit business outcomes. Use the latest observation when inferring a result."""
     outcomes = {}
@@ -193,14 +200,83 @@ def request_outcomes(usage: list[dict], requests: list[dict], cutoff: float) -> 
             if not key:
                 unlinked += 1
                 continue
-            # At equal timestamps, prefer request logs to billing, then a reported failure.
-            rank = (request_log and row.get("explicit_outcome") is True, row.get("ts") or 0,
-                    request_log, row["status"] == "error")
+            rank = outcome_rank(row, request_log)
             if key not in outcomes or rank > outcomes[key][0]:
                 outcomes[key] = (rank, row["status"])
     successes = sum(status == "success" for _, status in outcomes.values())
     return {"requests": len(outcomes), "successes": successes, "failures": len(outcomes) - successes,
             "unlinked_records": unlinked}
+
+
+MODEL_BUCKET_LIMIT = 500
+
+
+def model_stats(logs, start, end, accounts=None, groups=None):
+    """Aggregate the retained request log, independent of pagination and upstream attempts."""
+    outcomes = {}
+    for index, row in enumerate(logs):
+        ts = row.get("ts")
+        if ts is None or not start <= ts < end or row.get("status") not in ("success", "error"):
+            continue
+        if accounts is not None:
+            account = accounts.get(str(row.get("account_id") or ""))
+            group = str(row.get("group_id") or "")
+            if not account or (group and group not in account["groups"]):
+                continue
+        # The store has already deduplicated overlapping pages by record ID or fingerprint.
+        # Distinct log IDs can still describe the same client request.
+        key = str(row["request_id"]) if row.get("request_id") else index
+        previous = outcomes.get(key)
+        if previous is None or outcome_rank(row) > outcome_rank(previous):
+            outcomes[key] = row
+
+    def label(value):
+        if isinstance(value, str) and len(value) <= 160 and "@" not in value and value.isprintable():
+            return value.strip()
+        return ""
+
+    buckets = {}
+    for row in outcomes.values():
+        model = label(row.get("model")) or "未知模型"
+        group_id = str(row.get("group_id") or "")
+        group = label(row.get("group_name"))
+        if group == group_id:  # normalize_log also uses the ID as a last-resort log display value.
+            group = ""
+        if groups is not None:
+            group = label(groups.get(group_id)) or (group if accounts is None else "")
+        channel = label(row.get("channel")) or group or label(row.get("platform")) or "未知渠道"
+        key = (model, channel)
+        # Model names can originate in client input. Bound both the response and the number of counters.
+        if key not in buckets and len(buckets) >= MODEL_BUCKET_LIMIT:
+            key = None
+        if key not in buckets:
+            buckets[key] = dict(model=model if key else "其他模型与渠道", channel=channel if key else "",
+                                requests=0, successes=0, failures=0, first_samples=0, duration_samples=0,
+                                first_ms=0, duration_ms=0)
+        bucket = buckets[key]
+        bucket["requests"] += 1
+        if row["status"] == "error":
+            bucket["failures"] += 1
+            continue
+        bucket["successes"] += 1
+        duration = metric(row.get("duration_ms"))
+        first = metric(row.get("first_token_ms"))
+        if duration:
+            bucket["duration_ms"] += duration
+            bucket["duration_samples"] += 1
+        if first and row.get("stream") is not False and (not duration or first <= duration):
+            bucket["first_ms"] += first
+            bucket["first_samples"] += 1
+
+    for bucket in buckets.values():
+        for field in ("first", "duration"):
+            samples = bucket[field + "_samples"]
+            total = bucket.pop(field + "_ms")
+            bucket["avg_" + field + "_ms"] = total / samples if samples else None
+    rows = [buckets[key] for key in sorted(k for k in buckets if k is not None)]
+    if None in buckets:
+        rows.append(buckets[None])
+    return dict(rows=rows, requests=len(outcomes), combined=None in buckets)
 
 
 def account_attempts(usage: list[dict], requests: list[dict], upstream: list[dict]) -> list[dict]:

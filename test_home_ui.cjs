@@ -86,6 +86,8 @@ test('the home page opens today’s request logs and still switches tabs and dat
   vm.runInContext('(function(){'+onChange+'}).call(document.getElementById("timeline-select"))', context);
   await new Promise(setImmediate);
   assert.ok(urls.includes('/api/status?logs=paged&start='+(now-6*3600000)+'&end='+now));
+  assert.equal(vm.runInContext('statusQuery(false)', context),
+    '/api/status?logs=paged&start='+(now-1800000)+'&end='+now+'&model_start='+(now-6*3600000)+'&model_end='+now);
   assert.match(get('logs-body').innerHTML, /six-hour-result/);
   finishToday(logs('late-today-result'));
   await new Promise(setImmediate);
@@ -103,6 +105,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   let logData = logs('current');
   let statusRequests = 0;
   const refreshed = {
+    model_stats:{history:'ok', requests:2, rows:[{model:'fresh', channel:'codex', requests:2, successes:2, failures:0}]},
     ready:true, account_stats:{scheduling_on:2,total:5,scheduling_unknown:1,
       priorities:[{priority:0,count:1},{priority:null,count:1}]},
     sources:{accounts:{state:'error',updated_at:new Date(now).toISOString()}, logs:{state:'error'}}
@@ -118,9 +121,10 @@ test('the home page opens today’s request logs and still switches tabs and dat
   const manual = vm.runInContext('manualRefresh()', context);
   await vm.runInContext('loadData()', context);
   await manual;
-  finishPoll({ready:true, account_stats:{scheduling_on:0,total:0}});
+  finishPoll({ready:true, model_stats:{rows:[]}, account_stats:{scheduling_on:0,total:0}});
   await slow;
   assert.equal(statusRequests, 2);
+  assert.match(get('model-body').innerHTML, /fresh.*codex/);
   assert.equal(get('production-count').textContent, '2 / 5');
   assert.match(get('production-note').textContent, /状态未知 1 个.*账号清单沿用缓存/);
   const priorityRows = () => [...get('priorities').innerHTML.matchAll(/<span>(.*?)<\/span>/g)]
@@ -415,6 +419,9 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(get('production-count').textContent, '—');
   assert.equal(get('priorities').innerHTML, '—');
   assert.equal(get('logs-body').innerHTML, '');
+  assert.equal(get('model-body').innerHTML, '');
+  assert.equal(get('model-count').innerHTML, '');
+  assert.equal(get('model-table').hidden, true);
   assert.equal(get('rests-body').innerHTML, '');
   assert.equal(get('rest-list').innerHTML, '');
   assert.equal(chart.innerHTML, '');
@@ -447,6 +454,36 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(get('rotation').textContent, /额外调参分组配置有误/);
   assert.equal(get('rotation')['data-warning'],'true');
 
+});
+
+test('the model table escapes labels and separates missing samples, rates and incomplete coverage', () => {
+  const html = readFileSync(join(__dirname, 'index.html'), 'utf8');
+  assert.match(html, /id="tuning"[\s\S]*?<details id="model-stats" open>[\s\S]*?<section class="stats">/);
+  const elements = {};
+  const context = vm.createContext({document:{getElementById:id=>elements[id] ??= {}}});
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  vm.runInContext(script.slice(script.indexOf('let state={}'),script.indexOf('function rotationTime('))+
+    script.slice(script.indexOf('function renderModelStats('), script.indexOf('function renderProductionAccounts(')),context);
+  const row = {model:'<img src=x>',channel:'<script>',requests:100,successes:99,failures:1,
+    first_samples:0,avg_first_ms:null,duration_samples:78,avg_duration_ms:1234.6};
+  context.report = {requests:10102,history:'partial',combined:true,retained_after:100,rows:[
+    row,{...row,successes:2,failures:98,requests:100},{...row,successes:9901,requests:9902}]};
+  vm.runInContext('renderModelStats(report)', context);
+  const rows = elements['model-body'].innerHTML;
+  assert.match(rows, /&lt;img src=x&gt;.*&lt;script&gt;/);
+  assert.doesNotMatch(rows, /<img|<script|NaN|100\.0%/);
+  assert.match(rows, /rate caution">99\.0%/);
+  assert.match(rows, /rate low">2\.0%/);
+  assert.match(rows, /&gt;99\.9%/);
+  assert.match(rows, /—<\/td><td title="78 条有效样本">1235 ms/);
+  assert.match(elements['model-note'].textContent, /不完整.*仅保留.*合并/);
+  vm.runInContext('renderModelStats({rows:[],history:"ok"})', context);
+  assert.equal(elements['model-note'].textContent, '');
+  assert.equal(elements['model-body'].innerHTML, '');
+  assert.match(elements['model-empty'].textContent, /暂无/);
+  vm.runInContext('renderModelStats({error:"请求日志已过期"})', context);
+  assert.match(elements['model-empty'].textContent, /过期/);
+  assert.equal(elements['model-table'].hidden,true);
 });
 
 test('all three pages share a keyboard-accessible theme toggle, even with storage blocked', () => {
