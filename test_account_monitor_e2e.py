@@ -281,7 +281,7 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
                     reset_card_operators=None, overload=True, key=TEST_KEY, upstream=None, state_dir=None,
                     proxy_secret=IDENTITY["X-Ops-Proxy-Secret"], tuning_accounts=None, schedule_key=None, reset_key=None,
                     enable_tuning=False, control_url=None, expected_health=200, retention=168, manual_priority=False,
-                    manual_rest_enabled=False, manual_group_rest=False, extra_tuning_groups=None):
+                    manual_rest_enabled=False, manual_group_rest=False, extra_tuning_groups=None, full_admin=False):
     service = nullcontext(upstream) if upstream is not None else running_upstream(key)
     storage = nullcontext(state_dir) if state_dir is not None else tempfile.TemporaryDirectory()
     with service as upstream, storage as temp:
@@ -329,6 +329,11 @@ def running_monitor(*, feature=True, scheduling=None, reset_cards=None, scheduli
             config["OPS_ACCOUNT_SCHEDULING_OPERATORS"] = scheduling_operators
         if reset_card_operators is not None:
             config["OPS_ACCOUNT_RESET_CARDS_OPERATORS"] = reset_card_operators
+        if full_admin:
+            config["OPS_ADMIN_FULL_ACCESS"] = "true"
+            for field in ("OPS_ACCOUNT_SCHEDULING_API_KEY", "OPS_ACCOUNT_RESET_CARDS_API_KEY",
+                          "OPS_ACCOUNT_TUNING_API_KEY", "OPS_ACCOUNT_TUNING_MEMBERSHIP_API_KEY"):
+                config[field] = upstream.key
         with subprocess.Popen([sys.executable, "-B", str(ROOT / "app.py")], env={**config, "PATH": os.defpath},
                               cwd=temp, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
             try:
@@ -407,7 +412,7 @@ class IntegratedAccountMonitorTests(unittest.TestCase):
                 self.assertEqual(extra.read()["holds"], [21])
                 resume = path+"/21/tuning/resume"
                 self.assertEqual(fetch(resume, headers=actor, data={})[0], 403)
-                self.assertEqual(fetch(resume+suffix, headers=actor, data={})[0], 200)
+                self.assertEqual(fetch(resume+suffix, headers=actor, data={"hold_ref": __import__("account_tuning").hold_reference(extra.read(),21)})[0], 200)
                 self.assertEqual(extra.read()["holds"], [])
                 self.assertEqual(Tuning(ledger).read()["holds"], [])
                 self.assertEqual(upstream.write_log, [])

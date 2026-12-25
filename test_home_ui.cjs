@@ -7,7 +7,7 @@ const vm = require('node:vm');
 test('the home page opens today’s request logs and still switches tabs and date ranges', async () => {
   // Just after midnight in Shanghai, where the UTC date is still yesterday.
   process.env.TZ = 'Asia/Shanghai';
-  const now = Date.parse('2026-12-09T00:17:32+08:00');
+  let now = Date.parse('2026-12-09T00:17:32+08:00');
   class Clock extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
@@ -190,7 +190,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(get('rotation').textContent, /尚未开启.*总开关核对名单.*确认后才会开启/);
   assert.equal(toggle.disabled, false);
   toggle.onclick();
-  assert.deepEqual(posts.pop(), ['preview',{group_id:19,version:0,key_ref:'writer'}]);
+  assert.deepEqual(posts.pop(), ['preview',{group_id:19,version:0,key_ref:'writer',explain:true}]);
   vm.runInContext('scopePreview={...scopeFields(policy),eligible:roster,excluded:[77]}; renderTuningStatus(policy)',context);
   assert.equal(toggle['aria-checked'],'false');
   assert.equal(toggle.disabled,true);
@@ -468,6 +468,30 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(get('rotation').textContent, /额外调参分组配置有误/);
   assert.equal(get('rotation')['data-warning'],'true');
 
+  for (const value of [null,undefined,'','  ',false,true,-1,'-20']) {
+    context.missing=value;
+    assert.equal(vm.runInContext('duration(missing)',context),'—');
+    assert.equal(vm.runInContext('durationClass(missing)',context),'muted');
+  }
+  assert.equal(vm.runInContext('duration(0)',context),'0 ms');
+  assert.equal(vm.runInContext('durationClass(0)',context),'good');
+  context.fetch=async url=>{urls.push(url);return {ok:true,json:async()=>({history:{state:'ok'}})};};
+  vm.runInContext("timelineHours='yesterday';needsFullLoad=true;state={};",context);
+  await vm.runInContext('loadData()',context);
+  urls.length=0;
+  now+=24*3600000;
+  await vm.runInContext('loadData()',context);
+  const statusURL=urls.find(url=>url.startsWith('/api/status'));
+  assert.equal(new URLSearchParams(statusURL.split('?')[1]).get('start'),String(new Clock().setHours(0,0,0,0)-86400000));
+  assert.ok(!statusURL.includes('model_start'));
+  urls.length=0;
+  now+=1000;
+  await vm.runInContext('loadData()',context);
+  assert.ok(urls.find(url=>url.startsWith('/api/status')).includes('model_start'));
+  urls.length=0;
+  now+=31*60000;
+  await vm.runInContext('loadData()',context);
+  assert.ok(!urls.find(url=>url.startsWith('/api/status')).includes('model_start'));
 });
 
 test('the model table escapes labels and separates missing samples, rates and incomplete coverage', () => {

@@ -57,6 +57,12 @@ CARD_STORE_ERRORS = (sqlite3.Error, OSError)
 RESET_CARD_WRITE_KEY = os.getenv('OPS_ACCOUNT_RESET_CARDS_API_KEY', '').strip()
 
 
+def _limited_admin_key(key):
+    full = (os.getenv('OPS_ADMIN_FULL_ACCESS', 'false').strip().lower() == 'true'
+            and key == os.getenv('SUB2API_ADMIN_API_KEY', '').strip())
+    return key.startswith('adm_sc_') and not full
+
+
 def reset_card_writer_error():
     if RESET_CARD_WRITE_KEY and not RESET_CARD_WRITE_KEY.startswith('adm_sc_'):
         return '用卡写入密钥需要使用主站受限管理密钥'
@@ -248,10 +254,10 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, quota_s
                 return 502, {'error': '上游未返回所查询的账号'}
             if (for_use or not identity_only) and not _supports_reset_cards(account):
                 return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
-            if for_use and _reset_card_shadow(account, scoped=source == 'live') is True:
+            if for_use and _reset_card_shadow(account, scoped=_limited_admin_key(key)) is True:
                 return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
             if quota_sample_only:
-                normalized = normalize(account, scoped=source == 'live')
+                normalized = normalize(account, scoped=_limited_admin_key(key))
                 return 200, {k: normalized[k] for k in ('used_7d_percent', 'quota_7d_sampled_at', 'quota_7d_resets_at')}
             if identity_only:
                 # Preserve just the public schedule fields from this authorized
@@ -303,7 +309,7 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, quota_s
               'sampled_at': _timestamp(sampled_at) if type(sampled_at) in (str, int) else None,
               'checked_at': checked_at.isoformat(timespec='seconds')}
     if for_use:
-        result['shadow_unknown'] = _reset_card_shadow(account, scoped=key.startswith('adm_sc_')) is None
+        result['shadow_unknown'] = _reset_card_shadow(account, scoped=_limited_admin_key(key)) is None
     return 200, result
 
 
@@ -383,9 +389,34 @@ _receipt_access_pool = ThreadPoolExecutor(max_workers=RECEIPT_ACCESS_LIMIT, thre
 _receipt_access_slots = threading.BoundedSemaphore(RECEIPT_ACCESS_LIMIT)
 
 
+def _directory_access(ids):
+    """A complete administrator can verify any number of receipts with one fresh directory read."""
+    base, key = _config()
+    opener, deadline = _opener(), time.monotonic() + 2 * RECEIPT_ACCESS_SECONDS
+
+    def fetch(path, params):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('账号目录核验超时')
+        note_admin_request()
+        return _get(opener, base, key, path, params, timeout=remaining)
+
+    rows = {row['id']: row for row in _directory(fetch, '/api/v1/admin/accounts', 'accounts')}
+    visible = [account_id for account_id in ids if type(rows.get(account_id, {}).get('schedulable')) is bool]
+    # Absence from a list is not an authorization decision. Leave it for an explicit check.
+    access = {account_id: 'visible' if account_id in rows else 'deferred' for account_id in ids}
+    access.update({account_id: 'unavailable' for account_id in ids if account_id in rows and account_id not in visible})
+    return access, {account_id: _account_state(rows[account_id], {}) for account_id in visible}
+
+
 def receipt_access(account_ids):
     """Verify only accounts with a local receipt, using fresh account-detail authorization."""
     ids = list(dict.fromkeys(account_ids))
+    if len(ids) > RECEIPT_ACCESS_LIMIT and os.getenv('OPS_ADMIN_FULL_ACCESS', '').strip().lower() == 'true':
+        try:
+            return _directory_access(ids)
+        except (OSError, EOFError, HTTPException, ValueError, KeyError, TypeError, RuntimeError, zlib.error):
+            pass  # Fall back to the bounded per-account checks below.
     futures = {}
     result = {}
     def check(account_id):
@@ -816,6 +847,10 @@ def normalize(account, availability=None, proxy_record=None, *, scoped=False):
         groups = [f'#{g}' for g in group_ids]
     groups_scope = ('full' if isinstance(account.get('groups'), list) else
                     'visible' if isinstance(account.get('group_ids'), list) else 'unknown')
+    if (groups_scope == 'unknown' and not scoped and 'account_groups' not in account
+            and os.getenv('OPS_ADMIN_FULL_ACCESS', '').strip().lower() == 'true'):
+        # Sub2API omits every membership field for an ungrouped account. A complete administrator sees them all.
+        groups_scope = 'full'
     proxy_state = ('visible' if _label(proxy.get('name')) else
                    'not_configured' if 'proxy_id' in account and account['proxy_id'] is None else 'unknown')
     used = extra.get('codex_7d_used_percent', extra.get('used_7d_percent'))
@@ -977,6 +1012,7 @@ def _cache_stats(opener, base, key, end):
     deadline = time.monotonic() + CACHE_STATS_TIMEOUT
     totals = defaultdict(lambda: {'requests': 0, 'input_tokens': 0, 'cache_read_tokens': 0})
     seen = set()
+    last_created = None
     for page in range(1, 101):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -986,17 +1022,26 @@ def _cache_stats(opener, base, key, end):
         items = data['items']
         if not isinstance(items, list):
             raise ValueError('用量日志格式无效')
-        if not items and page < data['pages']:
+        if (data.get('page', page) != page or
+                (not items and (page > 1 or page < data['pages']))):
             raise ValueError('用量日志分页不完整')
         reached_start = False
+        before_seen = len(seen)
         for item in items:
             created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00'))
+            if created.tzinfo is None:
+                raise ValueError('用量日志分页次序无效')
+            if item['id'] in seen:
+                continue
+            if last_created is not None and created > last_created:
+                raise ValueError('用量日志分页次序无效')
+            last_created = created
+            seen.add(item['id'])
             if created < start:
                 reached_start = True
                 continue
-            if created >= end or item['id'] in seen:
+            if created >= end:
                 continue
-            seen.add(item['id'])
             tokens = (item['input_tokens'], item['cache_creation_tokens'], item['cache_read_tokens'])
             if any(type(value) is not int or value < 0 for value in tokens):
                 raise ValueError('用量日志 token 数量无效')
@@ -1006,6 +1051,8 @@ def _cache_stats(opener, base, key, end):
             sample['requests'] += 1
             sample['input_tokens'] += prompt
             sample['cache_read_tokens'] += cached
+        if items and len(seen) == before_seen and not reached_start:
+            raise ValueError('用量日志分页没有新记录')
         if reached_start or not items or page >= data['pages']:
             return totals
     raise RuntimeError('用量日志分页超过上限')
@@ -1335,7 +1382,7 @@ def _collect():
     # Get the required directory before optional lookups spend the shared time budget.
     # Only retain the normalized row, status and proxy reference from each raw account.
     directory_started = time.time()
-    directory = [(normalize(a, scoped=key.startswith('adm_sc_')), _label(a.get('status')), _label(a.get('proxy_id')),
+    directory = [(normalize(a, scoped=_limited_admin_key(key)), _label(a.get('status')), _label(a.get('proxy_id')),
                   bool(not a.get('groups') and a.get('group_ids')))
                  for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
     warnings = []
@@ -1484,6 +1531,13 @@ def update_account(raw_account, availability=None, *, publish=True):
         return _record_change(change) if publish else change
 
 
+def update_config(account_id, *, priority, concurrency, groups):
+    """Show a verified manual edit now instead of waiting for the next directory read."""
+    with _condition:
+        return _record_change({'id': account_id, 'priority': priority, 'concurrency': concurrency,
+                               'groups': groups, 'groups_scope': 'full'})
+
+
 def unknown_schedule(account_id):
     return {'id': account_id, 'schedulable': None, 'status': '状态待确认',
             'status_category': 'error', 'healthy': False}
@@ -1502,5 +1556,5 @@ def _record_change(change):
     if _snapshot is not None:
         _snapshot = _merge_changes(_snapshot, {change['id']: change})
     if _refreshing:
-        _changes_during_refresh[change['id']] = change
+        _changes_during_refresh[change['id']] = {**_changes_during_refresh.get(change['id'], {}), **change}
     return change

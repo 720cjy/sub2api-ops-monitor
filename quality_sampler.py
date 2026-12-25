@@ -89,17 +89,31 @@ def ledger_status(ledger):
             item = db.execute("SELECT state FROM account_tuning_state WHERE site=?", site).fetchone()
             if item:
                 state = json.loads(item[0])
-                if state["trial"]:
-                    blocked.add(str(state["trial"]["id"]))
-                blocked.update(map(str, state["holds"]))
-                for key, row in state["accounts"].items():
-                    if row.get("pending"):
-                        blocked.add(key)
-                    if row.get("changed_at"):
-                        stamp = row["changed_at"]
-                        if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
-                            raise Incomplete("操作记录时间无效")
-                        changes[key] = stamp
+                if not isinstance(state,dict) or not isinstance(state.get("group_tuning",{}),dict):
+                    raise Incomplete("操作记录分组结构无效")
+                profiles = [state, *state.get("group_tuning", {}).values()]
+                for profile in profiles:
+                    if (not isinstance(profile,dict) or not isinstance(profile.get("accounts",{}),dict)
+                            or not isinstance(profile.get("holds",[]),list)
+                            or not isinstance(profile.get("event_policy",{}),dict)
+                            or profile.get("trial") is not None and not isinstance(profile["trial"],dict)
+                            or any(not isinstance(row,dict) for row in profile.get("accounts",{}).values())):
+                        raise Incomplete("账号操作记录结构无效")
+                    blocked.update(map(str, profile.get("holds", [])))
+                    blocked.update(str(k) for k, n in profile.get("event_policy", {}).items()
+                                   if "intent" in n or "rest" in n)
+                    for field in ("manual_priorities", "manual_rests"):
+                        blocked.update(map(str, profile.get(field, {})))
+                    if profile.get("trial"):
+                        blocked.add(str(profile["trial"]["id"]))
+                    for key, row in profile.get("accounts", {}).items():
+                        if row.get("pending"):
+                            blocked.add(str(key))
+                        if row.get("changed_at") is not None:
+                            stamp = row["changed_at"]
+                            if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
+                                raise Incomplete("操作记录时间无效")
+                            changes[str(key)] = max(stamp, changes.get(str(key), 0))
     finally:
         db.close()
     return blocked, changes

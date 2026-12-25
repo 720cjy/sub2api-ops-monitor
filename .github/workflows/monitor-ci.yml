@@ -60,6 +60,13 @@ jobs:
             --mount "type=bind,src=$PWD/test_account_monitor_e2e.py,dst=/app/test_account_monitor_e2e.py,readonly" \
             "$image" python -B -m unittest -q test_account_monitor_e2e
 
+          docker run --rm --pull never --network none --read-only --cap-drop ALL \
+            --pids-limit 64 --memory 192m --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 \
+            --mount "type=bind,src=$PWD/test_full_admin_credentials.py,dst=/app/test_full_admin_credentials.py,readonly" \
+            --mount "type=bind,src=$PWD/test_account_policy.py,dst=/app/test_account_policy.py,readonly" \
+            --mount "type=bind,src=$PWD/test_account_monitor_e2e.py,dst=/app/test_account_monitor_e2e.py,readonly" \
+            "$image" python -B -m unittest -q test_full_admin_credentials
+
       - name: Package the tested image
         if: startsWith(github.ref, 'refs/tags/monitor-v')
         run: |

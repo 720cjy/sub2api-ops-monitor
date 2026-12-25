@@ -923,3 +923,43 @@ test('whole-site controls read current values and require confirmation for write
   await ui.detailAction('timed-rest', 'start');
   assert.equal(ui.requests.length, count);
 });
+
+test('account details edit concurrency and groups, and name the missing prerequisite', async () => {
+  let enabled = true;
+  const ref = 'a'.repeat(32), sent = [];
+  const ui = await page((url, options) => {
+    if (url === '/api/accounts') return Response.json({accounts:[{...status(true), name:'Fixture', groups:[]}],
+      updated_at:new Date().toISOString(), current_operator:'alice', scheduling_enabled:true,
+      manual_priority_enabled:enabled, manual_config_enabled:enabled, manual_rest_enabled:false,
+      manual_priority_reason:enabled ? '' : '服务端未开启 <x>', manual_rest_reason:'缺少全权密钥'});
+    const payload = JSON.parse(options.body);
+    sent.push(payload);
+    if (payload.action === 'inspect') return Response.json({priority:1, concurrency:2, groups:[19], ref,
+      group_choices:[{id:19,name:'<A>'},{id:28,name:'B'}]});
+    return Response.json({outcome:'confirmed', priority:1, concurrency:payload.concurrency || 2, groups:[19]});
+  });
+  await ui.fold('normal');
+  await ui.viewAccount(21);
+  const panel = ui.element('detail-content');
+  assert.match(panel.innerHTML, /定时停调.*不可操作：缺少全权密钥/);
+  await ui.detailAction('site-priority', 'inspect');
+  assert.match(panel.innerHTML, /data-site-group="19" checked/);
+  assert.match(panel.innerHTML, /&lt;A&gt; #19/);
+  Object.assign(ui.element('site-concurrency-value'), {valueAsNumber:5, checkValidity:() => true});
+  await ui.detailAction('site-priority', 'concurrency');
+  assert.deepEqual(sent.at(-1), {action:'change', concurrency:5, ref});
+  await ui.detailAction('site-priority', 'inspect');
+  await ui.detailAction('site-priority', 'groups');
+  assert.deepEqual(sent.at(-1), {action:'change', group_ids:[19], ref});
+  assert.match(ui.prompts.at(-1), /可能立即接单/);
+  enabled = false;
+  await ui.refresh();
+  assert.match(panel.innerHTML, /人工调整.*不可操作：服务端未开启 &lt;x&gt;/);
+  assert.doesNotMatch(panel.innerHTML, /data-site-priority/);
+});
+
+test('a link from another page opens the requested account once', async () => {
+  const ui = await page(() => null, new Map(), {href:'https://test.invalid/accounts?account=21'});
+  assert.equal(ui.element('account-detail').open, true);
+  assert.match(ui.element('detail-content').innerHTML, /测试账号/);
+});
