@@ -22,6 +22,7 @@ TPS_REST_SECONDS = 10 * 60
 POLL = 10
 OVERLAP = 60
 LAG = 0
+THROTTLED = "主站限流，本次未执行，稍后重试"
 ERRORS = "/api/v1/admin/ops/upstream-errors"
 
 
@@ -505,7 +506,16 @@ def dispatch(tuner, state, backend, aid, node, before, after, planned, record):
     intent = dict(id=ref, action=record["action"], expected=after, before=before, next=planned, event=record)
     pending = dict(node, intent=intent)
     checkpoint(tuner, state, aid, pending, record["reason"]+"，结果待核对", (ref, record))
-    backend.apply(aid, before, after)
+    try:
+        backend.apply(aid, before, after)
+    except RuntimeError as exc:
+        # Sub2API applies its rate limit before the handler runs, so 429 proves nothing was written.
+        # The unchanged node keeps its cursor, rest or deferred signal and is evaluated again next poll.
+        if getattr(exc, "status", None) != 429 or state.get("pilot", {}).get("checking"):
+            raise
+        stage(state, aid, node, THROTTLED)
+        tuner.save(state, discard=ref)
+        return THROTTLED
     if backend.matches(aid, after):
         settle(tuner, state, aid, pending, backend.now())
         return ""

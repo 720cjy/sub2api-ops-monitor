@@ -279,9 +279,12 @@ class Tuning:
         offset = (page - 1) * JOURNAL_PAGE_SIZE
         return state, {"page": page, "total": total, "rows": completed[offset:offset + JOURNAL_PAGE_SIZE]}
 
-    def save(self, state, *, event=None):
+    def save(self, state, *, event=None, discard=None):
         with self.ledger._db() as db:
             self._save(db, state)
+            if discard:
+                # The write provably never ran. Keep no journal row that would wait for a review.
+                db.execute("DELETE FROM tuning_journal WHERE site=? AND ref=?", (self.ledger.site, discard))
             trial = state.get("trial")
             if trial and trial.get("event") and trial["phase"] == "review":
                 record = {**trial["event"], "review_reason": state["accounts"][str(trial["id"])]["reason"]}

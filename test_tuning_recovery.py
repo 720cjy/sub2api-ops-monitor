@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
 from http.client import IncompleteRead
+import itertools
 import json
 import sqlite3
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -38,6 +40,47 @@ class Recovery(unittest.TestCase):
         with patch.object(app.primary_tuning_runtime.wakeup, "wait", side_effect=StopIteration):
             with self.assertRaises(StopIteration):
                 app.tuning_loop()
+
+    def test_brief_manual_operation_is_not_reported_as_a_tuning_failure(self):
+        lock = app.tuning_action_lock()
+        lock.__enter__()
+        release = threading.Timer(.3, lock.__exit__, (None, None, None))
+        release.start()
+        self.addCleanup(release.join)
+        self.run_poll()
+        self.assertEqual(app.primary_tuning_runtime.status["error"], "")
+
+    def test_operations_can_run_while_overload_details_are_sampled(self):
+        entered = []
+
+        def sample(*args, **kwargs):
+            with app.site_operation_lock(0), app.tuning_write_lock:
+                entered.append(True)
+            return {}
+
+        with patch.object(app, "policy_logs", side_effect=sample):
+            self.case.tm += 10
+            app.tuning_cycle(self.case.tm)
+        self.assertEqual(entered, [True])
+
+    def test_hold_placed_during_sampling_wins_over_the_sampled_overload(self):
+        f = self.case
+        f.tm += 10
+
+        def sample(*args, **kwargs):
+            state = f.tuner.read()
+            f.tuner.mark_hold(state, 1)
+            f.tuner.save(state)
+            return {1: [(f.tm - 5, "e1", policy.BREAKER_HIT)]}
+
+        with patch.object(app, "policy_logs", side_effect=sample):
+            app.tuning_cycle(f.tm)
+        self.assertEqual(f.writes, [])
+
+    def test_stuck_lock_is_still_reported(self):
+        with app.tuning_action_lock(), patch.object(app.time, "monotonic", side_effect=itertools.count(0, 10)):
+            self.run_poll()
+        self.assertIn("BlockingIOError", app.primary_tuning_runtime.status["error"])
 
     def test_truncated_body_isolated_across_three_recovery_polls(self):
         f = self.case
