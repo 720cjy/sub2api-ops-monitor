@@ -1,6 +1,8 @@
 (() => {
   const tabs = document.querySelector('.tabs');
   if (!tabs) return;
+  const mainAccounts = document.querySelector('meta[name="ops-admin-accounts"]')?.content;
+  const tuningURL = path => typeof scopedTuningURL === 'function' ? scopedTuningURL(path) : path;
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
     '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
   })[c]);
@@ -177,7 +179,11 @@
     if (changing?.priority === r.id) return '<small role="status">核对中…</small>';
     if (r.priority_pending) return '<small>待核对</small>';
     if (!Number.isSafeInteger(r.priority) || r.priority < 0) return '—';
-    if (!canAdjust(r)) return '<b class="q-priority">'+r.priority+'</b>';
+    if (!canAdjust(r)) {
+      const native = /^https?:\/\//.test(mainAccounts || '') && data.scheduling_enabled === true
+        ? ' <a href="'+esc(mainAccounts)+'" target="_blank" rel="noopener noreferrer">主站调档</a>' : '';
+      return '<b class="q-priority">'+r.priority+'</b>'+native;
+    }
     const options = [1,2,3,4].map(n=>'<option value="'+n+'"'+(r.priority===n?' selected':'')+'>'+n+'</option>');
     return `<select class="q-priority" data-priority="${r.id}" aria-label="${esc(r.name)} #${r.id} 的优先级"
       title="选择后立即调档，1 最高，4 最低"${changing !== null?' disabled':''}>${options.join('')}</select>`;
@@ -220,7 +226,7 @@
     const visible = rows.slice((page-1)*pageSize,page*pageSize);
     el('rows').innerHTML = visible.map(r=>{
       const open = selected===r.id, recent = r.samples[0];
-      const note = feedback?.id === r.id ? `<span class="q-feedback${feedback.warn?' warn':''}" role="status">${esc(feedback.text)}${feedback.review?' <a href="/accounts">前往账号页</a>':''}</span>` : '';
+      const note = feedback?.id === r.id ? `<span class="q-feedback${feedback.warn?' warn':''}" role="status">${esc(feedback.text)}${feedback.review?' <a href="'+esc(tuningURL('/accounts'))+'">前往账号页</a>':''}</span>` : '';
       return `<tr><td><b>${esc(r.name)}</b><small>#${esc(r.id)} · ${r.groups.map(g=>esc(g.name)).join('、') || '分组不可见'}</small>${note}</td>
         <td data-label="调度">${scheduleCell(r)}</td>
         <td data-label="当前优先级">${priorityCell(r)}</td>
@@ -269,14 +275,16 @@
         throw Error('无法确认调度结果');
       });
       if (current !== generation) return;
-      const hold = scheduleClient.tuningNote(result);
+      // The site-wide switch returns no per-group hold information.
+      const multi = typeof multipleTuningGroups === 'function' && multipleTuningGroups();
+      const hold = multi ? '' : scheduleClient.tuningNote(result);
       if (response.status === 403 && result.outcome !== 'rejected') {
         expireAccess();
         return;
       }
       if (scheduleClient.verified(id, response, result)) {
         row.schedulable = result.schedulable;
-        if (result.tuning_hold || !result.schedulable) delete row.priority_ref;
+        if (multi || result.tuning_hold || !result.schedulable) delete row.priority_ref;
         uncertain.delete(id);
         feedback = {id:key, warn:!response.ok, text:(result.error || '调度已确认')+hold};
       } else if (!check && result.outcome === 'not_sent') {
@@ -312,7 +320,7 @@
     feedback = null;
     render();
     try {
-      const response = await fetch('/api/accounts/'+key+'/priority', {
+      const response = await fetch(tuningURL('/api/accounts/'+key+'/priority'), {
         method:'POST', cache:'no-store', redirect:'manual', signal:AbortSignal.timeout(45000),
         headers:{'Content-Type':'application/json','X-Ops-Token':document.querySelector('meta[name="ops-write-token"]').content},
         body:JSON.stringify({expected:row.priority, priority:target, priority_ref:row.priority_ref})
@@ -413,7 +421,7 @@
     const controller = pending = new AbortController();
     const timeout = setTimeout(()=>controller.abort(), 25000);
     try {
-      const response=await fetch('/api/quality?view=recent-tps',{cache:'no-store',redirect:'manual',signal:controller.signal});
+      const response=await fetch(tuningURL('/api/quality?view=recent-tps'),{cache:'no-store',redirect:'manual',signal:controller.signal});
       if(current!==generation)return;
       if([401,403].includes(response.status)||response.type==='opaqueredirect'){
         expireAccess();return;

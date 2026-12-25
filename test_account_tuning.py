@@ -156,7 +156,7 @@ class TuningTests(unittest.TestCase):
         signal.set()
         with (patch.object(account_monitor, "_config", return_value=("http://127.0.0.1", "test")),
               patch.object(account_monitor, "_get", return_value={"total": 0}) as read,
-              patch.object(app, "tuning_wakeup", signal)):
+              patch.object(app.primary_tuning_runtime, "wakeup", signal)):
             with self.assertRaises(InterruptedError):
                 account_monitor.tuning_attempts(tuning.utc(self.end), self.pilot, cancel=signal)
             with self.assertRaises(InterruptedError):
@@ -280,8 +280,8 @@ class TuningTests(unittest.TestCase):
         writer.put.assert_not_called()
 
     def test_partial_configuration_rejects_control_and_reports_configuration_error(self):
-        with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=False, TUNING_ACCOUNTS={21},
-                            tuning_status={"last_evaluated_at": None, "error": "", "waiting": ""}), \
+        with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=False, TUNING_ACCOUNTS={21}), \
+                patch.object(app.primary_tuning_runtime, "status", {"last_evaluated_at": None, "error": "", "waiting": ""}), \
                 patch.object(app, "tuning_cycle") as cycle:
             app.tuning_loop()
             self.assertFalse(app.tuning_controls("operator")["can_control"])
@@ -297,8 +297,10 @@ class TuningTests(unittest.TestCase):
             statuses.append(app.store.health()["tuning"])
             if len(statuses) == 2:
                 raise StopLoop()
-        with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=True, account_tuner=self.tuner,
-                            tuning_status={"last_evaluated_at":None}), patch.object(app, "tuning_cycle", side_effect=[RuntimeError(), ""]), patch.object(app.tuning_wakeup, "wait", side_effect=wait):
+        with patch.multiple(app, TUNING_ENABLED=True, TUNING_READY=True, account_tuner=self.tuner), \
+                patch.object(app.primary_tuning_runtime, "status", {"last_evaluated_at":None}), \
+                patch.object(app, "tuning_cycle", side_effect=[RuntimeError(), ""]), \
+                patch.object(app.primary_tuning_runtime.wakeup, "wait", side_effect=wait):
             with self.assertRaises(StopLoop):
                 app.tuning_loop()
         self.assertIn("业务错误", statuses[0]["error"])

@@ -139,7 +139,7 @@ html.hub-page[data-hub-theme="dark"] {
 .hub-page--monitor .quota-high .quota-meter span { background: var(--hub-danger); }
 
 
-.hub-page .hub-nav [hidden] { display: none; }
+.hub-page :is(.hub-nav [hidden], .hub-action[hidden]) { display: none; }
 .hub-page .hub-theme-toggle { font-family: inherit; }
 .hub-page--monitor .problem-link[aria-current] { background: var(--hub-accent-bg); }
 .hub-page--monitor .panel-head h2 { font-size: 15px; }

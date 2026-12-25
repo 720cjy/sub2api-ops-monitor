@@ -290,8 +290,8 @@ class Integration(unittest.TestCase):
         self.enterContext(patch.object(app,"Client",side_effect=self.client))
         self.collect = policy.collect
         self.enterContext(patch.object(policy,"collect",side_effect=lambda *_:self.samples))
-        self.enterContext(patch.object(app, "tuning_wakeup", app.threading.Event()))
-        self.enterContext(patch.object(app, "tuning_status", dict(app.tuning_status)))
+        self.enterContext(patch.object(app.primary_tuning_runtime, "wakeup", app.threading.Event()))
+        self.enterContext(patch.object(app.primary_tuning_runtime, "status", dict(app.primary_tuning_runtime.status)))
         state=self.tuner.read()
         state.update(pilot=dict(id=1,group=19,writer=app.writer_ref(),verified_at=self.tm-1,checking=False),
                      paused=False,control_version=0,event_policy={"1":policy.fresh(self.tm)})
@@ -316,14 +316,22 @@ class Integration(unittest.TestCase):
                 fixture.rows[1].update(body)
                 return dict(code=0)
             def put(self,path,body):
-                fixture.assertEqual(key,"adm_sc_"+"a"*24+"_"+"c"*64)
+                group = app.active_tuner().read()["pilot"]["group"] if "group_ids" in body else None
+                scoped = app.TUNING_GROUP_WRITE_KEYS.get(group)
+                fixture.assertEqual(key, scoped or ("adm_sc_"+"a"*24+"_"+"c"*64))
                 aid=int(path.split("/")[-1])
                 fixture.assertIn(aid,getattr(fixture,"permitted",{1}))
                 fixture.assertEqual(path,"/api/v1/admin/accounts/"+str(aid))
-                fixture.assertIn("intent",fixture.tuner.read()["event_policy"][str(aid)])
+                fixture.assertIn("intent", app.active_tuner().read()["event_policy"][str(aid)])
                 fixture.assertFalse(set(body)-{"priority","group_ids"})
                 fixture.writes.append(body)
-                fixture.rows[aid].update(body)
+                if scoped:
+                    if new_group := getattr(fixture, "attach_before_group_write", None):
+                        fixture.rows[aid]["group_ids"].append(new_group)
+                    other = set(fixture.rows[aid]["group_ids"]) - {group}
+                    fixture.rows[aid]["group_ids"] = sorted(other.union(body["group_ids"]))
+                else:
+                    fixture.rows[aid].update(body)
                 return dict(code=0)
         return Client()
 
@@ -726,6 +734,181 @@ class Integration(unittest.TestCase):
             app.account_schedule(1, "operator", expected=True, desired=False)
             reserve.assert_called_once()
 
+    def extra_group_schedule(self):
+        self.clear_pilot()
+        runtime = app.TuningRuntime(20)
+        runtime.tuner = account_tuning.Tuning(self.tuner.ledger, 20)
+        self.enterContext(patch.multiple(app, extra_tuning_runtimes={20: runtime}, TUNING_ALL=True,
+                                         TUNING_ACCOUNTS=frozenset(), API_KEY="full-read-only",
+                                         SCHEDULING_API_KEY="adm_sc_site_schedule",
+                                         MANUAL_REST_ENABLED=True, MANUAL_PRIORITY_ENABLED=True))
+        self.enterContext(patch.object(app.time, "time", side_effect=lambda: self.tm))
+        for row in self.rows.values():
+            row.update(group_ids=[20], updated_at="2026-12-20T01:00:00Z")
+        state = runtime.tuner.read()
+        state.update(paused=False, control_version=1, rules=dict(ttft=True, tps=True, breaker=True),
+                     pilot=dict(id=1, members=[1, 2, 3], group=20, confirmed_at=self.tm, writer=app.writer_ref(),
+                                auto_enroll=True, approved_by="operator"),
+                     event_policy={str(i): policy.fresh(self.tm) for i in self.rows})
+        runtime.tuner.save(state)
+
+        def client(url, key):
+            stub = self.client(url, key)
+            read = stub.get
+
+            def get(*args, **kwargs):
+                result = read(*args, **kwargs)
+                data = result.get("data", {})
+                if key == app.TUNING_API_KEY and data.get("type", "oauth") != "oauth":
+                    raise app.APIError("outside OAuth scope", status=403)
+                limited = key == app.SCHEDULING_API_KEY and getattr(self, "limited_writer", False)
+                if "group_ids" in data and (key == app.TUNING_API_KEY or limited):
+                    data["group_ids"] = [i for i in data["group_ids"] if i == 20]
+                return result
+
+            def write(path, body):
+                self.assertEqual(key, app.SCHEDULING_API_KEY)
+                self.writes.append(body)
+                self.rows[1].update(body, updated_at="2026-12-20T01:01:00Z")
+                return {"code": 0}
+
+            stub.get = get
+            stub.post = stub.put = write
+            return stub
+
+        self.enterContext(patch.object(app, "Client", side_effect=client))
+        return runtime.tuner
+
+    def change_site_account(self, fn):
+        code, inspected = fn(1, "operator", {"action": "inspect"})
+        self.assertEqual(code, 200)
+        change = (dict(action="change", priority=3) if fn == app.site_priority
+                  else dict(action="start", minutes=1, reason="test"))
+        return fn(1, "operator", dict(change, ref=inspected["ref"]))
+
+    def test_extra_group_deferred_target_blocks_site_priority_and_timed_pause(self):
+        extra = self.extra_group_schedule()
+        state = extra.read()
+        state["event_policy"]["1"]["deferred"] = dict(kind=policy.BREAKER_HIT, at=self.tm)
+        extra.save(state)
+        for fn in (app.site_priority, app.manual_rest):
+            with self.subTest(fn=fn.__name__):
+                self.assertEqual(self.change_site_account(fn)[0], 409)
+                self.assertEqual(extra.read(), state)
+                self.assertFalse(self.writes)
+
+    def test_site_priority_excludes_extra_group_failures_from_capacity(self):
+        extra = self.extra_group_schedule()
+        state = extra.read()
+        for issue in (dict(deferred=dict(kind=policy.BREAKER_HIT, at=self.tm)),
+                      dict(tps_slow_at=self.tm), dict(intent={"action": "adjust"})):
+            with self.subTest(issue=issue):
+                state["event_policy"]["2"] = dict(policy.fresh(self.tm), **issue)
+                extra.save(state)
+                self.assertEqual(self.change_site_account(app.site_priority)[0], 409)
+                self.assertFalse(self.writes)
+        self.rows[4] = dict(self.rows[3], id=4)
+        self.assertEqual(self.change_site_account(app.site_priority)[0], 200)
+        self.assertEqual(self.writes, [{"priority": 3}])
+        self.assertEqual(extra.read()["holds"], [1])
+        self.assertFalse(self.tuner.read()["holds"])
+
+    def test_shared_timed_and_plain_pause_use_complete_scheduling_scope(self):
+        self.extra_group_schedule()
+        for row in self.rows.values():
+            row["group_ids"] = [20, 21]
+
+        def pause():
+            return app.account_schedule(1, "operator", expected=True, desired=False)
+
+        with patch.object(app, "SCHEDULING_API_KEY", ""):
+            self.assertEqual(pause()[0], 409)
+        self.limited_writer = True
+        self.assertEqual(pause()[0], 409)
+        self.limited_writer = False
+        self.rows[2]["group_ids"] = self.rows[3]["group_ids"] = [20]
+        self.assertEqual(pause()[0], 409)
+        self.assertEqual(self.change_site_account(app.manual_rest)[0], 409)
+        self.assertFalse(self.writes)
+        self.rows[3]["group_ids"] = [21]
+        self.assertEqual(self.change_site_account(app.manual_rest)[1]["outcome"], "resting")
+        self.tm += 61
+        app.manual_rest_cycle(self.tm)
+        self.assertEqual(pause()[0], 200)
+        self.assertEqual(self.writes, [{"schedulable": False}, {"schedulable": True}, {"schedulable": False}])
+
+    def test_pending_site_changes_are_not_automatic_backups(self):
+        with patch.multiple(app, MANUAL_PRIORITY_ENABLED=True, MANUAL_REST_ENABLED=True):
+            for field in ("manual_priorities", "manual_rests"):
+                with self.subTest(field=field):
+                    state = self.tuner.read()
+                    state.pop("manual_priorities", None)
+                    state[field] = {"2": {"id": "a" * 32}}
+                    self.tuner.save(state)
+                    self.assertIn("备用容量不足", self.cycle(ev(self.tm + 1)))
+                    self.assertFalse(self.writes)
+            self.rows[4] = dict(self.original, id=4)
+            self.cycle()
+            self.assertEqual(self.writes, [{"group_ids": []}])
+
+    def test_site_pause_outside_oauth_scope_still_requires_healthy_backups(self):
+        self.extra_group_schedule()
+        for row in self.rows.values():
+            row["type"] = "apikey"
+        self.rows[2]["schedulable"] = self.rows[3]["schedulable"] = False
+        self.assertEqual(self.change_site_account(app.manual_rest)[0], 409)
+        self.assertFalse(self.writes)
+        self.rows[3]["schedulable"] = True
+        self.assertEqual(self.change_site_account(app.manual_rest)[1]["outcome"], "resting")
+        self.assertEqual(self.writes, [{"schedulable": False}])
+
+    def test_site_capacity_rechecks_model_destinations(self):
+        self.extra_group_schedule()
+        for fn in (app.site_priority, app.manual_rest):
+            with self.subTest(fn=fn.__name__):
+                self.rows[1]["credentials"] = {"model_mapping": {"m": "m"}}
+
+                def changed(*args, **kwargs):
+                    self.rows[1]["credentials"] = {"model_mapping": {"m": "new-destination"}}
+                    return True
+
+                with patch.object(app.TuningBackend, "backups", side_effect=changed):
+                    self.assertEqual(self.change_site_account(fn)[0], 409)
+                self.assertFalse(self.writes)
+
+    def test_timed_pause_does_not_submit_after_late_admin_change(self):
+        self.extra_group_schedule()
+        read = app.read_schedule
+
+        def changed(*args):
+            self.rows[1].update(priority=9, updated_at="2026-12-20T02:00:00Z")
+            return read(*args)
+
+        with patch.object(app, "read_schedule", side_effect=changed):
+            code, result = self.change_site_account(app.manual_rest)
+        self.assertEqual((code, result.get("outcome")), (409, "not_sent"))
+        self.assertFalse(self.writes)
+        self.assertFalse(self.tuner.read().get("manual_rests"))
+        self.assertIsNone(app.schedule_journal.pending(1))
+
+    def test_timed_resume_rechecks_before_journaling_and_keeps_review(self):
+        self.extra_group_schedule()
+        self.assertEqual(self.change_site_account(app.manual_rest)[1]["outcome"], "resting")
+        self.tm += 61
+        begin = app.begin_schedule_change
+
+        def changed(*args, **kwargs):
+            self.rows[1].update(group_ids=[25], priority=9, updated_at="2026-12-20T02:00:00Z")
+            return begin(*args, **kwargs)
+
+        with patch.object(app, "begin_schedule_change", side_effect=changed):
+            app.manual_rest_cycle(self.tm)
+        app.manual_rest_cycle(self.tm + 60)
+        self.assertEqual(self.writes, [{"schedulable": False}])
+        self.assertFalse(self.rows[1]["schedulable"])
+        self.assertEqual(self.tuner.read()["manual_rests"]["1"]["phase"], "review")
+        self.assertIsNone(app.schedule_journal.pending(1))
+
     def test_operator_must_be_able_to_pause_policy(self):
         for settings in ({"ACCOUNT_SCHEDULING_ENABLED":False}, {"SCHEDULING_OPERATORS":set()},
                          {"SCHEDULING_OPERATORS":{"@local"}}, {"SCHEDULING_API_KEY":"wrong-key-type"},
@@ -1046,8 +1229,8 @@ class Integration(unittest.TestCase):
     def start_group(self, count=45):
         self.clear_pilot()
         self.enterContext(patch.object(app.time, "time", side_effect=lambda: self.tm))
-        self.enterContext(patch.multiple(app, TUNING_ALL=True, TUNING_ACCOUNTS=frozenset(),
-                                         roster_status={}, roster_wakeup=app.threading.Event()))
+        self.enterContext(patch.multiple(app, TUNING_ALL=True, TUNING_ACCOUNTS=frozenset()))
+        self.enterContext(patch.multiple(app.primary_tuning_runtime, roster_status={}, roster_wakeup=app.threading.Event()))
         self.permitted = set(range(1, count+2))
         self.rows = {aid:dict(self.original,id=aid) for aid in range(1,count+1)}
         self.enterContext(patch.object(app, "group_candidates",
@@ -1159,13 +1342,13 @@ class Integration(unittest.TestCase):
         self.assertTrue(self.schedule(False)["tuning_hold"])
         app.sync_roster()
         self.assertNotIn(1, self.tuner.read()["pilot"]["members"])
-        app.roster_wakeup.clear()
+        app.primary_tuning_runtime.roster_wakeup.clear()
         self.tm += 120
         with patch.object(app, "account_tuner", account_tuning.Tuning(self.tuner.ledger)):
             result = self.schedule(True)
         self.assertTrue(result["tuning_resumed"])
         self.assertFalse(result["tuning_hold"])
-        self.assertTrue(app.roster_wakeup.is_set())
+        self.assertTrue(app.primary_tuning_runtime.roster_wakeup.is_set())
         self.assertNotIn(1, self.tuner.read()["pilot"]["members"])
         self.rows[1]["group_ids"] = [20]
         app.sync_roster()
@@ -1303,7 +1486,7 @@ class Integration(unittest.TestCase):
         state["holds"]=[6]
         self.tuner.save(state)
         app.sync_roster()
-        self.assertEqual(app.roster_status["excluded"],3)
+        self.assertEqual(app.primary_tuning_runtime.roster_status["excluded"],3)
         self.rows[7]=dict(self.original,id=7)
         with patch.object(app,"SCHEDULING_OPERATORS",{"changed"}):
             app.sync_roster()
@@ -1319,7 +1502,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(app.tuning_controls("operator")["members"],[1,2,3])
         self.rows[1]["group_ids"]=[20]
         self.assertFalse(app.change_tuning(True,2,"operator",None,[1,2,3]))
-        self.assertTrue(app.roster_wakeup.is_set())
+        self.assertTrue(app.primary_tuning_runtime.roster_wakeup.is_set())
         self.assertIn("等待核对", self.cycle(ev(self.tm+1)))
         app.sync_roster()
         self.assertEqual(app.tuning_controls("operator")["members"],[2,3,7])

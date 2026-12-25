@@ -220,6 +220,7 @@ th { color: #506278; background: #edf2f7; font-size: 12px; font-weight: 650; }
 #account-list :is(#action-access, .schedule-notice) { margin: 0 17px 8px; }
 #account-list .quick-filters { padding: 2px 17px 13px; gap: 8px; align-items: center; }
 .tuning-info { margin-left: auto; color: var(--hub-muted); font-size: 13px; overflow-wrap: anywhere; }
+.tuning-info select { max-width: min(18rem, 65vw); }
 .tuning-info a { display: inline-block; color: var(--hub-accent); padding: 4px 0; font-weight: 600; }
 .tuning-info button, .tuning-resume { background: var(--hub-accent-bg); color: var(--hub-accent); border: 1px solid var(--hub-line); border-radius: 5px; padding: 4px 8px; }
 #account-list :is(th,td) { padding: 8px 9px; }
@@ -320,14 +321,16 @@ body:has(#account-detail:modal) { overflow: hidden; }
   <span class="nav-label">工作空间</span>
   <nav aria-label="监控模式">
     <a href="/accounts" aria-current="page"><span data-icon="users"></span>账号 Monitor</a>
-    <a href="/"><span data-icon="grid"></span>运维监控</a>
+    <a id="dashboard-nav" href="/"><span data-icon="grid"></span>运维监控</a>
     <a href="/usage"><span data-icon="chart"></span>用量分析</a>
+    <a href="/manage" __MGMT_NAV_HIDDEN__><span data-icon="grid"></span>主站管理</a>
   </nav>
   <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
 </aside>
 <main class="content hub-shell">
   <header class="heading hub-page-heading">
     <h1>账号监控 <span class="total-badge"><span id="total">—</span> 个账号</span></h1>
+    <a class="hub-action" href="__MGMT_ACCOUNTS_URL__" __MGMT_NAV_HIDDEN__ target="_blank" rel="noopener noreferrer">主站账号管理</a>
     <button id="refresh" class="refresh hub-action"><span data-icon="refresh"></span>刷新账号</button>
   </header>
   <section class="account-overview" id="account-overview" aria-label="账号分区，点击查看对应分区"></section>
@@ -361,7 +364,14 @@ body:has(#account-detail:modal) { overflow: hidden; }
       <div class="quick-filters" aria-label="快捷筛选">
         <button type="button" class="quick-filter" data-quick-filter="quota-high" aria-pressed="false" title="近 7 天额度已用至少 90%">额度即将用完</button>
         <button type="button" class="quick-filter" data-quick-filter="proxy-expiring" aria-pressed="false" title="代理将在 3 天内到期或已到期">代理即将到期</button>
-        <div class="tuning-info"><small id="tuning-health" role="status"></small> <select id="tuning-review-account" aria-label="待核对账号" hidden></select> <button type="button" id="tuning-review" hidden></button> <button type="button" id="tuning-review-conflict" hidden>按实际参数结案</button> <a href="/#tuning">自动调参总开关</a></div>
+        <div class="tuning-info">
+          <label id="account-tuning-choice" hidden>调参分组 <select id="account-tuning-group"></select>（仅影响调参，接单开关作用于所有分组）</label>
+          <small id="tuning-health" role="status"></small>
+          <select id="tuning-review-account" aria-label="待核对账号" hidden></select>
+          <button type="button" id="tuning-review" hidden></button>
+          <button type="button" id="tuning-review-conflict" hidden>按实际参数结案</button>
+          <a id="tuning-home" href="/#tuning">自动调参总开关</a>
+        </div>
       </div>
       <div class="scroll" tabindex="0" role="region" aria-label="账号统计表，可横向滚动">
         <table id="account-table" aria-labelledby="account-list-title">

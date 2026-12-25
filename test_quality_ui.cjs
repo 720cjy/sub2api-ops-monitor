@@ -127,6 +127,8 @@ function scheduleView(options = {}) {
   const view = {rows:[row],scheduling_enabled:options.enabled ?? true, scheduling_readonly_reason:'服务端只读'};
   let load, expire;
   vm.runInNewContext(script, {
+    scopedTuningURL:options.scopedTuningURL,
+    multipleTuningGroups:options.multipleTuningGroups,
     document:{
       querySelector:selector=>selector==='.tabs'?tabs:{content:'test-token'}, createElement:get, head:{appendChild(){}},
       addEventListener(name, fn){expire=fn;},
@@ -136,7 +138,7 @@ function scheduleView(options = {}) {
     setInterval(fn){load=fn;},setTimeout(){},clearTimeout(){},
     confirm(message){prompts.push(message);return !options.cancel;},
     fetch:async(url,init)=>{
-      if (url==='/api/quality?view=recent-tps') return options.poll ? options.poll() : Response.json(view);
+      if (url.startsWith('/api/quality?view=recent-tps')) return options.poll ? options.poll() : Response.json(view);
       calls.push([url,init]);
       return options.action(url,init);
     },
@@ -146,6 +148,23 @@ function scheduleView(options = {}) {
     adjust:value=>rows.change({target:{dataset:{priority:row.id},value:String(value)}}),
     click:(check='')=>rows.click({target:{dataset:{schedule:row.id,check}}})};
 }
+
+test('TPS review links preserve tuning group and site scheduling does not override group holds', async () => {
+  const ui=scheduleView({row:{priority:1,priority_ref:'a'.repeat(24)},
+    scopedTuningURL:path => path+(path.includes('?')?'&':'?')+'tuning_group=20',
+    multipleTuningGroups:()=>true,
+    action:url=>url.endsWith('/schedulable')
+      ? Response.json({id:21,schedulable:false,outcome:'confirmed',tuning_hold:true})
+      : Response.json({outcome:'pending'},{status:502})});
+  await ui.load();
+  await ui.adjust(2);
+  assert.equal(ui.calls[0][0],'/api/accounts/21/priority?tuning_group=20');
+  assert.match(ui.html(), /href="\/accounts\?tuning_group=20"/);
+  await ui.load();
+  await ui.click();
+  assert.equal(ui.calls[1][0],'/api/accounts/21/schedulable');
+  assert.doesNotMatch(ui.html(),/自动调参已暂挂/);
+});
 
 test('TPS schedule displays zero and forbids unsafe ids or read-only writes', async () => {
   for (const options of [{enabled:false},{row:{id:'9007199254740993'}},{row:{schedulable:null}}]) {

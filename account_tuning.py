@@ -100,14 +100,24 @@ def parameters(row):
 
 
 class Tuning:
-    def __init__(self, ledger):
+    def __init__(self, ledger, group=None):
         self.ledger = ledger
+        self.group = group
 
     def read(self):
         with self.ledger._db() as db:
             return self._read(db)
 
     def _read(self, db):
+        root = self._read_site(db)
+        if self.group is None:
+            return root
+        group = str(self.group)
+        return root.get("group_tuning", {}).get(group, {
+            "trial": None, "window": None, "accounts": {}, "holds": [], "paused": True,
+            "control_version": root.get("retired_tuning_groups", {}).get(group, 0)})
+
+    def _read_site(self, db):
         db.execute("""CREATE TABLE IF NOT EXISTS account_tuning_state (
             site TEXT PRIMARY KEY, state TEXT NOT NULL)""")
         result = db.execute("SELECT state FROM account_tuning_state WHERE site=?", (self.ledger.site,)).fetchone()
@@ -116,6 +126,14 @@ class Tuning:
         return json.loads(result[0])
 
     def _save(self, db, state):
+        if self.group is not None:
+            root = self._read_site(db)
+            root.setdefault("paused", False)
+            root.setdefault("group_tuning", {})[str(self.group)] = state
+            state = root
+        elif not state.get("pilot") and ("manual_rests" in state or "manual_priorities" in state):
+            # A manual-only first operation must not create an ambiguous handoff state.
+            state.setdefault("paused", True)
         db.execute("""INSERT INTO account_tuning_state(site,state) VALUES(?,?)
             ON CONFLICT(site) DO UPDATE SET state=excluded.state""", (self.ledger.site, json.dumps(state)))
 
@@ -127,6 +145,11 @@ class Tuning:
         db.execute("CREATE INDEX IF NOT EXISTS tuning_by_site ON tuning_journal(site, seq)")
 
     def _record(self, db, ref, event):
+        if self.group is not None:
+            event = {**event, "profile_group": self.group}
+        if event.get("kind") in ("missing_account", "manual_rest", "retire_group"):
+            self._record_management_review(db, ref, event)
+            return
         self._journal_schema(db)
         db.execute("""INSERT INTO tuning_journal(site,ref,record) VALUES(?,?,?)
             ON CONFLICT(site,ref) DO UPDATE SET record=excluded.record""",
@@ -135,9 +158,49 @@ class Tuning:
             SELECT seq FROM tuning_journal WHERE site=? ORDER BY seq DESC LIMIT 1 OFFSET ?)""",
                    (self.ledger.site, self.ledger.site, JOURNAL_LIMIT))
 
+    def review_deleted_write(self, db, intent, audit):
+        """Close the original dispatch journal entry without claiming that it succeeded."""
+        self._journal_schema(db)
+        ref = intent["id"]
+        original = intent.get("event")
+        if (not isinstance(original, dict) or original.get("kind") != "policy"
+                or original.get("account_id") != audit["account_id"]
+                or original.get("action") != intent["action"] or "verified_at" in original
+                or "reviewed_at" in original):
+            raise ValueError("原调参写入记录不完整，未结案")
+        expected = dict(original)
+        if "profile_group" in audit:
+            expected["profile_group"] = audit["profile_group"]
+        saved = db.execute("SELECT record FROM tuning_journal WHERE site=? AND ref=?",
+                           (self.ledger.site, ref)).fetchone()
+        if saved and json.loads(saved[0]) != expected:
+            raise ValueError("原调参日志和操作回执不一致，未结案")
+        # Very old writes can have aged out of the bounded journal. Their original event
+        # is still present in the dispatch intent. Keep that evidence in the same transaction.
+        self._record(db, ref, dict(expected, reviewed_at=audit["at"], reviewer=audit["actor"],
+                                   review_reason="主站已明确确认账号删除，原写入结果未知"))
+
+    @staticmethod
+    def _review_schema(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS tuning_reviews (
+            site TEXT, operation_id TEXT, account_id INTEGER, actor TEXT, reviewed_at REAL,
+            record TEXT, PRIMARY KEY(site,operation_id))""")
+
+    def _record_management_review(self, db, ref, event):
+        # Older builds display every journal row as a tuning change.
+        self._review_schema(db)
+        record = {**event, "operation_id": ref}
+        db.execute("INSERT INTO tuning_reviews VALUES(?,?,?,?,?,?)",
+                   (self.ledger.site, ref, record.get("account_id"), record.get("reviewer", record["actor"]),
+                    record["at"], json.dumps(record)))
+        db.execute("""DELETE FROM tuning_reviews WHERE rowid IN (
+            SELECT rowid FROM tuning_reviews WHERE site=?
+            AND json_extract(record, '$.kind') IN ('missing_account', 'manual_rest', 'retire_group')
+            ORDER BY rowid DESC LIMIT -1 OFFSET ?)""", (self.ledger.site, JOURNAL_LIMIT))
+
     def journal(self, page, *, priority_only=False, membership_only=False):
         # Filter before count and pagination. Other audit events remain in the same ledger.
-        where = "site=?"
+        where = "site=? AND json_extract(record, '$.profile_group') IS ?"
         if priority_only:
             where += """ AND json_type(record, '$.previous.priority') = 'integer'
                          AND json_type(record, '$.target.priority') = 'integer'
@@ -147,12 +210,22 @@ class Tuning:
                          AND json_extract(record, '$.action') IN ('remove','return')"""
         with self.ledger._db() as db:
             self._journal_schema(db)
+            self._review_schema(db)
             db.execute("BEGIN")
-            total = db.execute("SELECT COUNT(*) FROM tuning_journal WHERE " + where, (self.ledger.site,)).fetchone()[0]
+            args = (self.ledger.site, self.group)
+            stream = "SELECT seq,record FROM tuning_journal WHERE " + where
+            order = "seq DESC"
+            if not (priority_only or membership_only):
+                stream += """ UNION ALL SELECT 0,record FROM tuning_reviews
+                    WHERE site=? AND json_extract(record, '$.profile_group') IS ?
+                    AND json_extract(record, '$.kind') IN ('missing_account', 'manual_rest', 'retire_group')"""
+                args += (self.ledger.site, self.group)
+                order = "json_extract(record, '$.at') DESC, seq DESC"
+            total = db.execute(f"SELECT COUNT(*) FROM ({stream})", args).fetchone()[0]
             page = max(1, min(page, (total + JOURNAL_PAGE_SIZE - 1) // JOURNAL_PAGE_SIZE))
-            rows = db.execute(f"""SELECT record FROM tuning_journal WHERE {where}
-                ORDER BY seq DESC LIMIT ? OFFSET ?""",
-                              (self.ledger.site, JOURNAL_PAGE_SIZE, (page - 1) * JOURNAL_PAGE_SIZE))
+            rows = db.execute(f"""SELECT record FROM ({stream})
+                ORDER BY {order} LIMIT ? OFFSET ?""",
+                              (*args, JOURNAL_PAGE_SIZE, (page - 1) * JOURNAL_PAGE_SIZE))
             return {"page": page, "total": total, "rows": [json.loads(row[0]) for row in rows]}
 
     def rest_history(self, page, kinds):
@@ -162,10 +235,11 @@ class Tuning:
             db.execute("BEGIN")
             state = self._read(db)
             events = db.execute("""SELECT record FROM tuning_journal WHERE site=?
+                AND json_extract(record, '$.profile_group') IS ?
                 AND json_extract(record, '$.kind')='policy'
                 AND json_extract(record, '$.action') IN ('remove','return')
                 AND json_type(record, '$.verified_at') IN ('integer','real')
-                AND json_extract(record, '$.verified_at') > 0 ORDER BY seq""", (self.ledger.site,)).fetchall()
+                AND json_extract(record, '$.verified_at') > 0 ORDER BY seq""", (self.ledger.site, self.group)).fetchall()
         starts, completed = {}, []
         for raw, in events:
             event = json.loads(raw)
@@ -253,9 +327,7 @@ class Tuning:
         summary = state["accounts"].setdefault(str(account_id), {})
         summary.update(pending=False, reason="人工已核对并结案，账号自动调参暂挂")
         with self.ledger._db() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS tuning_reviews (
-                site TEXT, operation_id TEXT, account_id INTEGER, actor TEXT, reviewed_at REAL,
-                record TEXT, PRIMARY KEY(site,operation_id))""")
+            self._review_schema(db)
             db.execute("INSERT INTO tuning_reviews VALUES(?,?,?,?,?,?)",
                        (self.ledger.site, operation_id, account_id, actor, time.time(), json.dumps(ticket)))
             self._save(db, state)

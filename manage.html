@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN" class="hub-page">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="ops-write-token" content="__OPS_WRITE_TOKEN__">
+  <title>主站管理 · Sub2API</title>
+  <link rel="stylesheet" href="/monitor-shell.css">
+  <script src="/monitor-shell.js"></script>
+  <script defer src="/manage.js"></script>
+  <style>
+    .management {max-width: 1120px; margin: auto; padding: clamp(1rem,4vw,3rem);}
+    .management h1 {margin: 0 0 .5rem;}
+    .management p {margin: 0 0 1.5rem; color: var(--hub-muted);}
+    .management-grid {display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap: 1rem;}
+    .management-card {padding: 1.1rem; border: 1px solid var(--hub-line); border-radius: .8rem; background: var(--hub-surface);}
+    .management-card h2 {font-size: 1.05rem; margin: 0 0 .65rem;}
+    .management-card ul {margin: 0; padding: 0; list-style: none;}
+    .management-card a {display: block; padding: .5rem .1rem; color: inherit; text-decoration-thickness: .06em; text-underline-offset: .22em;}
+    .management-card a:hover {color: var(--hub-primary);}
+    .pool-overview {margin: 0 0 1.2rem; overflow-x: auto;}
+    .pool-overview h2 {margin-bottom: .4rem;}
+    .pool-overview table {border-collapse: collapse; width: 100%; white-space: nowrap;}
+    .pool-overview th, .pool-overview td {text-align: start; padding: .45rem .6rem; border-bottom: 1px solid var(--hub-line);}
+  </style>
+</head>
+<body>
+  <aside class="hub-nav">
+    <div class="hub-brand"><span class="brand-mark" data-icon="pulse"></span>Sub2API</div>
+    <span class="nav-label">工作空间</span>
+    <nav aria-label="运维导航">
+      <a href="/accounts" __ACCOUNT_NAV_HIDDEN__><span data-icon="users"></span>账号 Monitor</a>
+      <a href="/"><span data-icon="grid"></span>运维监控</a>
+      <a href="/usage"><span data-icon="chart"></span>用量分析</a>
+      <a href="/manage" aria-current="page"><span data-icon="grid"></span>主站管理</a>
+    </nav>
+    <button type="button" class="hub-theme-toggle" aria-pressed="false"><span data-icon="moon"></span>夜间模式</button>
+  </aside>
+  <main class="management">
+    <header>
+      <h1>主站管理</h1>
+      <p>以下入口在新标签页打开 Sub2API 官方后台，使用你的主站管理员身份操作。</p>
+    </header>
+    <section class="management-card pool-overview" aria-labelledby="pool-overview-title">
+      <h2 id="pool-overview-title">分组账号状态</h2>
+      <p id="pool-status" role="status">正在读取账号状态…</p>
+      <p><a href="/accounts" __ACCOUNT_NAV_HIDDEN__>核对调度与用卡</a> · <a href="/#tuning">查看调参与静置</a></p>
+      <table id="pool-groups" hidden>
+        <thead><tr><th scope="col">分组</th><th scope="col">账号数</th><th scope="col">健康且可调度</th>
+          <th scope="col">调度关闭</th><th scope="col">不可用</th><th scope="col">待核对</th></tr></thead>
+        <tbody id="pool-rows"></tbody>
+      </table>
+    </section>
+    <section class="management-card" id="pending-operations" hidden>
+      <h2>待核对的账号操作</h2>
+      <p id="pending-message" role="status"></p>
+      <ul id="pending-rows"></ul>
+    </section>
+    <div class="management-grid">
+      <section class="management-card">
+        <h2>账号与流量</h2>
+        <ul>
+          <li><a href="__ADMIN_ORIGIN__/admin/accounts" target="_blank" rel="noopener noreferrer">账号、调档、并发和分组归属</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/groups" target="_blank" rel="noopener noreferrer">分组与模型准入</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/proxies" target="_blank" rel="noopener noreferrer">代理管理</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/channels/pricing" target="_blank" rel="noopener noreferrer">渠道与定价</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/channels/monitor" target="_blank" rel="noopener noreferrer">渠道监控</a></li>
+        </ul>
+      </section>
+      <section class="management-card">
+        <h2>用户与运营</h2>
+        <ul>
+          <li><a href="__ADMIN_ORIGIN__/admin/users" target="_blank" rel="noopener noreferrer">用户、API Key 和余额</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/subscriptions" target="_blank" rel="noopener noreferrer">订阅管理</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/redeem" target="_blank" rel="noopener noreferrer">兑换码</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/promo-codes" target="_blank" rel="noopener noreferrer">优惠码</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/affiliates" target="_blank" rel="noopener noreferrer">邀请返利</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/announcements" target="_blank" rel="noopener noreferrer">公告</a></li>
+        </ul>
+      </section>
+      <section class="management-card">
+        <h2>用量与订单</h2>
+        <ul>
+          <li><a href="__ADMIN_ORIGIN__/admin/dashboard" target="_blank" rel="noopener noreferrer">主站仪表盘</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/usage" target="_blank" rel="noopener noreferrer">用户与请求用量</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/orders/dashboard" target="_blank" rel="noopener noreferrer">支付概览</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/orders" target="_blank" rel="noopener noreferrer">订单和退款</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/orders/plans" target="_blank" rel="noopener noreferrer">订阅套餐</a></li>
+        </ul>
+      </section>
+      <section class="management-card">
+        <h2>系统与安全</h2>
+        <ul>
+          <li><a href="__ADMIN_ORIGIN__/admin/settings" target="_blank" rel="noopener noreferrer">系统设置、管理密钥和数据管理</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/ops" target="_blank" rel="noopener noreferrer">主站运维和告警</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/audit-logs" target="_blank" rel="noopener noreferrer">操作审计</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/risk-control" target="_blank" rel="noopener noreferrer">风控中心</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/prompt-audit" target="_blank" rel="noopener noreferrer">提示词审计</a></li>
+          <li><a href="__ADMIN_ORIGIN__/admin/plugins" target="_blank" rel="noopener noreferrer">插件管理</a></li>
+        </ul>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -468,6 +468,13 @@ class ScheduleJournal:
                 WHERE site=? AND account_id=? AND pending=1""", (self.store.site, account_id)).fetchone()
             return dict(row) if row else None
 
+    def outstanding(self):
+        # An account can disappear from the directory while its last write is in flight.
+        with self._db() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT account_id, id, desired, seq FROM schedule_operations WHERE site=? AND pending=1 ORDER BY seq",
+                (self.store.site,))]
+
     def finish(self, account_id, operation_id, state, *, on_verified=None):
         with self._db() as db:
             cursor = db.execute("""UPDATE schedule_operations SET pending=0,state=?,verified_at=?
@@ -511,7 +518,9 @@ class ScheduleJournal:
                         changes[account_id] = {**unknown_schedule(account_id), 'schedule_operation_id': receipt['id'],
                                                'schedule_revision': 2 * receipt['seq']}
                     elif receipt['verified_at'] >= started:
-                        changes[account_id] = {**json.loads(receipt['state']), 'schedule_revision': 2 * receipt['seq'] + 1}
+                        observed = json.loads(receipt['state'])
+                        if observed.get("account_deleted") is not True:
+                            changes[account_id] = {**observed, 'schedule_revision': 2 * receipt['seq'] + 1}
         return changes
 
 
@@ -625,6 +634,13 @@ class ResetCardActions:
     @staticmethod
     def _unavailable():
         return 503, {'outcome': 'rejected', 'error': '用卡记录不可读取或写入，暂时无法使用重置卡'}
+
+    def unresolved_count(self):
+        # A missing account is not evidence that a reset card was or was not spent.
+        # Match the release check, including receipts outside the live directory.
+        with self._db() as db:
+            return db.execute("""SELECT COUNT(*) FROM operations
+                WHERE site=? AND outcome IN ('pending','unknown')""", (self.site,)).fetchone()[0]
 
     def latest_for(self, account_ids):
         result = {}

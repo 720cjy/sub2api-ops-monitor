@@ -60,7 +60,7 @@ test('the home page opens today’s request logs and still switches tabs and dat
   });
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
   await new Promise(setImmediate);
-  assert.equal(urls[0], '/api/request-logs?start='+Date.parse('2026-12-09T00:00:00+08:00')+'&end='+now+'&page=1');
+  assert.equal(urls[0], '/api/request-logs?start='+Date.parse('2026-12-09T00:00:00+08:00')+'&end='+now+'&page=1&coverage=retained');
   assertTab('logs');
 
   // Include the first and last bins, skip invalid timestamps and out-of-range records.
@@ -304,6 +304,16 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.match(logRow(4, 4, {kind:'policy', action:'remove', reason:'<alert>', rest_until:1}),
     /移组静置.*&lt;alert&gt;.*到期/);
   assert.match(logRow(4, 4, {kind:'policy', action:'return', reason:'已恢复'}), /恢复原分组/);
+  for (const [row, label] of [
+    [{kind:'retire_group', group:20}, '退役调参分组'],
+    [{kind:'missing_account', account_id:'21'}, '账号删除结案'],
+    [{kind:'manual_rest', action:'restored', account_id:'21'}, '定时停调恢复']
+  ]) {
+    context.row = {...row, actor:'<operator>'};
+    const rendered = vm.runInContext('journalRow(row)', context);
+    assert.ok(rendered.includes(label));
+    assert.ok(rendered.includes('&lt;operator&gt;'));
+  }
   vm.runInContext("renderTuningStatus({enabled:true})", context);
   assert.equal(get('tuning-toggle').disabled, true);
   assert.match(logRow(6, 2), /&lt;script&gt;.*优先级升级.*6 → 2.*待核对/);
@@ -424,6 +434,19 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.equal(vm.runInContext('state.tuning',context), undefined);
   assert.deepEqual(events,['ops-access-expired','ops-access-expired']);
 
+  context.URL = URL;
+  context.location = {href:'https://test.invalid/?tuning_group=20'};
+  vm.runInContext("state.tuning={...policy,group_id:20,group_options:[{id:19,label:'A'},{id:20,label:'B'}]}; renderTuningStatus(state.tuning)", context);
+  assert.equal(get('accounts-nav').href,'/accounts?tuning_group=20');
+  assert.equal(vm.runInContext('multipleTuningGroups()', context),true);
+  vm.runInContext('showRests({paused:true,rests:[]})',context);
+  assert.match(get('rest-summary').textContent,/分组 #20 已暂停/);
+  assert.doesNotMatch(get('rest-summary').textContent,/全局暂停/);
+  assert.match(logRow(1,1,{kind:'pause',profile_group:20}),/分组 #20/);
+  vm.runInContext("renderTuningStatus({...policy,group_configuration_error:'额外调参分组配置有误'})",context);
+  assert.match(get('rotation').textContent, /额外调参分组配置有误/);
+  assert.equal(get('rotation')['data-warning'],'true');
+
 });
 
 test('all three pages share a keyboard-accessible theme toggle, even with storage blocked', () => {
@@ -432,7 +455,7 @@ test('all three pages share a keyboard-accessible theme toggle, even with storag
     assert.match(html, /<button [^>]*class="hub-theme-toggle"[^>]*aria-pressed="false"/);
     assert.match(html, /<script src="\/monitor-shell.js"><\/script>/);
     const nav = html.match(/<nav aria-label="监控模式">([\s\S]*?)<\/nav>/)[1];
-    const paths = ['/accounts', '/', '/usage'];
+    const paths = ['/accounts', '/', '/usage', '/manage'];
     assert.deepEqual([...nav.matchAll(/href="([^"]+)"/g)].map(m => m[1]), paths);
     const active = { 'accounts.html':'/accounts', 'index.html':'/', 'usage.html':'/usage' };
     assert.ok(nav.includes('href="'+active[page]+'" aria-current="page"'));
