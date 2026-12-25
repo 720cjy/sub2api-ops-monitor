@@ -76,9 +76,18 @@ TUNING_MEMBERSHIP_KEY = os.getenv("OPS_ACCOUNT_TUNING_MEMBERSHIP_API_KEY", "").s
 AUDIT_PROXY_SECRET = os.getenv("OPS_AUDIT_PROXY_SECRET", "")
 BASE_URL = os.getenv("SUB2API_BASE_URL", "").rstrip("/")
 API_KEY = os.getenv("SUB2API_ADMIN_API_KEY", "").strip()
+FULL_ADMIN_ACCESS = os.getenv("OPS_ADMIN_FULL_ACCESS", "false").strip().lower() == "true"
+TUNING_AUTHORIZATION_ID = os.getenv("OPS_ACCOUNT_TUNING_AUTHORIZATION_ID", "").strip()
+
+
+def limited_admin_key(key):
+    """A scoped-key transport can also carry a custodian-verified full administrator."""
+    return key.startswith("adm_sc_") and not (FULL_ADMIN_ACCESS and API_KEY and key == API_KEY)
+
+
 membership_key = TUNING_MEMBERSHIP_KEY or API_KEY
 TUNING_READY = bool((TUNING_ACCOUNTS or TUNING_ALL) and TUNING_GROUPS and TUNING_API_KEY.startswith("adm_sc_")
-                    and membership_key and not membership_key.startswith("adm_sc_"))
+                    and membership_key and not limited_admin_key(membership_key))
 TUNING_EXTRA_GROUPS = account_tuning.ids("OPS_ACCOUNT_TUNING_EXTRA_GROUP_IDS", 7)
 MULTI_TUNING_REQUESTED = bool(os.getenv("OPS_ACCOUNT_TUNING_EXTRA_GROUP_IDS", "").strip())
 
@@ -97,8 +106,10 @@ def configured_group_writers():
     writers = {}
     for group, key in values.items():
         ref = re.fullmatch(r"adm_sc_([a-f0-9]{24})_[a-f0-9]{64}", key) if isinstance(key, str) else None
-        if (not re.fullmatch(r"[1-9][0-9]{0,17}", group) or not ref or ref[1] in refs
-                or key in (TUNING_API_KEY, SCHEDULING_API_KEY, API_KEY, membership_key)):
+        shared_admin = FULL_ADMIN_ACCESS and key == API_KEY
+        if (not re.fullmatch(r"[1-9][0-9]{0,17}", group) or not ref
+                or (not shared_admin and (ref[1] in refs
+                    or key in (TUNING_API_KEY, SCHEDULING_API_KEY, API_KEY, membership_key)))):
             return {}
         refs.add(ref[1])
         writers[int(group)] = key
@@ -110,7 +121,8 @@ GROUP_WRITE_KEYS_REQUESTED = bool(os.getenv("OPS_ACCOUNT_TUNING_GROUP_WRITE_KEYS
 TUNING_EXTRA_CONFIG_ERROR = (MULTI_TUNING_REQUESTED or GROUP_WRITE_KEYS_REQUESTED) and (
     not TUNING_READY or (MULTI_TUNING_REQUESTED and not TUNING_EXTRA_GROUPS) or len(TUNING_GROUPS) != 1
     or bool(TUNING_EXTRA_GROUPS & TUNING_GROUPS) or any(group >= 2**53 for group in TUNING_EXTRA_GROUPS)
-    or set(TUNING_GROUP_WRITE_KEYS) != set(TUNING_GROUPS | TUNING_EXTRA_GROUPS))
+    or (set(TUNING_GROUP_WRITE_KEYS) != set(TUNING_GROUPS | TUNING_EXTRA_GROUPS)
+        and not (FULL_ADMIN_ACCESS and TUNING_API_KEY == API_KEY and not GROUP_WRITE_KEYS_REQUESTED)))
 
 
 class TuningRuntime:
@@ -256,7 +268,7 @@ def policy_control_available():
 def can_control_site_schedule(actor):
     return (ACCOUNT_MONITOR_ENABLED and named_tuning_operator(actor)
             and SCHEDULING_API_KEY.startswith("adm_sc_") and bool(membership_key)
-            and not membership_key.startswith("adm_sc_"))
+            and not limited_admin_key(membership_key))
 
 
 def can_edit_site_priority(actor):
@@ -1923,7 +1935,7 @@ class Store:
         if end <= cutoff:
             return {"error": "所选时间早于已保留的请求日志"}
         max_age = max(3 * POLL_SECONDS, 180)
-        scoped = API_KEY.startswith("adm_sc_")
+        scoped = limited_admin_key(API_KEY)
         with self.lock:
             sources = self.value["sources"]
             checked = {name: sources[name] for name in (("logs", "accounts") if scoped else ("logs",))}
@@ -2270,7 +2282,7 @@ class Store:
             cutoff = time.time() - DATA_RETENTION_HOURS * 3600
             try:
                 directory = quality_sampler.directory(
-                    account_map, self.group_names, complete=bool(API_KEY and not API_KEY.startswith("adm_sc_")),
+                    account_map, self.group_names, complete=bool(API_KEY and not limited_admin_key(API_KEY)),
                     available=candidate_available, groups=group_ids_for, models=explicit_models, now=time.time())
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 directory = {}
@@ -2498,7 +2510,7 @@ class TuningBackend:
         if reader is None:
             key = TUNING_MEMBERSHIP_KEY or API_KEY
             # The stock restricted DTO omits hidden memberships, even on repeated reads.
-            if not key or key.startswith("adm_sc_"):
+            if not key or limited_admin_key(key):
                 return False
             reader = Client(BASE_URL, key)
         if full is None:
@@ -2793,6 +2805,8 @@ class EventBackend(TuningBackend):
 
     @staticmethod
     def group_write_key(group):
+        if FULL_ADMIN_ACCESS and TUNING_API_KEY == API_KEY and group in (TUNING_GROUPS | TUNING_EXTRA_GROUPS):
+            return TUNING_API_KEY
         if MULTI_TUNING_REQUESTED or GROUP_WRITE_KEYS_REQUESTED or extra_tuning_runtimes or TUNING_GROUP_WRITE_KEYS:
             return TUNING_GROUP_WRITE_KEYS.get(group)
         return TUNING_API_KEY
@@ -2879,6 +2893,11 @@ class EventBackend(TuningBackend):
 
 
 def writer_ref():
+    # Keep the approved recovery identity across a custodian-authorized credential rotation.
+    # This is a public scope identifier, never a credential or a new account enrollment.
+    if (FULL_ADMIN_ACCESS and TUNING_API_KEY == API_KEY
+            and re.fullmatch(r"[a-f0-9]{12}", TUNING_AUTHORIZATION_ID)):
+        return TUNING_AUTHORIZATION_ID
     # Only the opaque public record ID is used for the operator's scope check.
     match = re.fullmatch(r"adm_sc_([0-9a-f]{24})_[0-9a-f]{64}", TUNING_API_KEY)
     return hashlib.sha256(match[1].encode()).hexdigest()[:12] if match else ""
@@ -5020,7 +5039,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/usage/catalog":
                 result = usage.catalog(store, max_age)
             else:
-                result = usage.report(query, store, read, max_age, scoped=API_KEY.startswith("adm_sc_"))
+                result = usage.report(query, store, read, max_age, scoped=limited_admin_key(API_KEY))
         except usage.Busy as exc:
             return self.send_json(429, {"error": str(exc), "retry_after": exc.delay}, {"Retry-After": str(exc.delay)})
         except usage.InvalidQuery as exc:
