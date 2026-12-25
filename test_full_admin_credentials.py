@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import account_tuning
+import account_monitor
 import app
 import test_account_policy as policy_fixtures
 from test_account_monitor_e2e import running_monitor, account_write_headers, fetch, IDENTITY
@@ -54,6 +55,20 @@ class FullAdminCredentials(unittest.TestCase):
         result = self.config(True, OPS_ACCOUNT_TUNING_EXTRA_GROUP_IDS="20")
         self.assertTrue(result["ready"])
         self.assertFalse(result["group_error"])
+
+    def test_complete_full_account_projection_does_not_disable_cards_as_unknown(self):
+        account = dict(id=1, platform="openai", type="oauth")
+        with patch.dict(os.environ, OPS_ADMIN_FULL_ACCESS="true", SUB2API_ADMIN_API_KEY=FULL):
+            full = account_monitor.normalize(account, scoped=account_monitor._limited_admin_key(FULL))
+            shadow = account_monitor.normalize(dict(account, parent_account_id=2),
+                                                scoped=account_monitor._limited_admin_key(FULL))
+            other = account_monitor.normalize(account, scoped=account_monitor._limited_admin_key("adm_sc_other"))
+            self.assertIs(full["reset_card_shadow"], False)
+            self.assertIs(shadow["reset_card_shadow"], True)
+            self.assertIsNone(other["reset_card_shadow"])
+        with patch.dict(os.environ, OPS_ADMIN_FULL_ACCESS="false", SUB2API_ADMIN_API_KEY=FULL):
+            limited = account_monitor.normalize(account, scoped=account_monitor._limited_admin_key(FULL))
+            self.assertIsNone(limited["reset_card_shadow"])
 
     def test_named_operator_can_schedule_and_use_a_card_with_the_same_full_key(self):
         with running_monitor(full_admin=True, key=FULL, overload=False, scheduling=True,

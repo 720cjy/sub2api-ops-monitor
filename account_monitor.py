@@ -57,6 +57,12 @@ CARD_STORE_ERRORS = (sqlite3.Error, OSError)
 RESET_CARD_WRITE_KEY = os.getenv('OPS_ACCOUNT_RESET_CARDS_API_KEY', '').strip()
 
 
+def _limited_admin_key(key):
+    full = (os.getenv('OPS_ADMIN_FULL_ACCESS', 'false').strip().lower() == 'true'
+            and key == os.getenv('SUB2API_ADMIN_API_KEY', '').strip())
+    return key.startswith('adm_sc_') and not full
+
+
 def reset_card_writer_error():
     if RESET_CARD_WRITE_KEY and not RESET_CARD_WRITE_KEY.startswith('adm_sc_'):
         return '用卡写入密钥需要使用主站受限管理密钥'
@@ -248,10 +254,10 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, quota_s
                 return 502, {'error': '上游未返回所查询的账号'}
             if (for_use or not identity_only) and not _supports_reset_cards(account):
                 return 400, {'error': '仅 OpenAI OAuth 账号支持重置卡查询'}
-            if for_use and _reset_card_shadow(account, scoped=source == 'live') is True:
+            if for_use and _reset_card_shadow(account, scoped=_limited_admin_key(key)) is True:
                 return 409, {'error': '影子账号共享母账号额度，请选择母账号用卡'}
             if quota_sample_only:
-                normalized = normalize(account, scoped=source == 'live')
+                normalized = normalize(account, scoped=_limited_admin_key(key))
                 return 200, {k: normalized[k] for k in ('used_7d_percent', 'quota_7d_sampled_at', 'quota_7d_resets_at')}
             if identity_only:
                 # Preserve just the public schedule fields from this authorized
@@ -303,7 +309,7 @@ def query_reset_cards(account_id, *, for_use=False, identity_only=False, quota_s
               'sampled_at': _timestamp(sampled_at) if type(sampled_at) in (str, int) else None,
               'checked_at': checked_at.isoformat(timespec='seconds')}
     if for_use:
-        result['shadow_unknown'] = _reset_card_shadow(account, scoped=key.startswith('adm_sc_')) is None
+        result['shadow_unknown'] = _reset_card_shadow(account, scoped=_limited_admin_key(key)) is None
     return 200, result
 
 
@@ -1335,7 +1341,7 @@ def _collect():
     # Get the required directory before optional lookups spend the shared time budget.
     # Only retain the normalized row, status and proxy reference from each raw account.
     directory_started = time.time()
-    directory = [(normalize(a, scoped=key.startswith('adm_sc_')), _label(a.get('status')), _label(a.get('proxy_id')),
+    directory = [(normalize(a, scoped=_limited_admin_key(key)), _label(a.get('status')), _label(a.get('proxy_id')),
                   bool(not a.get('groups') and a.get('group_ids')))
                  for a in _directory(fetch, '/api/v1/admin/accounts', 'accounts')]
     warnings = []
