@@ -1154,7 +1154,7 @@ el('detail-content').addEventListener('click', async event => {
     if (!snapshot?.operation_id) return;
     payload.operation_id = snapshot.operation_id;
     if (action === 'acknowledge') {
-      if (!confirm('是否已在主站确认写入已经结束？将以当前实际优先级结案，请勿重复提交原操作。')) return;
+      if (!confirm('是否已在主站确认写入已经结束？将以主站当前实际值结案，请勿重复提交原操作。')) return;
       payload.ref = snapshot.ref;
     }
   }

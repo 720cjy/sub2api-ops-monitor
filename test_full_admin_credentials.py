@@ -95,6 +95,33 @@ class FullAdminCredentials(unittest.TestCase):
             self.assertEqual(json.loads(body)["outcome"], "confirmed")
             self.assertEqual(len(upstream.write_log), 3)
 
+    def test_only_a_complete_administrator_can_prove_zero_groups_before_a_pause(self):
+        resting = {"event_policy": {"1": {"rest": {"groups": [19]}}}, "pilot": {"members": [1]}}
+        ungrouped = dict(id=9, platform="openai", type="oauth", schedulable=True)
+        with (patch.multiple(app, TUNING_READY=True, TUNING_GROUPS={19}, TUNING_ACCOUNTS={1},
+                             BASE_URL="https://unused.invalid",
+                             API_KEY=FULL, SCHEDULING_API_KEY=FULL, TUNING_API_KEY=FULL,
+                             membership_key=FULL),
+              patch.object(app.account_tuner, "read", return_value=resting),
+              patch.object(app.store.rotation, "ensure_storage"),
+              patch.object(app, "read_account", return_value=ungrouped)):
+            with patch.object(app, "FULL_ADMIN_ACCESS", True):
+                self.assertIsNone(app.check_tuned_pause(9, ungrouped, "operator"))
+                # A resting member serves no group, so an early switch-on can be undone.
+                self.assertIsNone(app.check_tuned_pause(1, dict(ungrouped, id=1), "operator"))
+                # An unsettled automatic write may still put it back into a group.
+                resting["event_policy"]["1"]["intent"] = {"action": "return", "before": {"groups": []}}
+                with self.assertRaises(app.RotationConflict):
+                    app.check_tuned_pause(1, dict(ungrouped, id=1), "operator")
+                del resting["event_policy"]["1"]["intent"]
+                # A partial response is not proof, and grouped accounts keep their backup checks.
+                for row in (dict(id=9, schedulable=True), dict(ungrouped, account_groups=None),
+                            dict(ungrouped, group_ids=[19])):
+                    with self.assertRaises(app.RotationConflict):
+                        app.check_tuned_pause(9, row, "operator")
+            with patch.object(app, "FULL_ADMIN_ACCESS", False), self.assertRaises(app.RotationConflict):
+                app.check_tuned_pause(9, ungrouped, "operator")
+
     def test_both_existing_rests_recover_on_their_original_deadlines_with_one_full_key(self):
         fixture = policy_fixtures.Integration()
         self.addCleanup(fixture.doCleanups)
