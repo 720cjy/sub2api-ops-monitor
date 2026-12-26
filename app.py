@@ -1061,7 +1061,13 @@ def error_dedup_id(error: dict[str, Any]) -> str:
 def candidate_available(account: dict[str, Any], model: str | None, current: float, *,
                         breaker_removal: bool = False, strict_limits: bool = False) -> bool:
     """Conservative subset of Sub2API's account scheduling checks."""
-    if account.get("schedulable") is not True or str(account.get("status") or "").lower() != "active":
+    return account.get("schedulable") is True and account_available(
+        account, model, current, breaker_removal=breaker_removal, strict_limits=strict_limits)
+
+
+def account_available(account, model, current, *, breaker_removal=False, strict_limits=False):
+    """Status, expiry and cooldown checks independent of the operator's traffic switch."""
+    if str(account.get("status") or "").lower() != "active":
         return False
     for field in ("rate_limit_reset_at", "overload_until", "temp_unschedulable_until"):
         value = account.get(field)
@@ -2816,6 +2822,7 @@ class EventBackend(TuningBackend):
     def __init__(self):
         super().__init__(Client(BASE_URL, TUNING_API_KEY), {}, Client(BASE_URL, membership_key))
         self.backup_scores = {}
+        self.return_block = ""
 
     @staticmethod
     def scope():
@@ -2826,7 +2833,7 @@ class EventBackend(TuningBackend):
         return TUNING_READY and not state["trial"] and pilot_matches(state.get("pilot", {}), aid)
 
     def inspect(self, aid, groups, resting=None, *, ungrouped=False, candidate=False,
-                automatic=False, breaker_removal=False, review=False):
+                automatic=False, breaker_removal=False, review=False, breaker_return=False):
         if (not whole_group_tuning() and aid not in TUNING_ACCOUNTS) or schedule_journal.pending(aid):
             return None
         if extra_tuning_runtimes or MANUAL_PRIORITY_ENABLED or MANUAL_REST_ENABLED:
@@ -2854,13 +2861,29 @@ class EventBackend(TuningBackend):
             code = f"（HTTP {exc.status}）" if type(exc.status) is int else ""
             raise ScopeReadError(f"账号 #{aid} 的{source}读取失败{code}，请检查读取权限、分组和主站连接",
                                  status=exc.status) from None
+        # Only a 503 return may carry a disabled switch through the preflight and receipt.
+        # Never infer False from absent fields or disagreement between the two readers.
+        disabled = (breaker_return and full.get("schedulable") is False and row.get("schedulable") is False)
+        if not disabled and (full.get("schedulable") is not True or row.get("schedulable") is not True):
+            if breaker_return:
+                self.return_block = "接单状态缺失或两次读取不一致，等待复核"
+            return None
+        if disabled and (full.get("status") != "active" or row.get("status") != "active"):
+            self.return_block = "账号未激活或状态不一致，保留静置"
+            return None
+        if disabled and not self.full_groups_match(aid, full, full=row, allow_empty=True):
+            self.return_block = "两路分组读取不一致，保留静置"
+            return None
         params = account_tuning.parameters(full)
         if (not params or (not review and not 1 <= params["priority"] <= 4)
                 or params != account_tuning.parameters(row)
-                or any(r.get("platform") != "openai" or r.get("type") != "oauth"
-                       or r.get("schedulable") is not True for r in (row, full))
+                or any(r.get("platform") != "openai" or r.get("type") != "oauth" for r in (row, full))
                 or not self.full_groups_match(aid, row, full=full, allow_empty=bool(resting) or ungrouped or review)):
             return None
+        if disabled:
+            # A snapshot field only. apply() sends group_ids alone. Keep enabled snapshots
+            # byte-compatible with outstanding receipts written before this change.
+            params["schedulable"] = False
         # Sub2API recreates group bindings with one-based ranks. Do not drop custom ranks.
         links = full.get("account_groups") or []
         if any(not isinstance(link, dict) or type(link.get("priority")) is not int
@@ -2878,7 +2901,11 @@ class EventBackend(TuningBackend):
         elif resting:
             original = resting["groups"]
             if (members or not original or not all(account_policy.positive(g) for g in original)
-                    or not set(original) <= groups or not candidate_available(full, None, self.now())):
+                    or not set(original) <= groups):
+                self.return_block = "分组或授权已变化，未覆盖分组"
+                return None
+            if not account_available(full, None, self.now()):
+                self.return_block = "账号状态、有效期或冷却限制阻止回组，等待复核"
                 return None
         elif not members or not set(members) <= groups or full.get("status") != "active":
             return None
@@ -2898,7 +2925,8 @@ class EventBackend(TuningBackend):
         return dict(params, groups=members)
 
     def matches(self, aid, expected):
-        return self.inspect(aid, tuning_groups(), ungrouped=not expected["groups"]) == expected
+        return self.inspect(aid, tuning_groups(), ungrouped=not expected["groups"],
+                            breaker_return=expected.get("schedulable") is False) == expected
 
     @staticmethod
     def group_write_key(group):
@@ -2926,7 +2954,8 @@ class EventBackend(TuningBackend):
                                         detail_reader=self.membership_reader)):
                 return False
         if not before["groups"]:
-            return self.inspect(aid, tuning_groups(), {"groups": after["groups"]}) == before
+            return self.inspect(aid, tuning_groups(), {"groups": after["groups"]},
+                                breaker_return=before.get("schedulable") is False) == before
         if models is not None:
             fresh = self.inspect(aid, tuning_groups(), automatic=True, breaker_removal=breaker_removal)
             return fresh == dict(before, models=models)
@@ -2940,6 +2969,13 @@ class EventBackend(TuningBackend):
         manual_return = (pending.get("action") == "return" and pending.get("event", {}).get("manual") is True
                          and not before["groups"] and after["groups"] == [pilot.get("group")])
         event = pending.get("event", {})
+        if "schedulable" in before or "schedulable" in after:
+            rest = state["event_policy"][str(aid)].get("rest", {})
+            if (pending.get("action") != "return" or rest.get("kind") not in account_policy.BREAKER_RESTS
+                    or before.get("schedulable") is not False or after.get("schedulable") is not False
+                    or before["groups"]
+                    or rest.get("groups") != [pilot.get("group")] or after != dict(before, groups=rest["groups"])):
+                raise APIError("停调账号仅允许恢复已确认的 503 原分组")
         manual_adjust = (pending.get("action") == "adjust" and event.get("manual") is True
                          and event.get("actor") and not pilot.get("checking") and not state["trial"]
                          and aid not in state["holds"] and before["groups"] == after["groups"]
@@ -3063,6 +3099,7 @@ def breaker_status(state, names, authorized):
     # The bounded journal may already have rotated out the original removal.
     # Never infer which operations are still live from a page of historical events.
     rows = []
+    owner, version, failures = tuning_context.get().recovery_failures
     for key, node in state.get("event_policy", {}).items():
         intent = node.get("intent", {})
         removing = intent.get("action") == "remove"
@@ -3076,14 +3113,19 @@ def breaker_status(state, names, authorized):
         # already authorized for that exact roster may still see its ID, never a cached name.
         if key not in names and not (authorized and pilot_matches(state.get("pilot", {}), aid)):
             continue
+        held = aid in state["holds"] and not account_policy.schedule_only_rest(state, aid, node)
         phase = ("removing" if removing else "returning" if intent.get("action") == "return"
-                 else "waiting" if "rest" not in node else "held" if aid in state["holds"] else "resting")
+                 else "waiting" if "rest" not in node else "held" if held else "resting")
         row = dict(account_id=key, account_name=names.get(key), phase=phase, hit_at=rest.get("at"),
                    started_at=rest.get("started_at"), until=rest.get("until"), rest_kind=rest["kind"])
         if authorized:
             row["group"] = state.get("pilot", {}).get("group")
             if phase == "resting":
                 row["return_ref"] = return_reference(state, aid)
+                failure = failures.get(aid)
+                if (owner is active_tuner() and version == state.get("control_version")
+                        and failure and failure["until"] == row["until"] and not state.get("paused")):
+                    row.update(blocked_reason=failure["reason"], checked_at=failure["checked_at"])
         rows.append(row)
     return sorted(rows, key=lambda row: (row["until"] or math.inf, row["account_id"]))
 
@@ -4057,14 +4099,14 @@ def tuning_health():
     for aid, node in overdue:
         if paused:
             reason = "paused"
-        elif aid in state["holds"]:
+        elif aid in state["holds"] and not account_policy.schedule_only_rest(state, aid, node):
             reason = "held"
         elif not in_scope or not pilot_matches(pilot, aid) or state["trial"]:
             reason = "authorization_or_scope"
         elif "intent" in node:
             reason = "unconfirmed"
         elif (owner is active_tuner() and version == state["control_version"]
-              and failures.get(aid) == node["rest"]["until"]):
+              and failures.get(aid, {}).get("until") == node["rest"]["until"]):
             reason = "restore_failed"
         else:
             reason = "waiting_for_restore"
@@ -4326,7 +4368,8 @@ def event_cycle(stamp):
             if (live.get("paused") or live.get("control_version") != version or live["trial"]
                     or live.get("pilot") != pilot or live["event_policy"].get(str(member)) != nodes[str(member)]):
                 return "开关或记录已变化，本轮停止"
-            if member in live["holds"] or not pilot_matches(pilot, member):
+            if ((member in live["holds"] and not account_policy.schedule_only_rest(live, member, nodes[str(member)]))
+                    or not pilot_matches(pilot, member)):
                 return "账号暂挂或授权已变化"
             if str(member) in live.get("manual_priorities", {}) or str(member) in live.get("manual_rests", {}):
                 return "账号有人工调档或定时停调记录"
@@ -4357,7 +4400,7 @@ def event_cycle(stamp):
         attempted.add(member)
         error = evaluate(member, ())
         if error and until is not None:
-            failures[member] = until
+            failures[member] = dict(until=until, reason=error, checked_at=EventBackend.now())
         waiting = waiting or error
 
     def recovery_checkpoint():

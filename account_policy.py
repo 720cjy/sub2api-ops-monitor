@@ -15,7 +15,8 @@ POLICY = "ttft_503"
 # Never reuse v0.1.22's status-only deferred removals as proof of overload.
 BREAKER_HIT = "503_exact_overload"
 TPS_REST = "tps_slow_10m"
-RETURNABLE_RESTS = (BREAKER_HIT, "upstream503", TPS_REST)
+BREAKER_RESTS = (BREAKER_HIT, "upstream503")
+RETURNABLE_RESTS = (*BREAKER_RESTS, TPS_REST)
 TPS_WINDOW = 10
 TPS_MIN_RATE = 15
 TPS_REST_SECONDS = 10 * 60
@@ -308,13 +309,20 @@ def resumed_sampling(node, now):
     return saved
 
 
+def schedule_only_rest(state, aid, node):
+    """A scheduling hold stops traffic and tuning, but need not strand a confirmed 503 rest."""
+    return (aid in state["holds"] and aid in state.get("schedule_holds", ())
+            and node.get("rest", {}).get("kind") in BREAKER_RESTS
+            and ("intent" not in node or node["intent"]["action"] == "return"))
+
+
 def record_external_return(tuner, state, backend, aid, node, groups, actor, *, observed=None):
     rest = node["rest"]
     if rest.get("kind") not in RETURNABLE_RESTS or not rest.get("groups") or not set(rest["groups"]) <= groups:
         return False
     intent = node.get("intent")
     if observed is None and not intent:
-        observed = backend.inspect(aid, groups)
+        observed = backend.inspect(aid, groups, breaker_return=rest["kind"] in BREAKER_RESTS)
     if not observed or observed["groups"] != rest["groups"]:
         return False
     now = backend.now()
@@ -336,6 +344,8 @@ def record_external_return(tuner, state, backend, aid, node, groups, actor, *, o
         ref = secrets.token_hex(16)
         if actor:
             record["actor"] = actor
+    if observed.get("schedulable") is False:
+        record["kept_disabled"] = True
     if rest.get("started_at"):
         record["rest_started_at"] = rest["started_at"]
     state["accounts"].setdefault(str(aid), {}).update(current=params, verified_at=now)
@@ -355,6 +365,8 @@ def settle(tuner, state, aid, node, now):
             if field in node:
                 saved[field] = max(node[field], saved.get(field, 0))
     if intent["action"] == "return":
+        if intent["expected"].get("schedulable") is False:
+            record["kept_disabled"] = True
         # Keep both confirmed timestamps even when the removal rolls out of the journal.
         if node["rest"].get("started_at"):
             record["rest_started_at"] = node["rest"]["started_at"]
@@ -396,7 +408,8 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
     if restore_actor is not None and (not restore_actor or verify or "intent" in node or not resting
                                       or resting.get("kind") not in RETURNABLE_RESTS):
         return "无可手动恢复的已确认静置记录"
-    if aid in state["holds"]:
+    held = aid in state["holds"]
+    if held and (restore_actor is not None or not schedule_only_rest(state, aid, node)):
         return "人工暂挂"
     if "intent" in node:
         intent = node["intent"]
@@ -408,6 +421,10 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         return "写入结果待核对，未重发"
     if resting and restore_actor is None and now < resting["until"]:
         return ""
+    breaker_return = bool(resting and resting["kind"] in BREAKER_RESTS)
+    if breaker_return and (resting["groups"] != [state["pilot"]["group"]]
+                           or not positive(resting["groups"][0])):
+        return "503 原分组与当前授权不符，保留静置"
     if not verify and not resting and end <= node["cursor"]:
         return ""
     rules = state.get("rules", {})
@@ -431,11 +448,13 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
         if before:
             models = before.pop("models")
     else:
-        before = backend.inspect(aid, groups, resting)
+        before = backend.inspect(aid, groups, resting, breaker_return=breaker_return)
     if before is None:
         if resting and record_external_return(tuner, state, backend, aid, node, groups, restore_actor):
             return ""
-        return "授权、分组或调度状态变化"
+        return backend.return_block or "授权、分组或调度状态变化"
+    if held and before.get("schedulable") is not False:
+        return "调度暂挂与接单状态不一致，请核对"
     priority = before["priority"]
     action = "adjust"
     if verify:
@@ -477,6 +496,8 @@ def process(tuner, state, backend, aid, events, end, groups, *, verify=False, sc
     if not allowed:
         if rule == "tps":
             checkpoint(tuner, state, aid, planned, "TPS 未调档，等待新样本 · 备用容量不足或状态已变化")
+        if breaker_return:
+            return backend.return_block or "回组权限或账号状态已变化，请核对"
         return "备用容量不足或状态已变化"
     def params(x):
         return dict(priority=x["priority"], concurrency=x["concurrency"])
@@ -544,8 +565,11 @@ def reconcile(tuner, backend, aid, ref, actor, *, observed_parameters=None, conf
                        and rest.get("groups") == original)
     if observed_parameters is not None and not return_conflict:
         return False
-    observed = backend.inspect(aid, backend.scope(), review=True)
+    observed = backend.inspect(aid, backend.scope(), review=True,
+                               breaker_return=return_conflict and rest["kind"] in BREAKER_RESTS)
     if observed is None:
+        return False
+    if observed.get("schedulable") != intent["expected"].get("schedulable"):
         return False
     actual = {key: observed[key] for key in ("priority", "concurrency")}
     if return_conflict and observed["groups"] == original and observed != intent["expected"]:
