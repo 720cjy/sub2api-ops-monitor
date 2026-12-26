@@ -23,7 +23,7 @@
         const item = document.createElement('li');
         const text = document.createElement('span');
         const label = row.kind === 'tuning' ? '分组 #'+row.group_id+' 自动调参' :
-          row.kind === 'rest' ? '定时停调' : row.kind === 'schedule' ? '接单开关待核对' : '优先级待核对';
+          row.kind === 'rest' ? '定时停调' : row.kind === 'schedule' ? '接单开关待核对' : '人工调整待核对';
         const resting = row.phase === 'resting' && Number.isFinite(row.until);
         const overdue = resting && row.until * 1000 <= Date.now();
         text.textContent = '账号 #'+row.account_id+' · '+label+

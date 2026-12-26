@@ -302,20 +302,28 @@ def site_config_reason(actor):
             or ("" if can_edit_site_config(actor) else "并发和分组需要全权管理密钥（OPS_ADMIN_FULL_ACCESS）"))
 
 
+operation_waiters = set()
+
+
 @contextmanager
 def site_operation_lock(seconds=15):
     """Wait briefly for a tuning cycle. An immediate refusal made the controls fail at random."""
     deadline = time.monotonic() + seconds
-    while True:
-        lock = active_tuner().ledger._account_lock("event-policy" if tuning_context.get().group is None
-                                                  else f"event-policy-{tuning_context.get().group}")
-        try:
-            lock.__enter__()
-            break
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(.1)
+    waiter = object()
+    try:
+        while True:
+            lock = active_tuner().ledger._account_lock("event-policy" if tuning_context.get().group is None
+                                                      else f"event-policy-{tuning_context.get().group}")
+            try:
+                lock.__enter__()
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                operation_waiters.add(waiter)
+                time.sleep(.1)
+    finally:
+        operation_waiters.discard(waiter)
     try:
         yield
     finally:
@@ -2693,7 +2701,11 @@ class TuningBackend:
             for entry in entries:
                 key = str(entry.get("id"))
                 if (not key.isascii() or not key.isdecimal() or key.startswith("0") or key in seen or key in excluded
-                        or not memberships.intersection(group_ids_for(entry)) or entry.get("platform") != target.get("platform")):
+                        or not memberships.intersection(group_ids_for(entry)) or entry.get("platform") != target.get("platform")
+                        # A paused, failed or limited account cannot be a backup. Do not spend the read budget on it.
+                        or entry.get("schedulable") is False or entry.get("status") not in (None, "active")
+                        or any((parse_time(entry.get(field)) or 0) > time.time() for field in
+                               ("rate_limit_reset_at", "overload_until", "temp_unschedulable_until"))):
                     continue
                 if read_budget <= 0:
                     return False
@@ -3180,6 +3192,8 @@ def manual_priority(aid, expected, target, ref, actor):
                       at=backend.now(), account_id=str(aid), reason="手动调整优先级",
                       previous=account_tuning.parameters(before), target=account_tuning.parameters(after))
         error = account_policy.dispatch(active_tuner(), state, backend, aid, node, before, after, dict(node), record)
+        if error == account_policy.THROTTLED:
+            return 409, {"error": error, "id": aid, "outcome": "conflict", "priority": expected}
         if error:
             return 502, {"outcome": "pending", "error": error}
         return 200, {"id": aid, "priority": target, "outcome": "confirmed",
@@ -3216,9 +3230,15 @@ def account_activity(row):
     """Digest only the markers that Sub2API moves while serving traffic or refreshing quota."""
     extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
     credentials = row.get("credentials") if isinstance(row.get("credentials"), dict) else {}
-    # OAuth renewal also moves updated_at, including while an account is paused.
+    # OAuth renewal also moves updated_at, including while an account is paused. So do limits
+    # recorded by requests still in flight at the pause, and quota or card balance refreshes,
+    # which always store a new credits snapshot.
     raw = json.dumps([row.get("last_used_at"), extra.get("codex_usage_updated_at"),
-                      credentials.get("expires_at"), credentials.get("_token_version")], default=str)
+                      credentials.get("expires_at"), credentials.get("_token_version"),
+                      *(row.get(field) for field in ("rate_limited_at", "rate_limit_reset_at", "overload_until",
+                                                     "temp_unschedulable_until")),
+                      extra.get("model_rate_limits"), extra.get("codex_credits_snapshot")],
+                     sort_keys=True, default=str)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
@@ -3253,7 +3273,8 @@ def site_operation_conflict(state, aid):
             return "自动调参写入待核对，请先在自动调参处结案"
         if "rest" in node:
             return "该账号正在自动静置，请先解除静置或等待到期回组"
-        if account_policy.pending_overload(node):
+        # A hold already stops this removal, and resuming discards it, so waiting would never end.
+        if account_policy.pending_overload(node) and aid not in policy.get("holds", ()):
             return "该账号的 503 移组等待复核，请稍后重试或先关闭 503 规则"
         if (policy.get("trial") or {}).get("id") == aid:
             return "旧版调参试点仍待核对，请先在自动调参处结案"
@@ -3437,7 +3458,12 @@ def site_priority(aid, actor, payload):
                 account_tuner.save(state)
                 permission = "accounts.groups" if field == "groups" else "accounts.schedule"
                 return 403, {"error": f"主站拒绝调整此账号，请核对 {permission} 及分组范围"}
-            rejected = type(exc.status) is int and 400 <= exc.status < 500 and exc.status not in (408, 429)
+            if exc.status == 429:
+                # Sub2API applies its rate limit before the handler runs, so nothing was written.
+                del entries[str(aid)]
+                account_tuner.save(state)
+                return 409, {"outcome": "rejected", "error": "主站限流，本次调整未执行，请稍后重试"}
+            rejected = type(exc.status) is int and 400 <= exc.status < 500 and exc.status != 408
         try:
             _, actual = priority_context(writer, reader, aid)
         except (APIError, HTTPException, OSError):
@@ -3498,10 +3524,31 @@ def revalidate_manual_rest(aid, row, snapshot, desired):
         raise RotationConflict("定时停调核对期间账号状态已变化，未更改接单状态，请重新核对")
     if desired:
         if not candidate_available(dict(fresh, schedulable=True), None, time.time()):
-            raise RotationConflict("账号已暂不可接单，未恢复，请在主站核对")
+            raise CapacityDeferred("账号暂不可接单，稍后重新核对")
     elif current["groups"] and (not explicit_models(fresh)
                                 or fresh["credentials"]["model_mapping"] != previous["credentials"]["model_mapping"]):
         raise RotationConflict("定时停调核对期间账号模型已变化，本次未暂停")
+
+
+def temporarily_limited(row, current):
+    """Rate limits and cooldowns end by themselves. Expiry, errors and unreadable deadlines do not."""
+    limits = {field: row.get(field) for field in ("rate_limit_reset_at", "overload_until", "temp_unschedulable_until")}
+    return (not candidate_available(row, None, current)
+            and all(not value or parse_time(value) is not None for value in limits.values())
+            and candidate_available({**row, **dict.fromkeys(limits)}, None, current))
+
+
+def confirm_manual_rest(state, aid, entry, current):
+    """Start the timer only after reading back a pause that is known to have been applied."""
+    before = entry.pop("before")
+    if (not current["schedulable"] and current["updated_at"] != before["updated_at"]
+            and parse_time(current["updated_at"]) is not None
+            and all(current[k] == before[k] for k in ("groups", "priority", "concurrency"))):
+        entry.update(phase="resting", paused=current)
+    else:
+        entry["phase"] = "review"
+    save_manual_rest(state, aid, entry)
+    return entry["phase"] == "resting"
 
 
 def restore_manual_rest(state, aid, entry, full, current, actor):
@@ -3509,6 +3556,9 @@ def restore_manual_rest(state, aid, entry, full, current, actor):
         entry["phase"] = "review"
         save_manual_rest(state, aid, entry)
         return 409, {"error": "这笔旧单组记录请在 Sub2API 核对回组后结案"}
+    if (unchanged_since_pause(entry.get("paused"), current)
+            and temporarily_limited(dict(full, schedulable=True), time.time())):
+        return 409, {"error": "账号仍在限流或冷却，未恢复接单。到期后会自动重试"}
     if (not unchanged_since_pause(entry.get("paused"), current) or full.get("status") != "active"
             or not candidate_available(dict(full, schedulable=True), None, time.time())):
         entry["phase"] = "review"
@@ -3518,8 +3568,12 @@ def restore_manual_rest(state, aid, entry, full, current, actor):
     save_manual_rest(state, aid, entry)
     code, result = _account_schedule(aid, actor, expected=False, desired=True,
                                      operation_id=entry["schedule_id"], rest_snapshot=(full, current))
-    if result.get("outcome") in ("not_sent", "conflict", "rejected"):
-        entry["phase"] = "review"
+    # "unavailable" means the schedule ledger failed before an intent was saved. Nothing was sent.
+    if result.get("outcome") in ("not_sent", "unavailable", "conflict", "rejected"):
+        # A failed read or an explicit backoff changed nothing. Keep the rest so the next cycle retries.
+        retry = (result["outcome"] in ("not_sent", "unavailable") and code >= 500
+                 or result["outcome"] == "rejected" and code == 429)
+        entry["phase"] = "resting" if retry else "review"
         save_manual_rest(account_tuner.read(), aid, entry)
         return code, result
     if code == 200 and result.get("outcome") == "confirmed":
@@ -3600,16 +3654,18 @@ def manual_rest(aid, actor, payload):
         save_manual_rest(state, aid, entry)
         code, result = _account_schedule(aid, actor, expected=True, desired=False, operation_id=nonce,
                                          rest_snapshot=(full, current))
-        if result.get("outcome") in ("not_sent", "conflict", "rejected"):
+        if result.get("outcome") in ("not_sent", "unavailable", "conflict", "rejected"):
             save_manual_rest(account_tuner.read(), aid, entry, completed="rejected", actor=actor)
             return code, result
         if code == 200 and result.get("outcome") == "confirmed":
-            _, paused = priority_context(writer, reader, aid)
-            if (not paused["schedulable"] and paused["updated_at"] != current["updated_at"]
-                    and parse_time(paused["updated_at"]) is not None
-                    and all(paused[k] == current[k] for k in ("groups", "priority", "concurrency"))):
-                entry.update(phase="resting", paused=paused, until=time.time() + entry["duration_seconds"])
-                save_manual_rest(account_tuner.read(), aid, entry)
+            # Persist the confirmed pause first. A failed readback is finished by the next cycle.
+            entry.update(before=current, until=time.time() + entry["duration_seconds"])
+            save_manual_rest(account_tuner.read(), aid, entry)
+            try:
+                _, paused = priority_context(writer, reader, aid)
+            except (APIError, HTTPException, OSError):
+                return 502, {"error": "账号已暂停接单，恢复计时还在核对，系统会自动重试，请稍后重新读取"}
+            if confirm_manual_rest(account_tuner.read(), aid, entry, paused):
                 return 200, {"outcome": "resting", "until": entry["until"]}
         return 502, {"error": "暂停结果待核对，定时恢复未启动，请确认写入结束后结案"}
 
@@ -3618,7 +3674,8 @@ def manual_rest_cycle(stamp):
     with tuning_write_lock:
         rests = account_tuner.read().get("manual_rests", {})
     for key, observed in rests.items():
-        if observed["phase"] != "resting" or observed["until"] > stamp:
+        confirming = observed["phase"] == "pausing" and "before" in observed
+        if not confirming and (observed["phase"] != "resting" or observed["until"] > stamp):
             continue
         try:
             with account_tuner.ledger._account_lock("event-policy"), tuning_write_lock, store.rotation.lock:
@@ -3629,6 +3686,9 @@ def manual_rest_cycle(stamp):
                 writer = Client(BASE_URL, SCHEDULING_API_KEY)
                 reader = Client(BASE_URL, membership_key)
                 full, current = priority_context(writer, reader, int(key))
+                if confirming:
+                    confirm_manual_rest(state, int(key), entry, current)
+                    continue
                 restore_manual_rest(state, int(key), entry, full, current, entry["actor"])
         except (APIError, HTTPException, *account_monitor.CARD_STORE_ERRORS):
             continue
@@ -4259,7 +4319,7 @@ def change_tuning(running, version, actor, aid, members=None):
 
 
 def save_breaker_gap(state, gap, *, archive=None):
-    with tuning_write_lock:
+    with site_operation_lock(), tuning_write_lock:
         live = active_tuner().read()
         if (live.get("paused") or live["trial"] or live["control_version"] != state["control_version"]
                 or live.get("pilot") != state.get("pilot") or live.get("holds") != state["holds"]):
@@ -4326,7 +4386,7 @@ def event_cycle(stamp):
     if not policy_control_available():
         return "自动调参缺少可暂停调参的授权操作员，未运行"
     end = int(stamp) - account_policy.LAG
-    with tuning_write_lock:
+    with site_operation_lock(), tuning_write_lock:
         state = active_tuner().read()
         pilot = state.get("pilot", {})
         aid = pilot.get("id")
@@ -4361,7 +4421,10 @@ def event_cycle(stamp):
     scores = {}
 
     def evaluate(member, events, score=None):
-        with tuning_write_lock, store.rotation.lock:
+        if operation_waiters:
+            # The file lock is not fair. Leave a gap longer than the waiters' polling interval.
+            time.sleep(.25)
+        with site_operation_lock(), tuning_write_lock, store.rotation.lock:
             live = active_tuner().read()
             if not policy_control_available():
                 raise APIError("调参授权变化，停止写入", status=403)
@@ -4472,7 +4535,7 @@ def event_cycle(stamp):
                 node = {k:v for k,v in node.items() if k != "deferred"}
             observations[member] = account_policy.advance(node, 1, (), end, score, adjust=False, tps=tps)[0]
     if observations:
-        with tuning_write_lock:
+        with site_operation_lock(), tuning_write_lock:
             live = active_tuner().read()
             if (live.get("paused") or live.get("control_version") != version or live["trial"]
                     or live.get("pilot") != pilot or live["holds"] != state["holds"]
@@ -4485,8 +4548,9 @@ def event_cycle(stamp):
 
 
 def tuning_cycle(stamp):
-    with tuning_action_lock():
-        return event_cycle(stamp)
+    # Sampling can wait minutes for shared read quota, so only decisions and writes take the
+    # operation lock. Every one of them compares the live record with the one sampled here.
+    return event_cycle(stamp)
 
 
 def tuning_display(row, state, snapshot, *, can_resume=False):
@@ -4906,6 +4970,16 @@ def read_schedule(client: Client, path: str, account_id: int) -> dict[str, Any]:
     return row
 
 
+def proven_ungrouped(row):
+    """Scheduling prechecks read with API_KEY; only a complete administrator can prove zero groups."""
+    return bool(FULL_ADMIN_ACCESS and row.get("platform") and row.get("type")
+                and not {"group_ids", "groups", "account_groups"} & row.keys())
+
+
+def schedule_membership_known(row):
+    return any(isinstance(row.get(key), list) for key in ("group_ids", "groups")) or proven_ungrouped(row)
+
+
 def schedule_pending(account_id, operation, observed=None):
     result = {**account_monitor.unknown_schedule(account_id), "outcome": "pending",
               "operation_id": operation["id"], "desired": bool(operation["desired"]),
@@ -5012,6 +5086,11 @@ def pause_backup_exclusions(state, stamp, *, include_inactive=False, current_sco
 def check_tuned_pause(account_id, row, actor):
     """Called under the tuning and rotation locks before reserving a manual pause."""
     state = account_tuner.read()
+    if proven_ungrouped(row) and not any("intent" in policy.get("event_policy", {}).get(str(account_id), {})
+                                         for _, policy in site_policy_states(state)):
+        # It serves no group, so no backup can be missing. This includes a resting member
+        # whose switch was opened early; its rest and deadline stay with the tuner.
+        return None
     memberships = set(group_ids_for(row))
     nodes = [node for _, policy in site_policy_states(state) for node in policy.get("event_policy", {}).values()]
     resting_groups = {group for node in nodes
@@ -5019,7 +5098,7 @@ def check_tuned_pause(account_id, row, actor):
     resting_groups.update(group for node in nodes
                           if node.get("intent", {}).get("action") == "remove"
                           for group in node["intent"].get("before", {}).get("groups", ()))
-    membership_known = any(isinstance(row.get(key), list) for key in ("group_ids", "groups"))
+    membership_known = schedule_membership_known(row)
     protected = memberships & resting_groups if membership_known else resting_groups
     managed = has_tuning_membership(state, account_id) or (TUNING_GROUPS | extra_tuning_runtimes.keys()).intersection(memberships)
     if not protected and (not managed or not TUNING_READY):
@@ -5090,7 +5169,7 @@ def begin_schedule_change(client, account_id, row, operation_id, desired, member
         for entry in rotation.entries.values():
             if entry["status"] in ("quarantined", "quarantine_pending"):
                 resting.setdefault(int(entry["group_id"]), set()).add(str(entry["account_id"]))
-        membership_known = any(isinstance(row.get(key), list) for key in ("group_ids", "groups"))
+        membership_known = schedule_membership_known(row)
         protected = set(group_ids_for(row)) & resting.keys() if membership_known else set(resting)
         if not protected:
             return reserve_pause()
