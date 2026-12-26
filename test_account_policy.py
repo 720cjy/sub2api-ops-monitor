@@ -1039,7 +1039,7 @@ class Integration(unittest.TestCase):
     def test_external_return_does_not_clear_rest_on_another_group_or_failed_readback(self):
         self.cycle(ev(self.tm+1))
         rest = self.node()["rest"].copy()
-        for fields in (dict(group_ids=[19,20]), dict(group_ids=[19], schedulable=False),
+        for fields in (dict(group_ids=[19,20]), dict(group_ids=[19], schedulable=None),
                        dict(group_ids=[20], schedulable=True)):
             self.rows[1].update(fields)
             self.assertTrue(self.cycle(wait=72*H))
@@ -1070,9 +1070,11 @@ class Integration(unittest.TestCase):
 
     def test_manual_pause_overdue_and_missing_strict_authority(self):
         self.cycle(ev(self.tm+1),ev(self.tm+2))
+        self.tuner.hold(1)
         self.rows[1]["schedulable"]=False
         self.assertTrue(self.cycle(wait=3*D))
         self.assertEqual(len(self.writes),1)
+        self.tuner.save(dict(self.tuner.read(), holds=[]))
         self.rows[1]["schedulable"]=True
         self.rows[1]["account_groups"]=[{"group_id":98}]
         self.assertTrue(self.cycle())

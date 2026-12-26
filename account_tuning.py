@@ -272,7 +272,7 @@ class Tuning:
                 event["rest_started_at"] = start
             completed.append({field: event[field] for field in (
                 "at", "account_id", "rest_kind", "original_group", "rest_started_at",
-                "scheduled_return", "verified_at", "manual", "external", "actor") if field in event})
+                "scheduled_return", "verified_at", "manual", "external", "actor", "kept_disabled") if field in event})
         completed.sort(key=lambda row: row["verified_at"], reverse=True)
         total = len(completed)
         page = max(1, min(page, (total + JOURNAL_PAGE_SIZE - 1) // JOURNAL_PAGE_SIZE))

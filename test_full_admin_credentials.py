@@ -132,7 +132,7 @@ class FullAdminCredentials(unittest.TestCase):
         before["pilot"]["members"] = [1, 2]
         before["event_policy"]["2"] = copy.deepcopy(before["event_policy"]["1"])
         before["event_policy"]["2"]["rest"]["until"] += 30
-        fixture.rows[2].update(group_ids=[], priority=fixture.rows[1]["priority"])
+        fixture.rows[2].update(group_ids=[], priority=fixture.rows[1]["priority"], schedulable=False)
         fixture.tuner.save(before)
         deadlines = [before["event_policy"][str(i)]["rest"]["until"] for i in (1, 2)]
         writes = []
@@ -168,6 +168,8 @@ class FullAdminCredentials(unittest.TestCase):
             self.assertEqual(writes, [(1, {"group_ids": [19]})])
             fixture.cycle(wait=30)
             self.assertEqual(writes, [(1, {"group_ids": [19]}), (2, {"group_ids": [19]})])
+            self.assertIs(fixture.rows[2]["schedulable"], False)
+            self.assertNotIn("rest", fixture.tuner.read()["event_policy"]["2"])
             with patch.object(app, "account_tuner", account_tuning.Tuning(fixture.tuner.ledger)):
                 fixture.cycle(wait=70)
             self.assertEqual(len(writes), 2)

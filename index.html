@@ -789,6 +789,7 @@ function recoveryRow(row) {
     (row.original_group ? ' · 原分组 '+esc(row.original_group) : '')+'</small>';
   const stamp = value => beijingTime(value).replace(' ','<br>');
   const mode = (row.external ? '主站已回组 · 回读确认' : row.manual ? '手动恢复' : '自动恢复')+
+    (row.kept_disabled ? '<small>回组时接单保持关闭</small>' : '')+
     (row.actor && (row.manual || row.external) ? '<small>'+esc(row.actor)+'</small>' : '');
   return '<tr><td>'+identity+'</td><td><span class="rest-kind'+(tps?' tps':'')+'">'+(tps?'TPS 低速':'503 过载')+
     '</span></td><td>'+stamp(row.rest_started_at)+'</td><td>'+stamp(row.scheduled_return)+
@@ -800,12 +801,14 @@ function restRow(row, now, paused) {
   const minutes = Math.ceil((row.until-now)/60);
   const remaining = minutes > 0 ? '剩余 '+(minutes>=60 ? Math.floor(minutes/60)+' 小时 ' : '')+minutes%60+' 分' : '已到期，等待回组';
   const status = labels[row.phase] || (paused ? '已暂停自动回组' : remaining);
+  const blocked = !paused && row.blocked_reason && row.until <= now
+    ? '<small>'+esc(row.blocked_reason)+' · 最近核对 '+beijingTime(row.checked_at)+'</small>' : '';
   const action = row.return_ref && row.phase === 'resting' && state.tuning?.can_control
     ? '<button type="button" data-return-id="'+esc(row.account_id)+'" data-return-ref="'+esc(row.return_ref)+
       '" data-return-group="'+esc(row.group)+'"'+(returning?' disabled':'')+'>解除静置</button>' : '';
   return '<div class="rest-item"><div><b>'+esc(row.account_name || '账号')+'</b><small>#'+esc(row.account_id)+
     (row.group ? ' · 原分组 '+esc(row.group) : '')+'</small></div><div>'+(row.started_at?'开始静置 ':'命中规则 ')+beijingTime(row.started_at || row.hit_at)+
-    '<small>'+source+'</small></div><div><b>'+status+'</b><small>'+
+    '<small>'+source+'</small></div><div><b>'+status+'</b>'+blocked+'<small>'+
     (row.until ? '计划恢复 '+beijingTime(row.until) : '移组回读确认后开始计时')+'</small></div>'+action+'</div>';
 }
 function showRests(result) {
@@ -819,7 +822,7 @@ function showRests(result) {
   $('rest-summary').textContent = (rows.length ? '已静置 '+count+' 个'+(overdue ? '（到期未确认 '+overdue+' 个）' : '')+
     ' · 待移组 '+(rows.length-count)+' 个 · 北京时间。' :
     '当前没有可见的静置记录。')+(paused ? ' '+pausedLabel+'，自动移组和到期回组均暂停。' :
-    ' 确认移组后开始计时，TPS 低速静置 10 分钟，503 过载静置 72 小时，到期核对并恢复原组。');
+    ' 确认移组后开始计时，TPS 低速静置 10 分钟，503 过载静置 72 小时。503 到期只恢复原组，接单已关闭的账号保持关闭。');
   $('rest-list').innerHTML = rows.map(row=>restRow(row,result.now,paused)).join('');
 }
 $('rest-list').onclick = async event => {
@@ -831,7 +834,7 @@ $('rest-list').onclick = async event => {
     const choice = {button, ref, expires:Date.now()+10000};
     returnChoice = choice;
     button.textContent = '确认回组';
-    $('return-note').textContent = '确认后账号 #'+id+' 将恢复到原分组 '+group+'，可能立即接单。优先级、并发和总开关保持不变。';
+    $('return-note').textContent = '确认后账号 #'+id+' 将恢复到原分组 '+group+'。已开启接单的账号可能立即接单，已关闭的保持关闭。优先级、并发和总开关保持不变。';
     setTimeout(() => { if (returnChoice === choice) cancelReturnChoice(); }, 10000);
     return;
   }

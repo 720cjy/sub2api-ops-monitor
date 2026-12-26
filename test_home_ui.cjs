@@ -331,6 +331,11 @@ test('the home page opens today’s request logs and still switches tabs and dat
   assert.doesNotMatch(renderRest(),/解除静置/);
   vm.runInContext('state.tuning={can_control:true}',context);
   assert.match(renderRest(),/&lt;test&gt;.*剩余 72 小时 0 分.*计划恢复 2026-12-12 00:17:32.*解除静置/);
+  const blockedRest = {...context.activeRest, until:now/1000-1, blocked_reason:'<group>',checked_at:now/1000};
+  context.blockedRest = blockedRest;
+  assert.match(vm.runInContext('restRow(blockedRest,Date.now()/1000,false)',context),
+    /已到期.*&lt;group&gt;.*最近核对 2026-12-09 00:17:32/);
+  assert.match(vm.runInContext('recoveryRow({...blockedRest,kept_disabled:true})',context), /回组时接单保持关闭/);
   context.activeRest.rest_kind = 'tps_slow_10m';
   context.activeRest.until = now/1000+600;
   assert.match(renderRest(),/TPS 低速 · 10 分钟.*剩余 10 分.*计划恢复 2026-12-09 00:27:32.*解除静置/);

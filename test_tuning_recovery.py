@@ -231,10 +231,183 @@ class Recovery(unittest.TestCase):
         self.assertEqual(f.node()["cursor"], cursor)
         self.assertFalse(f.writes)
 
+    def test_disabled_existing_503_rest_keeps_its_deadline_and_only_restores_membership(self):
+        f = self.case
+        f.rows[1].update(priority=2, concurrency=1)
+        due = self.rest(1, 2)
+        old = f.node()["rest"]
+        f.rows[1].pop("group_ids")  # Stock omits membership fields when no groups remain.
+        f.rows[1]["schedulable"] = False
+        f.tm = due - 1
+        f.switches(False, False)
+        self.run_poll()
+        self.assertEqual(f.node()["rest"], old)
+        self.assertEqual(len(f.writes), 2)
+        f.tm = due + 13 * 3600
+        with patch.object(app, "account_tuner", type(f.tuner)(f.tuner.ledger)):
+            self.run_poll()
+            self.run_poll()
+        self.assertEqual(f.writes, [{"group_ids": []}] * 2 + [{"group_ids": [19]}] * 2)
+        self.assertEqual(f.rows[1]["group_ids"], [19])
+        self.assertIs(f.rows[1]["schedulable"], False)
+        self.assertEqual((f.rows[1]["priority"], f.rows[1]["concurrency"]), (2, 1))
+        self.assertNotIn("rest", f.node())
+        self.assertEqual(app.tuning_health()["overdue_count"], 0)
+        _, history = f.tuner.rest_history(1, policy.RETURNABLE_RESTS)
+        row, = [r for r in history["rows"] if r.get("kept_disabled")]
+        self.assertEqual((row["account_id"], row["scheduled_return"], row["rest_started_at"]),
+                         ("1", due, old["started_at"]))
+
+    def test_schedule_hold_only_permits_disabled_503_return_not_new_actions(self):
+        f = self.case
+        due = self.rest(1)
+        f.tuner.hold(1, schedule=True)
+        f.rows[1]["schedulable"] = False
+        state = f.tuner.read()
+        self.assertIsNone(app.return_reference(state, 1))
+        self.assertEqual(app.breaker_status(state, {}, True)[0]["phase"], "resting")
+        f.tm = due - 1
+        self.run_poll()
+        self.assertEqual(len(f.writes), 1)
+        f.tm = due
+        f.rows[1]["schedulable"] = True  # A stale hold cannot cause a live return.
+        self.run_poll()
+        self.assertEqual(len(f.writes), 1)
+        f.rows[1]["schedulable"] = False
+        self.run_poll()
+        self.assertNotIn("rest", f.node())
+        self.assertEqual(f.tuner.read()["schedule_holds"], [1])
+        self.assertEqual(f.tuner.read()["holds"], [1])
+        self.assertIs(f.rows[1]["schedulable"], False)
+        f.cycle(fixtures.ev(f.tm + 1))
+        self.assertEqual(f.writes, [{"group_ids": []}, {"group_ids": [19]}])
+
+    def test_manual_hold_supersedes_switch_hold_and_global_pause_still_wins(self):
+        f = self.case
+        f.tm = self.rest(1)
+        f.rows[1]["schedulable"] = False
+        f.tuner.hold(1, schedule=True)
+        f.tuner.save(dict(f.tuner.read(), paused=True))
+        self.run_poll()
+        self.assertEqual(app.tuning_health()["overdue_reasons"], {"paused": 1})
+        f.tuner.hold(1)
+        f.tuner.save(dict(f.tuner.read(), paused=False))
+        self.run_poll()
+        self.assertEqual(app.tuning_health()["overdue_reasons"], {"held": 1})
+        self.assertEqual(f.node()["rest"]["until"], f.tm)
+        self.assertEqual(len(f.writes), 1)
+
+    def test_external_disabled_legacy_503_return_is_read_only(self):
+        f = self.case
+        f.tm = self.rest(1)
+        state = f.tuner.read()
+        state["event_policy"]["1"]["rest"]["kind"] = "upstream503"
+        f.tuner.save(state)
+        f.rows[1].update(group_ids=[19], schedulable=False)
+        self.run_poll()
+        self.run_poll()
+        self.assertNotIn("rest", f.node())
+        row, = f.tuner.rest_history(1, policy.RETURNABLE_RESTS)[1]["rows"]
+        self.assertTrue(row["external"] and row["kept_disabled"])
+        self.assertEqual(f.writes, [{"group_ids": []}])
+
+    def test_disabled_return_rechecks_scope_cooldown_and_two_stable_boolean_reads(self):
+        f = self.case
+        due = f.tm = self.rest(1)
+        f.rows[1]["schedulable"] = False
+        reset = datetime.fromtimestamp(due + 60, timezone.utc).isoformat()
+        for change in (dict(group_ids=[20]), dict(group_ids=[19, 20]), dict(schedulable=0),
+                       dict(schedulable=None), dict(status="error"), dict(expires_at=1),
+                       dict(rate_limit_reset_at=reset), dict(overload_until=reset)):
+            with self.subTest(change=change), patch.dict(f.rows[1], change):
+                self.run_poll()
+                self.assertEqual(f.node()["rest"]["until"], due)
+                self.assertNotIn("intent", f.node())
+        blocked = app.breaker_status(f.tuner.read(), {}, True)[0]
+        self.assertIn("冷却", blocked["blocked_reason"])
+        self.assertNotIn("blocked_reason", app.breaker_status(f.tuner.read(), {"1": "one"}, False)[0])
+        with patch.object(app.EventBackend, "detail", return_value=dict(f.rows[1], schedulable=True)):
+            self.run_poll()
+        with patch.object(app.EventBackend, "detail", return_value=dict(f.rows[1], groups=[{"id": 20}])):
+            self.run_poll()
+        self.assertIn("两路分组", app.breaker_status(f.tuner.read(), {}, True)[0]["blocked_reason"])
+        self.assertNotIn("intent", f.node())
+        original = app.EventBackend.allowed
+        def flip(backend, *args, **kwargs):
+            f.rows[1]["schedulable"] = True
+            return original(backend, *args, **kwargs)
+        with patch.object(app.EventBackend, "allowed", flip):
+            self.run_poll()
+        self.assertEqual(len(f.writes), 1)
+        self.assertNotIn("intent", f.node())
+        f.rows[1].update(schedulable=False, rate_limit_reset_at=reset)
+        f.tm += 61
+        self.run_poll()
+        self.assertNotIn("rest", f.node())
+        self.assertEqual(len(f.writes), 2)
+
+    def test_disabled_receipt_is_checked_after_lost_reply_without_rewriting(self):
+        f = self.case
+        f.tm = self.rest(1)
+        f.rows[1]["schedulable"] = False
+        original = app.EventBackend.apply
+        def lose_reply(backend, *args):
+            original(backend, *args)
+            raise IncompleteRead(b"")
+        with patch.object(app.EventBackend, "apply", lose_reply):
+            self.run_poll()
+        receipt = f.node()["intent"]
+        self.assertIs(receipt["expected"]["schedulable"], False)
+        with patch.dict(f.rows[1], schedulable=True):
+            self.run_poll()
+            self.assertEqual(f.node()["intent"], receipt)
+        self.run_poll()
+        self.assertNotIn("rest", f.node())
+        self.assertEqual(f.writes, [{"group_ids": []}, {"group_ids": [19]}])
+
+    def test_disabled_return_rejected_by_upstream_can_be_reviewed_without_replay(self):
+        f = self.case
+        f.tm = self.rest(1)
+        f.rows[1]["schedulable"] = False
+        with patch.object(app.EventBackend, "apply", side_effect=app.APIError("denied", status=403)):
+            self.run_poll()
+        ref = f.node()["intent"]["id"]
+        self.run_poll()
+        self.assertTrue(policy.reconcile(f.tuner, app.EventBackend(), 1, ref, "operator"))
+        self.run_poll()
+        self.assertNotIn("intent", f.node())
+        self.assertEqual(f.tuner.read()["holds"], [1])
+        self.assertEqual(f.node()["rest"]["until"], f.tm)
+        self.assertEqual(f.writes, [{"group_ids": []}])
+
+    def test_disabled_tps_and_unconfirmed_schedule_are_never_bypassed(self):
+        f = self.case
+        due = self.rest(1, 2)
+        state = f.tuner.read()
+        state["event_policy"]["1"]["rest"]["kind"] = policy.TPS_REST
+        f.tuner.save(state)
+        for aid in (1, 2):
+            f.rows[aid]["schedulable"] = False
+        app.schedule_journal.begin(2, "c"*32, True)
+        f.tm = due
+        self.run_poll()
+        self.assertEqual(f.writes, [{"group_ids": []}] * 2)
+        self.assertEqual(app.tuning_health()["overdue_count"], 2)
+
+    def test_disabled_manual_503_return_uses_group_only_and_consumes_reference(self):
+        f = self.case
+        self.rest(1)
+        f.rows[1]["schedulable"] = False
+        ref = app.return_reference(f.tuner.read(), 1)
+        self.assertFalse(app.manual_return(1, ref, "operator"))
+        self.assertTrue(app.manual_return(1, ref, "operator"))
+        self.assertEqual(f.writes, [{"group_ids": []}, {"group_ids": [19]}])
+        self.assertIs(f.rows[1]["schedulable"], False)
+
     def test_health_reports_new_ledger_overdue_paused_held_and_read_failure(self):
         f = self.case
         f.tm = self.rest(1) + 600
-        f.rows[1]["schedulable"] = False
+        f.rows[1]["schedulable"] = None  # Missing evidence must still block a group write.
         f.switches(False, False)
         self.run_poll()
         health = app.store.health()
